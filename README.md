@@ -1,6 +1,6 @@
 # RF-Power-Meter
 
-## Unreleased: experimental EEPROM backups
+## Unreleased v3.1.0: experimental EEPROM backups
 
 The development rotator firmware has a read-only UDP snapshot endpoint. It does
 not acquire or change the rotator control lease. After that firmware is

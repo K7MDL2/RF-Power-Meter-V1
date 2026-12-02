@@ -11,7 +11,7 @@ namespace RotorSnapshot {
 constexpr size_t image_size = 18;
 constexpr size_t nonce_size = 16;
 constexpr char request_prefix[] = "RFPM_SNAPSHOT_V1,";
-constexpr char firmware_version[] = "3.0.0-recovery-dev1";
+constexpr char firmware_version[] = "3.1.0-recovery-dev1";
 
 inline bool valid_request(const char *request, size_t length) {
     const size_t prefix_size = sizeof(request_prefix) - 1;

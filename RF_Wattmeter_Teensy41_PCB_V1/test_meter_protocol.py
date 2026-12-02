@@ -19,14 +19,14 @@ class MeterProtocolFirmwareTests(unittest.TestCase):
         body = parser[start:end]
         header = SKETCH.with_suffix(".h").read_text(encoding="utf-8")
         self.assertIn('#define METER_PROTOCOL_VERSION 1', header)
-        self.assertIn('#define PROG_VERSION "3.0.0"', header)
+        self.assertIn('#define PROG_VERSION "3.1.0"', header)
         harness = r"""
 #include <cassert>
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
 #define METER_PROTOCOL_VERSION 1
-#define PROG_VERSION "3.0.0"
+#define PROG_VERSION "3.1.0"
 uint8_t METERID = 101, tx_buffer[128];
 int sent = 0;
 void serial_usb_write() { ++sent; }
@@ -34,7 +34,7 @@ int main() {
     uint8_t cmd1 = 51;
 """ + body + r"""
     assert(sent == 1);
-    assert(std::strcmp((char *)tx_buffer, "101,175,1,3.0.0\r\n") == 0);
+    assert(std::strcmp((char *)tx_buffer, "101,175,1,3.1.0\r\n") == 0);
     cmd1 = 50;
 """ + body + r"""
     assert(sent == 1);
