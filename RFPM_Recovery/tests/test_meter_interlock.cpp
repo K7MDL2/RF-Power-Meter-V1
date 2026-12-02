@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include "RFPM_RestoreValidation.h"
 
 #define RFPM_METER_RECOVERY_INTERLOCK
 #define HIGH 1
@@ -36,10 +37,13 @@ struct FakeSerial {
     void println(const char *text) { log += text; log += '\n'; }
 } DBG_Serial;
 struct FakeEEPROM {
-    uint8_t bytes[64] = {};
+    uint8_t bytes[904] = {};
+    size_t capacity = sizeof bytes;
     int reads = 0;
     uint8_t read(int offset) { ++reads; return bytes[offset]; }
+    size_t length() const { return capacity; }
 } EEPROM;
+bool meter_snapshot_layout_supported = true;
 struct lfs_t {};
 struct RFPM_RecoveryStorage {
     enum class MountResult { Mounted, Blank, Unavailable };
@@ -96,6 +100,16 @@ void assert_off() {
 int main() {
     using Storage = RFPM_RecoveryStorage;
     using State = RFPM_Recovery::State;
+    for (size_t offset : {5u, 9u, 23u, 27u, 32u, 36u, 40u, 44u})
+        std::memcpy(EEPROM.bytes + offset, "1.00", 4);
+    for (size_t band = 0; band < 21; ++band) {
+        const size_t base = 64 + band * 40;
+        EEPROM.bytes[base] = 'A';
+        for (size_t offset : {16u, 28u}) {
+            EEPROM.bytes[base + offset + 2] = 0x80;
+            EEPROM.bytes[base + offset + 3] = 0x3f;
+        }
+    }
     const State states[] = {State::Unprovisioned, State::Pending, State::Error, State::Ready};
     for (State state : states) {
         for (int valid = 0; valid <= 1; ++valid) {
@@ -112,6 +126,29 @@ int main() {
             if (!ready) assert(DBG_Serial.log.find("Recovery interlock active") != std::string::npos);
         }
     }
+    RFPM_Recovery::simulated = State::Ready;
+    EEPROM.bytes[0] = 'G';
+    EEPROM.bytes[3] = 21;
+    meter_initialize_recovery();
+    assert(!meter_output_allowed());
+    EEPROM.bytes[3] = 0;
+    EEPROM.bytes[64 + 16 + 2] = 0;
+    EEPROM.bytes[64 + 16 + 3] = 0;
+    meter_initialize_recovery();
+    assert(!meter_output_allowed());
+    EEPROM.bytes[64 + 16 + 2] = 0x80;
+    EEPROM.bytes[64 + 16 + 3] = 0x3f;
+    EEPROM.capacity = 903;
+    EEPROM.reads = 0;
+    meter_initialize_recovery();
+    assert(!meter_output_allowed() && EEPROM.reads == 0);
+    EEPROM.capacity = sizeof EEPROM.bytes;
+    meter_snapshot_layout_supported = false;
+    meter_initialize_recovery();
+    assert(!meter_output_allowed() && EEPROM.reads == 0);
+    meter_snapshot_layout_supported = true;
+    meter_initialize_recovery();
+    assert(meter_output_allowed());
     for (Storage::MountResult result : {Storage::MountResult::Blank, Storage::MountResult::Unavailable}) {
         meter_recovery_storage.result = result;
         meter_recovery_ready = true;

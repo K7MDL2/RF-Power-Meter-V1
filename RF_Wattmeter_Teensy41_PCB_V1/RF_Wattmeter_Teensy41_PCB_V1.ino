@@ -14,9 +14,23 @@
 #include <LittleFS.h>
 #include <RFPM_Recovery.h>
 #include <RFPM_RecoveryStorage.h>
+#include <RFPM_RestoreValidation.h>
 #endif
 #ifdef ENET
 #include "MeterSnapshot.h"
+#endif
+
+#if defined(ENET) || defined(RFPM_METER_RECOVERY_INTERLOCK)
+static constexpr bool meter_snapshot_layout_supported =
+    CAL_TBL_ARR_OFFSET == 64 && NUM_SETS == 21 && sizeof(Band_Cal) == 40 &&
+    sizeof(float) == 4 && sizeof(Band_Cal_Table[0].BandName) == 12 &&
+    offsetof(Band_Cal, Cpl_Fwd) == 12 &&
+    offsetof(Band_Cal, Slope_F) == 16 && offsetof(Band_Cal, Offset_F) == 20 &&
+    offsetof(Band_Cal, Cpl_Ref) == 24 && offsetof(Band_Cal, Slope_R) == 28 &&
+    offsetof(Band_Cal, Offset_R) == 32 && offsetof(Band_Cal, band_input_pattern) == 36 &&
+    offsetof(Band_Cal, band_A_output_pattern) == 37 &&
+    offsetof(Band_Cal, band_B_output_pattern) == 38 &&
+    offsetof(Band_Cal, band_C_output_pattern) == 39;
 #endif
 
 #ifdef RFPM_METER_RECOVERY_INTERLOCK
@@ -52,13 +66,24 @@ void meter_force_outputs_off()
     digitalWriteFast(BAND_DEC_C_2, HIGH);
 }
 
+bool meter_recovery_image_valid()
+{
+    constexpr size_t image_size = 904;
+    if (!meter_snapshot_layout_supported || EEPROM.length() < image_size) return false;
+    uint8_t image[image_size];
+    for (size_t i = 0; i < image_size; ++i) image[i] = EEPROM.read(i);
+    return RFPM_RestoreValidation::meter_v1(image, image_size).issue ==
+           RFPM_RestoreValidation::Issue::None;
+}
+
 void meter_initialize_recovery()
 {
     meter_recovery_ready = false;
     if (meter_recovery_storage.mount() == RFPM_RecoveryStorage::MountResult::Mounted)
     {
         RFPM_Recovery journal(*meter_recovery_storage.filesystem(), RFPM_Recovery::Device::MeterV1);
-        meter_recovery_ready = journal.state() == RFPM_Recovery::State::Ready && EEPROM.read(0) == 'G';
+        meter_recovery_ready = journal.state() == RFPM_Recovery::State::Ready &&
+                               meter_recovery_image_valid();
     }
     if (!meter_recovery_ready)
         DBG_Serial.println(">ERROR - Recovery interlock active; outputs inhibited and EEPROM untouched");
@@ -84,16 +109,6 @@ static RFPM_TrackedEEPROM<EEPROMClass, MeterEEPROMCapture>
 #ifdef ENET
 static MeterSnapshot::Session<MeterEEPROMCapture, IPAddress> meter_snapshot(meter_eeprom_capture);
 static uint8_t meter_snapshot_mac[6];
-static constexpr bool meter_snapshot_layout_supported =
-    CAL_TBL_ARR_OFFSET == 64 && NUM_SETS == 21 && sizeof(Band_Cal) == 40 &&
-    sizeof(float) == 4 && sizeof(Band_Cal_Table[0].BandName) == 12 &&
-    offsetof(Band_Cal, Cpl_Fwd) == 12 &&
-    offsetof(Band_Cal, Slope_F) == 16 && offsetof(Band_Cal, Offset_F) == 20 &&
-    offsetof(Band_Cal, Cpl_Ref) == 24 && offsetof(Band_Cal, Slope_R) == 28 &&
-    offsetof(Band_Cal, Offset_R) == 32 && offsetof(Band_Cal, band_input_pattern) == 36 &&
-    offsetof(Band_Cal, band_A_output_pattern) == 37 &&
-    offsetof(Band_Cal, band_B_output_pattern) == 38 &&
-    offsetof(Band_Cal, band_C_output_pattern) == 39;
 #endif
 /*
  *

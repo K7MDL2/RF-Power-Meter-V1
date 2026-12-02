@@ -22,6 +22,19 @@ int main() {
             put_bits(meter + base + field, 0x3f800000u);
     }
     assert(meter_v1(meter, sizeof meter).issue == Issue::None);
+    {
+        RFPM_EEPROMRestore<904> staged;
+        assert(staged.begin_staging(sizeof meter, sizeof meter));
+        for (size_t offset = 0; offset < sizeof meter; offset += 64) {
+            const size_t count = sizeof meter - offset < 64 ? sizeof meter - offset : 64;
+            assert(staged.stage_chunk(offset, meter + offset, count));
+            assert(staged.stage_chunk(offset, meter + offset, count));
+        }
+        assert(staged.finish_staging(0x5dcb9bceu, [](const uint8_t *image, size_t size) {
+            return meter_v1(image, size).issue == Issue::None;
+        }));
+        assert(staged.state() == RFPM_EEPROMRestore<904>::State::Staged);
+    }
     assert(meter_v1(nullptr, sizeof meter).issue == Issue::InvalidSize);
     assert(meter_v1(meter, sizeof meter - 1).issue == Issue::InvalidSize);
     meter[0] = 'S';
@@ -68,6 +81,15 @@ int main() {
     rotator[0] = 'G';
     rotator[2] = 1;
     assert(rotator_v1(rotator, sizeof rotator).issue == Issue::None);
+    {
+        RFPM_EEPROMRestore<18> staged;
+        assert(staged.begin_staging(sizeof rotator, sizeof rotator));
+        assert(staged.stage_chunk(0, rotator, sizeof rotator));
+        assert(staged.finish_staging(0x92d024d8u, [](const uint8_t *image, size_t size) {
+            return rotator_v1(image, size).issue == Issue::None;
+        }));
+        assert(staged.state() == RFPM_EEPROMRestore<18>::State::Staged);
+    }
     assert(rotator_v1(nullptr, sizeof rotator).issue == Issue::InvalidSize);
     assert(rotator_v1(rotator, sizeof rotator - 1).issue == Issue::InvalidSize);
     rotator[0] = 0;

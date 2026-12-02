@@ -13,9 +13,47 @@ class RFPM_EEPROMRestore {
     static_assert(ImageSize > 0, "The restore image must not be empty");
 
 public:
-    enum class State { Empty, Staged, Writing, Verifying, Verified, Complete, Failed };
+    enum class State { Empty, Receiving, Staged, Writing, Verifying, Verified, Complete, Failed };
 
     RFPM_EEPROMRestore() : state_(State::Empty), position_(0), image_{} {}
+
+    bool begin_staging(size_t size, size_t eeprom_size) {
+        if (state_ != State::Empty || size != ImageSize || eeprom_size < ImageSize)
+            return false;
+        position_ = 0;
+        state_ = State::Receiving;
+        return true;
+    }
+
+    // Chunks arrive in order; an identical previously received chunk may be retried.
+    bool stage_chunk(size_t offset, const uint8_t *data, size_t size) {
+        if (state_ != State::Receiving || data == nullptr || size == 0 ||
+            offset > ImageSize || size > ImageSize - offset) return false;
+        if (offset < position_) {
+            if (size > position_ - offset) return false;
+            if (memcmp(image_ + offset, data, size) != 0) {
+                fail();
+                return false;
+            }
+            return true;
+        }
+        if (offset != position_) return false;
+        memcpy(image_ + offset, data, size);
+        position_ += size;
+        return true;
+    }
+
+    template <typename Validate>
+    bool finish_staging(uint32_t expected_crc, Validate validate) {
+        if (state_ != State::Receiving || position_ != ImageSize) return false;
+        if (crc32(image_, ImageSize) != expected_crc ||
+            !validate(static_cast<const uint8_t *>(image_), ImageSize)) {
+            fail();
+            return false;
+        }
+        state_ = State::Staged;
+        return true;
+    }
 
     template <typename Validate>
     bool stage(const uint8_t *image, size_t size, size_t eeprom_size, Validate validate) {
@@ -92,6 +130,16 @@ public:
     State state() const { return state_; }
 
 private:
+    static uint32_t crc32(const uint8_t *data, size_t size) {
+        uint32_t crc = 0xffffffffu;
+        for (size_t i = 0; i < size; ++i) {
+            crc ^= data[i];
+            for (int bit = 0; bit < 8; ++bit)
+                crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+        }
+        return ~crc;
+    }
+
     State fail() {
         state_ = State::Failed;
         return state_;

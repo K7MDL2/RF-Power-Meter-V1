@@ -60,6 +60,65 @@ int main() {
         Journal journal;
         EEPROM eeprom(journal);
         Restore restore;
+        assert(!restore.begin_staging(5, 6));
+        assert(!restore.begin_staging(6, 5));
+        assert(restore.begin_staging(6, 6));
+        assert(!restore.begin_staging(6, 6));
+        assert(!restore.stage_chunk(0, nullptr, 1));
+        assert(!restore.stage_chunk(0, target, 0));
+        assert(!restore.stage_chunk(5, target, 2));
+        assert(!restore.stage_chunk(static_cast<size_t>(-1), target, 1));
+        assert(!restore.stage_chunk(2, target + 2, 2));
+        assert(restore.stage_chunk(0, target, 3));
+        assert(restore.stage_chunk(0, target, 3));
+        assert(!restore.stage_chunk(2, target + 2, 2));
+        assert(!restore.finish_staging(0x987db692u, validate));
+        assert(!restore.begin(journal, [] { return true; }));
+        assert(journal.state() == Journal::State::Ready && eeprom.writes == 0);
+        assert(restore.stage_chunk(3, target + 3, 3));
+        assert(restore.stage_chunk(3, target + 3, 3));
+        assert(restore.finish_staging(0x987db692u, validate));
+        assert(restore.begin(journal, [] { return true; }));
+        auto read = [&](size_t i) { return eeprom.read(i); };
+        auto write = [&](size_t i, uint8_t v) { return eeprom.write(i, v); };
+        while (restore.state() == Restore::State::Writing ||
+               restore.state() == Restore::State::Verifying)
+            restore.step(journal, read, write);
+        assert(restore.complete(journal, read, validate));
+        assert(std::memcmp(eeprom.bytes, target, sizeof target) == 0);
+    }
+
+    {
+        Restore restore;
+        assert(restore.begin_staging(6, 6));
+        assert(restore.stage_chunk(0, target, 3));
+        const uint8_t conflicting[] = {'G', 11, 99};
+        assert(!restore.stage_chunk(0, conflicting, sizeof conflicting));
+        assert(restore.state() == Restore::State::Failed);
+        assert(!restore.stage_chunk(3, target + 3, 3));
+    }
+
+    for (int failure = 0; failure < 2; ++failure) {
+        Restore restore;
+        assert(restore.begin_staging(6, 6));
+        assert(restore.stage_chunk(0, target, 6));
+        bool validated = false;
+        assert(!restore.finish_staging(failure == 0 ? 0u : 0x987db692u,
+                                       [&](const uint8_t *, size_t) {
+                                           validated = true;
+                                           return false;
+                                       }));
+        assert(validated == (failure == 1));
+        assert(restore.state() == Restore::State::Failed);
+        Journal journal;
+        assert(!restore.begin(journal, [] { return true; }));
+        assert(journal.state() == Journal::State::Ready);
+    }
+
+    {
+        Journal journal;
+        EEPROM eeprom(journal);
+        Restore restore;
         uint8_t input[6];
         std::memcpy(input, target, sizeof(input));
         assert(!restore.stage(nullptr, 6, 6, validate));

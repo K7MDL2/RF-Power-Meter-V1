@@ -29,7 +29,8 @@ class RecoveryJournalTests(unittest.TestCase):
         source = (ROOT / "RF_Wattmeter_Teensy41_PCB_V1" /
                   "RF_Wattmeter_Teensy41_PCB_V1.ino").read_text(encoding="utf-8")
         functions = [firmware_function(source, name) for name in (
-            "meter_force_outputs_off", "meter_initialize_recovery", "meter_output_allowed",
+            "meter_force_outputs_off", "meter_recovery_image_valid", "meter_initialize_recovery",
+            "meter_output_allowed",
             "PTT_pin_isr", "PTT_band_input_invalid", "PTT_seq_timer_handler",
             "PTT_reevaluate", "Band_Decode_A_Output", "Band_Decode_B_Output",
             "Band_Decode_C_Output")]
@@ -52,7 +53,7 @@ class RecoveryJournalTests(unittest.TestCase):
             (path / "meter_functions.inc").write_text("\n".join(functions), encoding="utf-8")
             exe = path / ("interlock.exe" if os.name == "nt" else "interlock")
             subprocess.run(
-                ["g++", "-std=c++11", "-I", str(path),
+                ["g++", "-std=c++11", "-I", str(path), "-I", str(ROOT / "RFPM_Recovery" / "src"),
                  str(ROOT / "RFPM_Recovery" / "tests" / "test_meter_interlock.cpp"),
                  "-o", str(exe)], check=True,
             )
@@ -63,7 +64,8 @@ class RecoveryJournalTests(unittest.TestCase):
         sketch = ROOT / "Teensy_UDP_Rotator_Controller" / "Rotor-Controller-UDP-Server"
         main = (sketch / "Rotor-Controller-UDP-Server.ino").read_text(encoding="utf-8")
         handler = (sketch / "Rotor-Controller-UDP-Server-RotorHandler.ino").read_text(encoding="utf-8")
-        functions = [firmware_function(main, "rotor_motion_allowed")]
+        functions = [firmware_function(main, name) for name in
+                     ("rotor_recovery_image_valid", "rotor_motion_allowed")]
         functions += [firmware_function(handler, name) for name in (
             "rotor_ac_power_on", "rotor_relays_ready", "leftFast", "leftSlow",
             "rightFast", "rightSlow", "allOff", "send_pin_Status", "init_relay_state",
@@ -74,7 +76,7 @@ class RecoveryJournalTests(unittest.TestCase):
             (path / "rotator_functions.inc").write_text("\n".join(functions), encoding="utf-8")
             exe = path / ("interlock.exe" if os.name == "nt" else "interlock")
             subprocess.run(
-                ["g++", "-std=c++11", "-I", str(path),
+                ["g++", "-std=c++11", "-I", str(path), "-I", str(ROOT / "RFPM_Recovery" / "src"),
                  str(ROOT / "RFPM_Recovery" / "tests" / "test_rotator_interlock.cpp"),
                  "-o", str(exe)], check=True,
             )

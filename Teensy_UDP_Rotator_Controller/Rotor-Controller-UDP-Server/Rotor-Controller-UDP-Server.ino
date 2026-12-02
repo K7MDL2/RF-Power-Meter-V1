@@ -26,10 +26,25 @@ K7MDL
 #include <LittleFS.h>
 #include <RFPM_Recovery.h>
 #include <RFPM_RecoveryStorage.h>
+#include <RFPM_RestoreValidation.h>
 
 static RFPM_RecoveryStorage rotor_recovery_storage;
 // Future restore code must clear this before beginning a journal transition.
 static bool rotor_recovery_ready = false;
+
+bool rotor_recovery_image_valid()
+{
+  constexpr size_t image_size = 18;
+  if (sizeof(map_pos_low_Counts) != 2 || sizeof(map_pos_high_Counts) != 2 ||
+      sizeof(manual_limit_CW) != 2 || sizeof(manual_limit_CCW) != 2 ||
+      sizeof(RotorAZ_StartPos) != 2 || sizeof(STALL_DETECT_DISTANCE) != 1 ||
+      sizeof(STALL_TIMEOUT) != 2 || sizeof(Rotor_StopBand) != 1 ||
+      sizeof(RotorAZ_Offset) != 2 || EEPROM.length() < image_size) return false;
+  uint8_t image[image_size];
+  for (size_t i = 0; i < image_size; ++i) image[i] = EEPROM.read(i);
+  return RFPM_RestoreValidation::rotator_v1(image, image_size).issue ==
+         RFPM_RestoreValidation::Issue::None;
+}
 #endif
 
 bool rotor_motion_allowed()
@@ -65,7 +80,8 @@ void setup()
   if (rotor_recovery_storage.mount() == RFPM_RecoveryStorage::MountResult::Mounted)
   {
       RFPM_Recovery journal(*rotor_recovery_storage.filesystem(), RFPM_Recovery::Device::RotatorV1);
-      rotor_recovery_ready = journal.state() == RFPM_Recovery::State::Ready && EEPROM.read(0) == 'G';
+      rotor_recovery_ready = journal.state() == RFPM_Recovery::State::Ready &&
+                             rotor_recovery_image_valid();
   }
   if (rotor_recovery_ready)
   {

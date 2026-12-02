@@ -56,6 +56,10 @@ cannot guarantee storage hardware durability after a power loss. Inspection
 shows saved fields and every raw byte; comparison highlights decoded fields and
 byte-level changes, including reserved bytes. An isolated restore transaction
 prototype is host-tested, but is not connected to either controller or the app.
+It can assemble an image in bounded, ordered chunks, accept identical retries,
+and verify its CRC32 and structural validator before staging. Conflicting
+retries or invalid complete images fail the transaction. This in-memory staging
+has no transport or persistent recovery image; CRC32 does not authenticate data.
 The prototype rejects a new restore while the journal is pending and exposes a
 separate authorization callback for interrupted recovery; it does not itself
 provide a user confirmation interface. There is no usable restore yet.
@@ -86,20 +90,22 @@ need attention, so it remains available for recovery.
 The rotator has an experimental, compile-time-only recovery interlock under
 `RFPM_ROTATOR_RECOVERY_INTERLOCK`. It is disabled in normal builds and has no
 provisioning or restore interface. When enabled it inhibits motion unless its
-separate journal is ready and EEPROM is initialized; it also blocks
+separate journal is ready and EEPROM passes the known rotator structural checks; it also blocks
 configuration writes and backup requests while inhibited. It has only been
 host-tested and compile-tested: do not deploy it or reconnect motor power based
 on these tests.
 
 The wattmeter also has an experimental interlock under
 `RFPM_METER_RECOVERY_INTERLOCK`, disabled in normal builds. When enabled, it
-requires a ready journal and initialized EEPROM before enabling PTT, decoder
+requires a ready journal and the known meter structural checks before enabling PTT, decoder
 outputs, configuration commands, or snapshots; it does not provision the journal
 or offer restore. It preloads the PCB's active-low outputs high, but external
 equipment and configured polarities may differ. Host tests and builds cannot
 establish physical output safety or power-loss behavior. Do not deploy it as a
 restore safeguard: isolate RF keying and decoder equipment independently.
 Firmware without the interlock can bypass the journal entirely.
+These structural checks do not establish calibration, limits, polarity or
+connected-equipment safety.
 
 The `Desktop_App_190` main window remembers its position when closed, using
 `pyRFPowerMeter_window.json` beside the script or executable. Move a normal

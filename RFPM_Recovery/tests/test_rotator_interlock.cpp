@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include "RFPM_RestoreValidation.h"
 
 #define RFPM_ROTATOR_RECOVERY_INTERLOCK
 #define LED 13
@@ -32,11 +33,14 @@ struct FakeSerial {
     void println(const char *text) { log += text; log += '\n'; }
 } Serial;
 struct FakeEEPROM {
-    uint8_t marker = 'G';
+    uint8_t bytes[18] = {};
+    size_t capacity = sizeof bytes;
     int writes = 0;
-    uint8_t read(int) { return marker; }
-    void write(int, uint8_t value) { marker = value; ++writes; }
-    void update(int, uint8_t value) { marker = value; ++writes; }
+    int reads = 0;
+    uint8_t read(int address) { ++reads; return bytes[address]; }
+    size_t length() const { return capacity; }
+    void write(int address, uint8_t value) { bytes[address] = value; ++writes; }
+    void update(int address, uint8_t value) { bytes[address] = value; ++writes; }
 } EEPROM;
 struct lfs_t {};
 struct RFPM_RecoveryStorage {
@@ -133,6 +137,9 @@ void command(const char *message) {
 int main() {
     using Storage = RFPM_RecoveryStorage;
     using State = RFPM_Recovery::State;
+    EEPROM.bytes[2] = 245;
+    EEPROM.bytes[4] = 7;
+    EEPROM.bytes[5] = 3;
     const State states[] = {State::Unprovisioned, State::Pending, State::Error, State::Ready};
     for (State state : states) {
         for (int valid = 0; valid <= 1; ++valid) {
@@ -143,7 +150,7 @@ int main() {
             Serial.log.clear();
             rotor_recovery_storage.result = Storage::MountResult::Mounted;
             RFPM_Recovery::simulated = state;
-            EEPROM.marker = valid ? 'G' : 0xff;
+            EEPROM.bytes[0] = valid ? 'G' : 0xff;
             setup();
             const bool ready = state == State::Ready && valid;
             assert(rotor_motion_allowed() == ready);
@@ -154,6 +161,24 @@ int main() {
             if (!ready) assert(Serial.log.find("Recovery interlock active") != std::string::npos);
         }
     }
+    RFPM_Recovery::simulated = State::Ready;
+    EEPROM.bytes[0] = 'G';
+    EEPROM.bytes[4] = EEPROM.bytes[2];
+    EEPROM.bytes[5] = EEPROM.bytes[3];
+    loaded = saved = EEPROM.writes = 0;
+    setup();
+    assert(!rotor_motion_allowed() && loaded == 0 && saved == 0 && EEPROM.writes == 0);
+    assert_off();
+    EEPROM.bytes[4] = 7;
+    EEPROM.bytes[5] = 3;
+    EEPROM.capacity = 17;
+    EEPROM.reads = 0;
+    setup();
+    assert(!rotor_motion_allowed() && EEPROM.reads == 0 && loaded == 0 && EEPROM.writes == 0);
+    assert_off();
+    EEPROM.capacity = sizeof EEPROM.bytes;
+    setup();
+    assert(rotor_motion_allowed() && loaded == 1 && EEPROM.writes == 0);
     for (Storage::MountResult result : {Storage::MountResult::Blank, Storage::MountResult::Unavailable}) {
         rotor_recovery_storage.result = result;
         rotor_recovery_ready = true;
