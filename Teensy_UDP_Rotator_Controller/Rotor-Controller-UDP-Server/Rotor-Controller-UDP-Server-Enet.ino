@@ -50,6 +50,19 @@ uint8_t enet_read(void)
           rx_buffer[count] = '\0';
           IPAddress sender_ip = Udp.remoteIP();
           uint16_t sender_port = Udp.remotePort();
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+          char recovery_response[128];
+          if (RFPM_RecoveryStatus::response((char *)rx_buffer, count, "rotator-v1",
+                                            enet_device_mac, rotor_recovery_status,
+                                            recovery_response, sizeof(recovery_response)))
+          {
+              const size_t length = strlen(recovery_response);
+              if (!length || !Udp.beginPacket(sender_ip, sender_port) ||
+                  Udp.write((const uint8_t *)recovery_response, length) != length || !Udp.endPacket())
+                  Serial.println("RTR1-ENET recovery status response failed");
+              return 0;
+          }
+#endif
           if (strncmp((char *)rx_buffer, "RFPM_SNAPSHOT_V1", 16) == 0)
           {
               char response[160];

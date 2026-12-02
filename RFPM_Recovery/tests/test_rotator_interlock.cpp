@@ -6,6 +6,7 @@
 #include <cstring>
 #include <string>
 #include "RFPM_RestoreValidation.h"
+#include "RFPM_RecoveryStatus.h"
 
 #define RFPM_ROTATOR_RECOVERY_INTERLOCK
 #define LED 13
@@ -59,6 +60,7 @@ struct RFPM_Recovery {
 };
 RFPM_Recovery::State RFPM_Recovery::simulated = RFPM_Recovery::State::Ready;
 bool rotor_recovery_ready = false;
+RFPM_RecoveryStatus::State rotor_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
 uint8_t DBG = 0, MoveRotor = STOP, MovetoPreset = OFF, last_motion_state = 0;
 unsigned long relay_settle_time = 0, stall_detect_timer = 0, RotorAZ_raw_last = 0;
 uint8_t METERID = 100, rx_count = 0, sdata[512], tx_buffer[512];
@@ -154,6 +156,12 @@ int main() {
             setup();
             const bool ready = state == State::Ready && valid;
             assert(rotor_motion_allowed() == ready);
+            const auto expected = state == State::Unprovisioned ? RFPM_RecoveryStatus::State::Unprovisioned :
+                                  state == State::Pending ? RFPM_RecoveryStatus::State::Pending :
+                                  state == State::Error ? RFPM_RecoveryStatus::State::Error :
+                                  valid ? RFPM_RecoveryStatus::State::Ready :
+                                          RFPM_RecoveryStatus::State::InvalidImage;
+            assert(rotor_recovery_status == expected);
             assert(!unsafe_output);
             assert_off();
             assert(loaded == (ready ? 1 : 0));
@@ -168,6 +176,7 @@ int main() {
     loaded = saved = EEPROM.writes = 0;
     setup();
     assert(!rotor_motion_allowed() && loaded == 0 && saved == 0 && EEPROM.writes == 0);
+    assert(rotor_recovery_status == RFPM_RecoveryStatus::State::InvalidImage);
     assert_off();
     EEPROM.bytes[4] = 7;
     EEPROM.bytes[5] = 3;
@@ -185,6 +194,8 @@ int main() {
         loaded = saved = EEPROM.writes = 0;
         setup();
         assert(!rotor_motion_allowed() && loaded == 0 && saved == 0 && EEPROM.writes == 0);
+        assert(rotor_recovery_status == (result == Storage::MountResult::Blank ?
+               RFPM_RecoveryStatus::State::Blank : RFPM_RecoveryStatus::State::Unavailable));
         assert_off();
     }
 

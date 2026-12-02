@@ -107,6 +107,53 @@ Firmware without the interlock can bypass the journal entirely.
 These structural checks do not establish calibration, limits, polarity or
 connected-equipment safety.
 
+Interlock-enabled development builds also offer a read-only boot-status query:
+
+```console
+python Desktop_App_190\recovery_status.py meter 192.168.2.190
+```
+
+Use `rotator` and its address for a rotator. Status is `READY`, `PENDING`,
+`UNPROVISIONED`, `BLANK`, `UNAVAILABLE`, `ERROR`, or `INVALID_IMAGE`. It
+reports the decision made at boot, not a live check or authorization to restore.
+The response does not authenticate the device. Query only firmware known to
+support this endpoint: older firmware may redirect meter telemetry or acquire
+the rotator lease. The interlock builds and status endpoint are not deployed.
+The meter only starts Ethernet when its stored enable byte is nonzero; an
+interrupted restore can therefore leave this status endpoint unreachable.
+
+### Before upgrading a pre-3.0 wattmeter
+
+The development `Desktop_App_190` and development wattmeter firmware identify
+their meter protocol with command 51. A different protocol version produces a
+desktop error. No response means the version is **unknown**: it could be an
+older meter, the released v3.0.0 firmware (which has no version query), a lost
+response, or a disconnected meter. Independently confirm the firmware version;
+the protocol response and meter ID are not authenticated.
+
+Before upgrading a confirmed pre-3.0 wattmeter, connect its main USB serial port
+to the source-based development `Desktop_App_190` and turn meter communication
+on. Once the meter is responding, choose **Configuration → Capture Pre-3.0
+Meter Settings (Partial)...**, confirm the firmware is pre-3.0, and save a new
+JSON file. Do not send other meter commands during capture. Keep this file and
+any other calibration records safe; verify the correct physical meter.
+
+This captures 21 live calibration rows and one decoder report containing stored
+global settings and current-band patterns.
+Coupling values are rounded to one decimal place and slopes/offsets to five.
+The decoder report does not identify its band; other bands' patterns and other
+settings are missing. It is not a full EEPROM backup, and the checksum does not
+authenticate its contents. The legacy protocol has no transaction ID or end
+marker, so interleaved or delayed reports cannot be ruled out. Review the report
+before upgrading.
+
+After upgrading to snapshot-capable development firmware, save a fresh meter
+EEPROM backup. **Automatic migration and restore are not available yet**:
+the legacy report cannot be restored as an EEPROM image. Do not assume missing
+or rounded values are preserved. Future application requires review, explicit
+confirmation, target verification, and the unfinished restore safety work.
+Keep RF keying and decoder equipment isolated until settings are verified.
+
 The `Desktop_App_190` main window remembers its position when closed, using
 `pyRFPowerMeter_window.json` beside the script or executable. Move a normal
 window by its title bar; in title-bar-hidden mode, drag the radio-name label. If

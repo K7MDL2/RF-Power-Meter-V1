@@ -3,6 +3,7 @@
 #include <cstring>
 #include <string>
 #include "RFPM_RestoreValidation.h"
+#include "RFPM_RecoveryStatus.h"
 
 #define RFPM_METER_RECOVERY_INTERLOCK
 #define HIGH 1
@@ -61,6 +62,7 @@ struct RFPM_Recovery {
 };
 RFPM_Recovery::State RFPM_Recovery::simulated = RFPM_Recovery::State::Ready;
 volatile bool meter_recovery_ready = false;
+RFPM_RecoveryStatus::State meter_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
 uint8_t pins[64] = {};
 uint8_t digitalReadFast(int pin) { return pins[pin]; }
 void digitalWriteFast(int pin, uint8_t value) { pins[pin] = value; }
@@ -123,6 +125,12 @@ int main() {
             meter_initialize_recovery();
             const bool ready = state == State::Ready && valid;
             assert(meter_output_allowed() == ready);
+            const auto expected = state == State::Unprovisioned ? RFPM_RecoveryStatus::State::Unprovisioned :
+                                  state == State::Pending ? RFPM_RecoveryStatus::State::Pending :
+                                  state == State::Error ? RFPM_RecoveryStatus::State::Error :
+                                  valid ? RFPM_RecoveryStatus::State::Ready :
+                                          RFPM_RecoveryStatus::State::InvalidImage;
+            assert(meter_recovery_status == expected);
             if (!ready) assert(DBG_Serial.log.find("Recovery interlock active") != std::string::npos);
         }
     }
@@ -131,11 +139,13 @@ int main() {
     EEPROM.bytes[3] = 21;
     meter_initialize_recovery();
     assert(!meter_output_allowed());
+    assert(meter_recovery_status == RFPM_RecoveryStatus::State::InvalidImage);
     EEPROM.bytes[3] = 0;
     EEPROM.bytes[64 + 16 + 2] = 0;
     EEPROM.bytes[64 + 16 + 3] = 0;
     meter_initialize_recovery();
     assert(!meter_output_allowed());
+    assert(meter_recovery_status == RFPM_RecoveryStatus::State::InvalidImage);
     EEPROM.bytes[64 + 16 + 2] = 0x80;
     EEPROM.bytes[64 + 16 + 3] = 0x3f;
     EEPROM.capacity = 903;
@@ -154,6 +164,8 @@ int main() {
         meter_recovery_ready = true;
         meter_initialize_recovery();
         assert(!meter_output_allowed());
+        assert(meter_recovery_status == (result == Storage::MountResult::Blank ?
+               RFPM_RecoveryStatus::State::Blank : RFPM_RecoveryStatus::State::Unavailable));
     }
 
     EEPROM.reads = 0;

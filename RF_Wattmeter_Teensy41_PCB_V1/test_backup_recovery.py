@@ -12,6 +12,18 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class RecoveryJournalTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("g++"), "g++ is required for recovery status tests")
+    def test_read_only_recovery_status_protocol(self):
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / ("status.exe" if os.name == "nt" else "status")
+            subprocess.run(
+                ["g++", "-std=c++11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(ROOT / "RFPM_Recovery" / "src"),
+                 str(ROOT / "RFPM_Recovery" / "tests" / "test_recovery_status.cpp"),
+                 "-o", str(exe)], check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
     @unittest.skipUnless(shutil.which("g++"), "g++ is required for restore image validation tests")
     def test_restore_image_rejects_known_structural_hazards(self):
         with tempfile.TemporaryDirectory() as folder:

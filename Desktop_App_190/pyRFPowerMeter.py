@@ -6,6 +6,7 @@ import time
 import math
 import socket
 import select
+import queue
 import sys
 import os
 import json
@@ -38,7 +39,7 @@ from tkinter import RIGHT
 from tkinter import ttk
 from tkinter.messagebox import showinfo
 #from tkinter import *
-from tkinter.filedialog import askopenfilename
+from tkinter.filedialog import askopenfilename, asksaveasfilename
 import sys, threading
 thread_names = {t.ident: t.name for t in threading.enumerate()}
 
@@ -54,6 +55,8 @@ import simple_server
 import rotator_backup_gui
 import meter_backup_gui
 import eeprom_backup_gui
+import legacy_meter_backup
+import meter_protocol
 import tkinter.messagebox
 import socket
 
@@ -237,6 +240,7 @@ comms  = None   #  False is off.  App.comm wil then toggle to on state.
 ser = None
 port_name = None
 restart_serial = 0
+meter_protocol_monitor = meter_protocol.MeterProtocol()
 heartbeat_timer = 0
 send_meter_cmd_flag = False   # Boolean to gate Serial thread to send cmd byte to meter.  Cmd comes from USB thread
 out = ""
@@ -534,6 +538,9 @@ class UDP_Meter(Thread):
                     try:
                         message = b"RFPM_KEEPALIVE" if subscribed else b"RFPM_SUBSCRIBE"
                         self.sock.sendto(message, (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+                        if not subscribed:
+                            request = f"{myRig_meter_ID},120,{meter_protocol.VERSION_COMMAND},,\n"
+                            self.sock.sendto(request.encode("ascii"), (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
                         subscribed = True
                     except OSError as e:
                         print("Meter subscription/keepalive failed: {}".format(e))
@@ -581,6 +588,7 @@ class UDP_Meter(Thread):
                 s_data = buf.decode(encoding="utf-8", errors='ignore')
                 if not s_data:
                     return
+                meter_protocol_monitor.feed(s_data)
                 #except:
                 #    s_data = buf.decode("ascii", errors='ignore')
                 if s_data[0] == ">":
@@ -676,6 +684,7 @@ class Serial_RxTx(Thread):
         # Call Thread constructor
         super().__init__()
         self.port = port
+        self.maintenance_commands = queue.Queue()
         self.open_serial_port()        
         self.keep_running = True
         print(" ^^^^^^^^^^^^^serial thread startup ^^^^^^^^^^")
@@ -687,6 +696,13 @@ class Serial_RxTx(Thread):
 
     def run(self):
         # This will run when you call .start method
+        if self.port.is_open:
+            try:
+                request = f"{myRig_meter_ID},120,{meter_protocol.VERSION_COMMAND},,\n".encode("ascii")
+                if self.port.write(request) != len(request):
+                    print("Meter protocol query failed: short serial write")
+            except serial.SerialException as error:
+                print("Meter protocol query failed: {}".format(error))
         while self.keep_running:
             self.meter_reader()
             self.ser_meter_cmd()
@@ -711,10 +727,43 @@ class Serial_RxTx(Thread):
         else:
             print("Serial port already closed:  "  + str(port_name))
 
+    def request_legacy_capture(self, token):
+        self.maintenance_commands.put((token, "252"))
+        self.maintenance_commands.put((token, "60"))
+
     def ser_meter_cmd(self):
         global send_meter_cmd_flag
         global cmd
         global cmd_data        
+        try:
+            maintenance = self.maintenance_commands.get_nowait()
+        except queue.Empty:
+            maintenance = None
+        if maintenance is not None:
+            token, maintenance_command = maintenance
+            if not meter_protocol_monitor.capture_is_active(token):
+                return
+            if send_meter_cmd_flag:
+                send_meter_cmd_flag = False
+                meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
+                print("Meter command rejected during legacy capture")
+                return
+            if not self.port.is_open:
+                meter_protocol_monitor.fail_capture("Serial port closed during legacy capture")
+                return
+            try:
+                request = f"{myRig_meter_ID},120,{maintenance_command},,\n".encode("ascii")
+                if self.port.write(request) != len(request):
+                    meter_protocol_monitor.fail_capture("Legacy capture command had a short serial write")
+            except serial.SerialException as error:
+                meter_protocol_monitor.fail_capture(f"Legacy capture command failed: {error}")
+            return
+        if meter_protocol_monitor.is_capturing():
+            if send_meter_cmd_flag:
+                send_meter_cmd_flag = False
+                meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
+                print("Meter command rejected during legacy capture")
+            return
         if send_meter_cmd_flag == True and comms != None:   # if True then the UDP thread has a cmd waiting to send out.       
             if self.port.is_open:
                 try:              
@@ -744,6 +793,7 @@ class Serial_RxTx(Thread):
                         if len(out) < 1:
                             time.sleep(0.05)
                             return    
+                        meter_protocol_monitor.feed(out)
                         #print(out)
                         Power_Data().get_power_data(out)
                     except UnicodeDecodeError: # catch error and ignore it
@@ -751,6 +801,7 @@ class Serial_RxTx(Thread):
                     except serial.SerialException:
                         # There is nothing
                         print("No Data waiting at serial port: " + str(port_name))
+                        meter_protocol_monitor.fail_capture("Serial read failed during legacy capture")
                         restart_serial = 1      # restart serial_Rx thread to recover
                         return None
                     except TypeError as e:
@@ -827,6 +878,8 @@ class Power_Data():
                         if meter_data_tmp[1] == "150":   # Cal Table Dump Messages
                             #print("Cal Dump")
                             print("{}" .format(meter_data_tmp))
+                        elif meter_data_tmp[1] == meter_protocol.VERSION_MESSAGE:
+                            pass
                         elif meter_data_tmp[1] == "161":   # Cal progress message start
                             cal_flag = 1
                             FwdVal_Hi = meter_data_tmp[3]
@@ -932,7 +985,11 @@ class Send_Mtr_Cmds():
         global send_meter_cmd_flag
         global cmd
         global cmd_data
- 
+        if meter_protocol_monitor.is_capturing():
+            meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
+            print("Meter command rejected during legacy capture")
+            return
+
         # parse the frequency passed to call specific band command byte to be sent by another function
         #print("Meter Cmd Order is to " + str(cmd))
         if direct_cmd == True:              
@@ -1011,7 +1068,95 @@ class App(tk.Frame):
         self.update()
         self.last_window_position = [self.master.winfo_x(), self.master.winfo_y()]
         master.protocol("WM_DELETE_WINDOW", self.exit_protocol)
+        self.protocol_started_at = time.monotonic()
+        self.protocol_notice = None
+        master.after(1000, self.check_meter_protocol)
         print(threading.enumerate())
+
+    def check_meter_protocol(self):
+        state, version, firmware, seen = meter_protocol_monitor.status()
+        notice = (state, version, firmware, seen)
+        if state == "mismatch" and notice != self.protocol_notice:
+            self.protocol_notice = notice
+            tkinter.messagebox.showerror(
+                "Meter protocol mismatch",
+                f"Meter firmware {firmware} uses protocol {version}; this desktop expects "
+                f"protocol {meter_protocol.PROTOCOL_VERSION}. Verify compatibility before using controls.",
+                parent=self.master)
+        elif state == "invalid" and notice != self.protocol_notice:
+            self.protocol_notice = notice
+            tkinter.messagebox.showerror("Meter protocol", "The meter sent an invalid protocol response.",
+                                         parent=self.master)
+        elif (state == "unknown" and seen and time.monotonic() - self.protocol_started_at >= 5
+              and notice != self.protocol_notice):
+            self.protocol_notice = notice
+            if tkinter.messagebox.askyesno(
+                    "Meter version unknown",
+                    "The meter did not report a protocol version. It may be pre-3.0, released 3.0, "
+                    "or the response may have been lost. If you have independently confirmed it is "
+                    "pre-3.0, capture its available settings before upgrading?",
+                    parent=self.master):
+                self.backup_legacy_meter()
+        elif (state == "unknown" and not seen and time.monotonic() - self.protocol_started_at >= 5
+              and notice != self.protocol_notice and
+              ((self.serial_rx is not None and self.serial_rx.is_alive()) or
+               (self.udp_meter is not None and self.udp_meter.is_alive()))):
+            self.protocol_notice = notice
+            tkinter.messagebox.showwarning(
+                "Meter version unknown",
+                "No meter response was received. The firmware version is unknown; "
+                "check the connection and meter ID.", parent=self.master)
+        self.master.after(1000, self.check_meter_protocol)
+
+    def backup_legacy_meter(self):
+        title = "Legacy meter capture"
+        state, _, _, seen = meter_protocol_monitor.status()
+        if comms is not True or self.serial_rx is None or not self.serial_rx.is_alive():
+            tkinter.messagebox.showerror(title, "Connect the meter using its main USB serial port first.",
+                                         parent=self.master)
+            return
+        if state != "unknown" or not seen or time.monotonic() - self.protocol_started_at < 5:
+            tkinter.messagebox.showerror(title, "Legacy capture requires a responding meter with an unknown version.",
+                                         parent=self.master)
+            return
+        if not tkinter.messagebox.askyesno(
+                title, "Have you independently confirmed this meter has pre-3.0 firmware?\n\n"
+                "This reads its live calibration table and current-band decoder report. Values are "
+                "rounded; other settings and band patterns are missing. It is not a full EEPROM backup.",
+                parent=self.master):
+            return
+        path = asksaveasfilename(parent=self.master, title="Save partial legacy meter report",
+                                 defaultextension=".json",
+                                 filetypes=[("JSON files", "*.json"), ("All files", "*")],
+                                 confirmoverwrite=False)
+        if not path:
+            return
+        if send_meter_cmd_flag or not meter_protocol_monitor.begin_capture():
+            tkinter.messagebox.showerror(title, "Meter is busy or its version changed; retry.",
+                                         parent=self.master)
+            return
+        self.serial_rx.request_legacy_capture(meter_protocol_monitor.capture_token())
+        self.master.after(100, self._poll_legacy_capture, path, time.monotonic() + 15)
+
+    def _poll_legacy_capture(self, path, deadline):
+        title = "Legacy meter capture"
+        try:
+            report = meter_protocol_monitor.capture_result()
+            if report is None:
+                if self.serial_rx is None or not self.serial_rx.is_alive() or time.monotonic() >= deadline:
+                    raise ValueError("Incomplete report or serial connection lost")
+                self.master.after(100, self._poll_legacy_capture, path, deadline)
+                return
+            legacy_meter_backup.save(path, myRig_meter_ID, report)
+        except (OSError, ValueError) as error:
+            meter_protocol_monitor.end_capture()
+            tkinter.messagebox.showerror(title, f"Capture failed: {error}\n\n"
+                                         "Any new file may be incomplete or unverified.", parent=self.master)
+            return
+        meter_protocol_monitor.end_capture()
+        tkinter.messagebox.showinfo(title, f"Partial legacy report saved to:\n{path}\n\n"
+                                    "It is not a full backup and cannot yet be restored automatically.",
+                                    parent=self.master)
 
     def exit_protocol(self):
         # Will be called when the main window is closed
@@ -1683,6 +1828,9 @@ class App(tk.Frame):
             if ser is None:
                 tkinter.messagebox.showerror("Serial communication", "Serial port is unavailable.")
                 return
+            meter_protocol_monitor.reset(myRig_meter_ID)
+            self.protocol_started_at = time.monotonic()
+            self.protocol_notice = None
             comms = True
             self.QUIT.configure(text = format("On"))
             self.QUIT.configure(fg="black", bg="green")
@@ -1699,6 +1847,9 @@ class App(tk.Frame):
         elif comms == None:         # ethernet option to serial.  UDP_Meter or Serial, only one should be enabled at a time.
             print(" main loop starting up UDP!")
             if not self.udp_meter or not self.udp_meter.is_alive():
+                meter_protocol_monitor.reset(myRig_meter_ID)
+                self.protocol_started_at = time.monotonic()
+                self.protocol_notice = None
                 self.udp_meter = UDP_Meter()
                 try:
                     self.udp_meter.start()
@@ -3192,6 +3343,8 @@ def main():
     configmenu.add_command(label="Edit Meter Table...", command=app.start_table_cfg)   
     configmenu.add_command(label="Edit Rotor Config...", command=app.start_cfg_rtr)   
     configmenu.add_separator()
+    configmenu.add_command(label="Capture Pre-3.0 Meter Settings (Partial)...",
+                           command=app.backup_legacy_meter)
     configmenu.add_command(label="Backup Meter EEPROM...",
                            command=lambda: meter_backup_gui.backup_meter(
                                root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))

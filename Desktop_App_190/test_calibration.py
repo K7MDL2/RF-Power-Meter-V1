@@ -2,6 +2,7 @@ import ast
 import json
 import math
 import os
+import queue
 import socket
 import tempfile
 import threading
@@ -13,6 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 import debug_output
+import meter_protocol
+import legacy_meter_backup
 import window_position
 
 
@@ -21,7 +24,8 @@ def load_classes(path):
     classes = [node for node in tree.body if isinstance(node, ast.ClassDef)
                and node.name in ("PowerCalibration", "Power_Data")]
     namespace = {"math": math, "time": time, "tk": tk,
-                 "Dict": typing.Dict, "Optional": typing.Optional, "Tuple": typing.Tuple}
+                 "Dict": typing.Dict, "Optional": typing.Optional, "Tuple": typing.Tuple,
+                 "meter_protocol": meter_protocol}
     exec(compile(ast.Module(body=classes, type_ignores=[]), str(path), "exec"), namespace)
     return namespace
 
@@ -333,7 +337,8 @@ class MessageDispatchTests(unittest.TestCase):
         parser = mock.Mock()
         udp_socket = mock.Mock()
         udp_socket.recvfrom.return_value = (b"101,170,144MHz\r\n", ("127.0.0.1", 1))
-        namespace = {"Power_Data": lambda: parser, "comms": None, "socket": socket}
+        namespace = {"Power_Data": lambda: parser, "comms": None, "socket": socket,
+                     "meter_protocol_monitor": meter_protocol.MeterProtocol()}
         self.load_method("UDP_Meter", "UDP_Rx", namespace)(types.SimpleNamespace(sock=udp_socket))
         parser.get_power_data.assert_called_once_with("101,170,144MHz\r\n")
 
@@ -369,6 +374,79 @@ class MessageDispatchTests(unittest.TestCase):
         sender.send_meter_cmd.assert_called_once_with(144, "", False)
 
 
+class ProtocolGuiTests(unittest.TestCase):
+    load_method = MessageDispatchTests.load_method
+    def setUp(self):
+        self.monitor = meter_protocol.MeterProtocol()
+        self.monitor.reset("101")
+        self.messages = mock.Mock()
+        self.master = mock.Mock()
+        self.namespace = {
+            "meter_protocol": meter_protocol, "meter_protocol_monitor": self.monitor,
+            "legacy_meter_backup": legacy_meter_backup, "myRig_meter_ID": "101",
+            "tkinter": types.SimpleNamespace(messagebox=self.messages),
+            "time": time, "comms": True, "send_meter_cmd_flag": False,
+        }
+
+    def test_protocol_mismatch_is_reported_once_and_unknown_is_not_legacy(self):
+        app = types.SimpleNamespace(master=self.master, protocol_notice=None,
+                                    protocol_started_at=time.monotonic() - 10,
+                                    backup_legacy_meter=mock.Mock(), serial_rx=mock.Mock(),
+                                    udp_meter=None)
+        check = self.load_method("App", "check_meter_protocol", self.namespace)
+        app.check_meter_protocol = lambda: check(app)
+        check(app)
+        self.messages.askyesno.assert_not_called()
+        self.messages.showwarning.assert_called_once()
+        self.monitor.feed("101,170,144MHz,0\r\n")
+        self.messages.askyesno.return_value = False
+        check(app)
+        self.assertIn("may be pre-3.0", self.messages.askyesno.call_args.args[1])
+        app.backup_legacy_meter.assert_not_called()
+        self.monitor.feed("101,175,2,4.0.0\r\n")
+        check(app)
+        check(app)
+        self.messages.showerror.assert_called_once()
+        self.assertIn("protocol 2", self.messages.showerror.call_args.args[1])
+
+    def test_serial_capture_saves_complete_partial_report(self):
+        self.monitor.feed("101,170,144MHz,0\r\n")
+        worker = mock.Mock()
+        worker.is_alive.return_value = True
+        app = types.SimpleNamespace(master=self.master, serial_rx=worker,
+                                    protocol_started_at=time.monotonic() - 10)
+        self.messages.askyesno.return_value = True
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "legacy.json")
+            self.namespace["asksaveasfilename"] = mock.Mock(return_value=path)
+            begin = self.load_method("App", "backup_legacy_meter", self.namespace)
+            finish = self.load_method("App", "_poll_legacy_capture", self.namespace)
+            app._poll_legacy_capture = lambda *args: finish(app, *args)
+            begin(app)
+            worker.request_legacy_capture.assert_called_once_with(self.monitor.capture_token())
+            for index in range(21):
+                self.monitor.feed(f"101,150,Band{index},72.1,-.02,.5,73.2,-.03,.6\r\n")
+            self.monitor.feed("101,172,1,2,3,4,5,6,7,8,9,1,0,1,0,1,0\r\n")
+            finish(app, path, time.monotonic() + 1)
+            self.assertTrue(Path(path).exists())
+            self.messages.showinfo.assert_called_once()
+            self.assertFalse(self.monitor.is_capturing())
+
+    def test_incomplete_capture_times_out_without_saving(self):
+        self.monitor.feed("101,170,144MHz,0\r\n")
+        self.assertTrue(self.monitor.begin_capture())
+        worker = mock.Mock()
+        worker.is_alive.return_value = True
+        app = types.SimpleNamespace(master=self.master, serial_rx=worker)
+        finish = self.load_method("App", "_poll_legacy_capture", self.namespace)
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "legacy.json")
+            finish(app, path, time.monotonic() - 1)
+            self.assertFalse(Path(path).exists())
+            self.messages.showerror.assert_called_once()
+            self.assertFalse(self.monitor.is_capturing())
+
+
 class ConnectionOwnershipTests(unittest.TestCase):
     def setUp(self):
         import serial
@@ -380,7 +458,9 @@ class ConnectionOwnershipTests(unittest.TestCase):
                      and node.name in ("UDP_Meter", "UDP_Rotor", "Serial_RxTx"))]
         self.parser = mock.Mock()
         self.namespace = {
-            "Thread": threading.Thread, "socket": socket, "serial": serial, "time": time,
+            "Thread": threading.Thread, "socket": socket, "serial": serial, "time": time, "queue": queue,
+            "meter_protocol": meter_protocol, "meter_protocol_monitor": meter_protocol.MeterProtocol(),
+            "myRig_meter_ID": "101",
             "Power_Data": lambda: self.parser, "comms": None, "ROTOR_ENABLE": 1,
             "IPADDR_OF_METER": "127.0.0.1", "IPADDR_OF_ROTOR": "127.0.0.1",
             "send_meter_cmd_flag": False, "send_rotor_cmd_flag": False,
@@ -409,10 +489,10 @@ class ConnectionOwnershipTests(unittest.TestCase):
         rotor.start()
         try:
             requests = {}
-            for _ in range(2):
+            for _ in range(3):
                 data, peer = server.recvfrom(1024)
                 requests[data] = peer
-            self.assertEqual(set(requests), {b"RFPM_SUBSCRIBE", b"RFPM_KEEPALIVE"})
+            self.assertEqual(set(requests), {b"RFPM_SUBSCRIBE", b"RFPM_KEEPALIVE", b"101,120,51,,\n"})
             server.sendto(b"101,170,144MHz\r\n", requests[b"RFPM_SUBSCRIBE"])
             server.sendto(b"RTR1-BUSY", requests[b"RFPM_KEEPALIVE"])
             deadline = time.monotonic() + 3
@@ -462,6 +542,46 @@ class ConnectionOwnershipTests(unittest.TestCase):
         self.assertTrue(port.is_open)
         retry.stop()
         self.assertFalse(port.is_open)
+
+    def test_capture_commands_are_not_replayed_after_failure_or_new_capture(self):
+        serial = self.namespace["serial"]
+        port = serial.serial_for_url("loop://", timeout=1, do_not_open=True)
+        self.addCleanup(port.close)
+        self.namespace.update({"port_name": "loop://", "comms": True})
+        monitor = self.namespace["meter_protocol_monitor"]
+        monitor.reset("101")
+        monitor.feed("101,170,144MHz,0\r\n")
+        self.assertTrue(monitor.begin_capture())
+        worker = self.namespace["Serial_RxTx"](port)
+        worker.request_legacy_capture(monitor.capture_token())
+        monitor.fail_capture("Cancelled")
+        monitor.end_capture()
+        self.assertTrue(monitor.begin_capture())
+        worker.ser_meter_cmd()
+        worker.ser_meter_cmd()
+        self.assertEqual(port.in_waiting, 0)
+        worker.request_legacy_capture(monitor.capture_token())
+        worker.ser_meter_cmd()
+        worker.ser_meter_cmd()
+        self.assertEqual(port.read(port.in_waiting), b"101,120,252,,\n101,120,60,,\n")
+        worker.stop()
+
+    def test_short_capture_write_fails_and_does_not_send_second_command(self):
+        port = mock.Mock()
+        port.is_open = True
+        port.write.return_value = 1
+        self.namespace.update({"port_name": "mock", "comms": True})
+        monitor = self.namespace["meter_protocol_monitor"]
+        monitor.reset("101")
+        monitor.feed("101,170,144MHz,0\r\n")
+        self.assertTrue(monitor.begin_capture())
+        worker = self.namespace["Serial_RxTx"](port)
+        worker.request_legacy_capture(monitor.capture_token())
+        worker.ser_meter_cmd()
+        worker.ser_meter_cmd()
+        with self.assertRaisesRegex(ValueError, "short serial write"):
+            monitor.capture_result()
+        port.write.assert_called_once()
 
     def test_udp_start_is_idempotent_and_start_failures_close_socket(self):
         worker = mock.Mock()

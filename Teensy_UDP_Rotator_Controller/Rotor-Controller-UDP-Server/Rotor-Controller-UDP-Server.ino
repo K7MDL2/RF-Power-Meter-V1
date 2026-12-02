@@ -27,10 +27,12 @@ K7MDL
 #include <RFPM_Recovery.h>
 #include <RFPM_RecoveryStorage.h>
 #include <RFPM_RestoreValidation.h>
+#include <RFPM_RecoveryStatus.h>
 
 static RFPM_RecoveryStorage rotor_recovery_storage;
 // Future restore code must clear this before beginning a journal transition.
 static bool rotor_recovery_ready = false;
+static RFPM_RecoveryStatus::State rotor_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
 
 bool rotor_recovery_image_valid()
 {
@@ -77,11 +79,29 @@ void setup()
 
 #ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
   rotor_recovery_ready = false;
-  if (rotor_recovery_storage.mount() == RFPM_RecoveryStorage::MountResult::Mounted)
+  rotor_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
+  const auto mount = rotor_recovery_storage.mount();
+  if (mount == RFPM_RecoveryStorage::MountResult::Blank)
+      rotor_recovery_status = RFPM_RecoveryStatus::State::Blank;
+  else if (mount == RFPM_RecoveryStorage::MountResult::Mounted)
   {
       RFPM_Recovery journal(*rotor_recovery_storage.filesystem(), RFPM_Recovery::Device::RotatorV1);
-      rotor_recovery_ready = journal.state() == RFPM_Recovery::State::Ready &&
-                             rotor_recovery_image_valid();
+      switch (journal.state()) {
+          case RFPM_Recovery::State::Unprovisioned:
+              rotor_recovery_status = RFPM_RecoveryStatus::State::Unprovisioned;
+              break;
+          case RFPM_Recovery::State::Pending:
+              rotor_recovery_status = RFPM_RecoveryStatus::State::Pending;
+              break;
+          case RFPM_Recovery::State::Error:
+              rotor_recovery_status = RFPM_RecoveryStatus::State::Error;
+              break;
+          case RFPM_Recovery::State::Ready:
+              rotor_recovery_ready = rotor_recovery_image_valid();
+              rotor_recovery_status = rotor_recovery_ready ? RFPM_RecoveryStatus::State::Ready :
+                                                             RFPM_RecoveryStatus::State::InvalidImage;
+              break;
+      }
   }
   if (rotor_recovery_ready)
   {

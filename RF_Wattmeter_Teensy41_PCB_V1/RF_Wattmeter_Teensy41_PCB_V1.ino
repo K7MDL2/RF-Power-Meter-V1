@@ -15,6 +15,7 @@
 #include <RFPM_Recovery.h>
 #include <RFPM_RecoveryStorage.h>
 #include <RFPM_RestoreValidation.h>
+#include <RFPM_RecoveryStatus.h>
 #endif
 #ifdef ENET
 #include "MeterSnapshot.h"
@@ -37,6 +38,7 @@ static constexpr bool meter_snapshot_layout_supported =
 static RFPM_RecoveryStorage meter_recovery_storage;
 // Future restore code must clear this atomically and inhibit outputs before journal writes.
 static volatile bool meter_recovery_ready = false;
+static RFPM_RecoveryStatus::State meter_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
 
 void meter_force_outputs_off()
 {
@@ -79,11 +81,29 @@ bool meter_recovery_image_valid()
 void meter_initialize_recovery()
 {
     meter_recovery_ready = false;
-    if (meter_recovery_storage.mount() == RFPM_RecoveryStorage::MountResult::Mounted)
+    meter_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
+    const auto mount = meter_recovery_storage.mount();
+    if (mount == RFPM_RecoveryStorage::MountResult::Blank)
+        meter_recovery_status = RFPM_RecoveryStatus::State::Blank;
+    else if (mount == RFPM_RecoveryStorage::MountResult::Mounted)
     {
         RFPM_Recovery journal(*meter_recovery_storage.filesystem(), RFPM_Recovery::Device::MeterV1);
-        meter_recovery_ready = journal.state() == RFPM_Recovery::State::Ready &&
-                               meter_recovery_image_valid();
+        switch (journal.state()) {
+            case RFPM_Recovery::State::Unprovisioned:
+                meter_recovery_status = RFPM_RecoveryStatus::State::Unprovisioned;
+                break;
+            case RFPM_Recovery::State::Pending:
+                meter_recovery_status = RFPM_RecoveryStatus::State::Pending;
+                break;
+            case RFPM_Recovery::State::Error:
+                meter_recovery_status = RFPM_RecoveryStatus::State::Error;
+                break;
+            case RFPM_Recovery::State::Ready:
+                meter_recovery_ready = meter_recovery_image_valid();
+                meter_recovery_status = meter_recovery_ready ? RFPM_RecoveryStatus::State::Ready :
+                                                               RFPM_RecoveryStatus::State::InvalidImage;
+                break;
+        }
     }
     if (!meter_recovery_ready)
         DBG_Serial.println(">ERROR - Recovery interlock active; outputs inhibited and EEPROM untouched");
@@ -2510,6 +2530,11 @@ void get_remote_cmd()
                   
                         // Now do the commands     
                         // add code to limit variables received to allowed range
+                        if (cmd1 == 51) {
+                            snprintf((char *)tx_buffer, sizeof(tx_buffer), "%d,175,%u,%s\r\n",
+                                     METERID, METER_PROTOCOL_VERSION, PROG_VERSION);
+                            serial_usb_write();
+                        }
                         if (cmd1 == 255) Button_A = YES;   // switch scale - not really useful if you cannot see the meter face, data is not changed
                         if (cmd1 == 254) {
                             Button_B = YES;   // switch bands
@@ -4114,6 +4139,19 @@ uint8_t enet_read(void)
           rx_buffer[count] = '\0';
           IPAddress sender_ip = Udp.remoteIP();
           uint16_t sender_port = Udp.remotePort();
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+          char recovery_response[128];
+          if (RFPM_RecoveryStatus::response((char *)rx_buffer, count, "meter-v1",
+                                            meter_snapshot_mac, meter_recovery_status,
+                                            recovery_response, sizeof(recovery_response)))
+          {
+              const size_t length = strlen(recovery_response);
+              if (!length || !Udp.beginPacket(sender_ip, sender_port) ||
+                  Udp.write((const uint8_t *)recovery_response, length) != length || !Udp.endPacket())
+                  DBG_Serial.println("ENET recovery status response failed");
+              return 0;
+          }
+#endif
           if (count > (int)(sizeof(MeterSnapshot::prefix) - 1) &&
               memcmp(rx_buffer, MeterSnapshot::prefix, sizeof(MeterSnapshot::prefix) - 1) == 0 &&
               rx_buffer[count - 1] == '\n')

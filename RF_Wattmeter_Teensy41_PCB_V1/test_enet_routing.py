@@ -20,6 +20,7 @@ class EthernetRoutingTests(unittest.TestCase):
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include "RFPM_RecoveryStatus.h"
 struct IPAddress {
     uint8_t bytes[4];
     IPAddress() : bytes{} {}
@@ -88,6 +89,14 @@ int main() {
     assert(Udp.destination == a && Udp.destination_port == 50001);
 #ifdef RFPM_METER_RECOVERY_INTERLOCK
     meter_allowed = false;
+    meter_recovery_status = RFPM_RecoveryStatus::State::Pending;
+    packet(b, 50002, "RFPM_RECOVERY_V1,0123456789abcdef\n");
+    assert(enet_read() == 0 && Udp.output.find(",meter-v1,000000000000,PENDING,") != std::string::npos);
+    assert(Udp.destination == b && Udp.destination_port == 50002);
+    assert(enet_caller_ip == a && enet_caller_port == 50001);
+    packet(b, 50002, "RFPM_RECOVERY_V1,broken");
+    assert(enet_read() == 0 && Udp.output.find("RFPM_RECOVERY_V1,ERROR,") == 0);
+    assert(enet_caller_ip == a && enet_caller_port == 50001);
     const char blocked[] = "RFPM_METER_V1,INTERLOCK";
     char expected[64];
     std::snprintf(expected, sizeof(expected), "%s,%08lx", blocked,
@@ -145,6 +154,14 @@ int main() {
     assert(snapshot_calls == 1);
 #ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
     rotor_allowed = false;
+    rotor_recovery_status = RFPM_RecoveryStatus::State::Pending;
+    packet(b, 50002, "RFPM_RECOVERY_V1,0123456789abcdef\n");
+    assert(enet_read() == 0 && Udp.output.find(",rotator-v1,000000000000,PENDING,") != std::string::npos);
+    assert(Udp.destination == b && Udp.destination_port == 50002);
+    assert(enet_caller_ip == a && enet_caller_port == 50001);
+    packet(b, 50002, "RFPM_RECOVERY_V1,broken");
+    assert(enet_read() == 0 && Udp.output.find("RFPM_RECOVERY_V1,ERROR,") == 0);
+    assert(enet_caller_ip == a && enet_caller_port == 50001);
     packet(b, 50002, "RFPM_SNAPSHOT_V1,0123456789abcdef");
     assert(enet_read() == 0 && Udp.output == "RFPM_SNAPSHOT_V1,INTERLOCK");
     assert(snapshot_calls == 1);
@@ -181,6 +198,7 @@ int main() {
 uint8_t enet_device_mac[6];
 int snapshot_calls = 0;
 bool rotor_allowed = true;
+RFPM_RecoveryStatus::State rotor_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
 bool rotor_motion_allowed() { return rotor_allowed; }
 namespace RotorSnapshot {
 bool response(const char *, size_t, const uint8_t *, char *, size_t) { ++snapshot_calls; return false; }
@@ -197,6 +215,7 @@ MeterSnapshot::Session<MeterEEPROMCapture, IPAddress> meter_snapshot(meter_eepro
 uint8_t meter_snapshot_mac[6] = {};
 bool meter_snapshot_layout_supported = true;
 bool meter_allowed = true;
+RFPM_RecoveryStatus::State meter_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
 bool meter_output_allowed() { return meter_allowed; }
 """
         for source_path, extra, main in (
