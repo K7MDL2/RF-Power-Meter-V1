@@ -135,7 +135,7 @@
 
 void(* resetFunc) (void) = 0; //declare reset function @ address 0
 
-#define RESET_EEPROM 0    // Set this to 1 to force a EEPROM reset on program startup - Needed if you change IP adress of desktop monitor also
+#define RESET_EEPROM 0    // Set this to 1 to force a EEPROM reset on program startup - erases stored calibration
 
 // #define SerialUSB1 SerialUSB1  // assign as needed for your CPU type. 
                                   // For Teensy set ports to Dual or Triple and Use Serial USB1 and Serial USB2 for 2 and 3rd ports
@@ -407,12 +407,7 @@ void setup(void)
 #ifdef ENET
   if (EEPROM.read(ENET_ENABLE))
   { 
-      enet_start(); 
-      if (!enet_ready)
-      {
-          enet_start_fail_time = millis();      // set timer for 10 minute self recovery in main loop
-          DBG_Serial.println(">Ethernet System Startup Failed, setting retry timer (10 minutes)");
-      }
+      enet_start();   // non-blocking: DHCP completes in the background, detected by the main loop poll
       DBG_Serial.println(">Ethernet System Startup");
   }
 #endif
@@ -534,6 +529,10 @@ void setup(void)
     //Graph_Timer.setCycle(500);   // 300msec for graph update rate.  300 set in display, can override here.
 #endif // end Nextion setup section 
   
+  // PTT input is interrupt driven so local PTT response is immediate and independent of loop timing.
+  PTT_reevaluate();   // load polarity caches from EEPROM and apply the current pin state
+  attachInterrupt(digitalPinToInterrupt(BAND_DEC_PTT_IN), PTT_pin_isr, CHANGE);
+
   adRead(); //get and calculate power + SWR values and display them  
 }
 
@@ -571,10 +570,26 @@ void loop()
     if (EEPROM.read(ENET_ENABLE))   // only process enet if enabled.
     {
         if (!enet_ready)
-            if ((millis() - enet_start_fail_time) >  600000)  // check every 10 minutes (600K ms) and attempt a restart.
+            if ((millis() - enet_poll_time) > 1000)
                 {
-                  enet_start();
-                  enet_start_fail_time = millis();  // reset timer for another 10 minutes
+                  // Cheap non-blocking checks only: GPIO in/out (PTT, band decode) must never wait on networking.
+                  enet_poll_time = millis();
+                  if (!enet_stack_started)
+                      enet_start();   // covers ethernet being enabled at runtime
+                  else
+                  {
+                      IPAddress dhcp_ip = Ethernet.localIP();   // background DHCP has an address once nonzero
+                      if ((uint32_t)dhcp_ip != 0)
+                      {
+                          char dbg_buf[48];
+                          snprintf(dbg_buf, sizeof(dbg_buf), ">Ethernet DHCP address = %u.%u.%u.%u", dhcp_ip[0], dhcp_ip[1], dhcp_ip[2], dhcp_ip[3]);
+                          DBG_Serial.println(dbg_buf);
+                          if (Udp.begin(localPort))
+                              enet_ready = 1;
+                          else
+                              DBG_Serial.println(">Ethernet UDP listen failed; will retry.");
+                      }
+                  }
                 }
         enet_read();
         if (rx_count!=0)
@@ -631,25 +646,13 @@ void loop()
         CW_KEY_OUT_state_last = CW_KEY_OUT_state;
     }   
 
-    // If PTT input changed, the flag is set and a timestamp made.  
-    PTT_IN_pin = digitalRead(BAND_DEC_PTT_IN);    // We do not know if 1 or 0 is TX yet, determined in PTT_IN_handler()
-    //DBG_Serial.print(">\n>PTT input IO pin hardware state = ");DBG_Serial.println(PTT_IN_pin);
-    //PTT_IN_pin = ~PTT_IN_pin & 0x01;  // flip if using an inverting buffer
-    if (PTT_IN_pin != PTT_IN_pin_last)
-    {   // reset the timer until it stops changing.
-        PTT_IN_debounce_timestamp = millis();   // record time of change.  Looking for no change for for maybe 15ms
-        PTT_IN_pin_last = PTT_IN_pin;
-        PTT_IN_changed = 0;
-    }
-    else   // state has stayed the same since last look
+    // PTT input is interrupt driven: the edge ISR + one-shot timer already switched the
+    // PTT output pins with debounce and sequencing. Finish the non-time-critical
+    // bookkeeping (prints, band port follow updates) here in loop context.
+    if (ptt_followup_pending)
     {
-        if (((millis() - PTT_IN_debounce_timestamp) > 3) && PTT_IN_changed == 0)
-        {   // change the state of the T/R status
-            DBG_Serial.print(">\n>PTT input IO pin hardware state = ");DBG_Serial.println(PTT_IN_pin);
-            PTT_IN_changed = 1;   // reset changed flag
-            PTT_IN_handler(PTT_IN_pin);  // Set RX or TX state corrected for configured polarity
-            PTT_OUT_handler();   // Set PTT Output state corrected for polarity and set PTT ouput pins
-        } 
+        ptt_followup_pending = 0;
+        PTT_followup();
     }
     
     adRead(); //get and calculate power + SWR values and display them        
@@ -1055,86 +1058,152 @@ void PTT_IN_handler(uint8_t pin_state)   // Normally called from ISR or OTRSP PT
         PTT_State_Change_ms = millis();   // mark the edge so adRead() can briefly guard against Fwd/Ref detector settling glitches
 }
 
-void PTT_OUT_handler(void)   // Uses polarity corrected T/R state tracked in PTT_IN_state.  Set PTT Output to follow (observing it's own Polarity setting)
+// ______________ PTT input interrupt + one-shot sequenced output ____________________
+//
+// The edge ISR restarts a one-shot debounce timer on every PTT input edge. Once the pin
+// has been stable for PTT_DEBOUNCE_US the timer handler switches the sequenced PTT output
+// pins directly (amp sequencer before transverter on key, reverse on release), so PTT
+// response is deterministic and never waits on the main loop (ADC reads, displays, enet).
+// Everything that is not time critical (debug prints, band port follow updates) is
+// deferred to PTT_followup() in loop context via the ptt_followup_pending flag.
+
+void PTT_pin_isr(void)
 {
-    // Set block_PTT flag if we have invalid or specific patterns that are invalid
-    // One case is radio powered on and off toggles the band decoder input lines to all 0's
-    //   and all 1's until the actual band is initialized in the radio.  This could leave a Xvtr keyed up.
-    Band_Decoder_Get_Input();
-    if (Band_Dec_In_Byte == 0x3F || Band_Dec_In_Byte == 0x30 || Band_Dec_In_Byte == 0x00 || Band_Dec_In_Byte == 0xFF)
+    // Every edge restarts the debounce window; action happens in the timer handler.
+    ptt_seq_phase = 1;
+    ptt_seq_timer.end();
+    ptt_seq_timer.begin(PTT_seq_timer_handler, PTT_DEBOUNCE_US);
+}
+
+uint8_t PTT_band_input_invalid(void)
+{
+    // ISR-safe equivalent of the invalid-band PTT blocking check in the old handler:
+    // radio power cycling drives the band decoder inputs to all 0's or all 1's.
+    uint8_t b = 0;
+    bitWrite(b, 0, digitalReadFast(BAND_DEC_IN_0));
+    bitWrite(b, 1, digitalReadFast(BAND_DEC_IN_1));
+    bitWrite(b, 2, digitalReadFast(BAND_DEC_IN_2));
+    bitWrite(b, 3, digitalReadFast(BAND_DEC_IN_3));
+    bitWrite(b, 4, digitalReadFast(BAND_DEC_IN_4));
+    bitWrite(b, 5, digitalReadFast(BAND_DEC_IN_5));
+    b &= 0x3F;
+    if (b == 0x3F || b == 0x30 || b == 0x00)
+        return 1;
+    b = Band_Dec_In_Byte & 0x3F;   // also respect the loop's debounced band input value
+    return (b == 0x3F || b == 0x30 || b == 0x00);
+}
+
+void PTT_seq_timer_handler(void)
+{
+    ptt_seq_timer.end();
+    if (ptt_seq_phase == 1)
     {
-      block_PTT = 1;
-      DBG_Serial.print("PTT Blocked - TX not permitted on Band: ");DBG_Serial.println(Band_Dec_In_Byte, HEX);
-      // In most cases the opto-coupler outputs will be turned on to pull a load to ground to activate it, such as a relay.
-      // With that assumption will force all outpout portst to OFF state when an invalid band is received.
-      // Was using a unused band as a workaround but that wasted 1 or 2 bands (HF and 6M in my test config).
-      // The most common reasons for an invalid band are radio power on and off, and during the initial conifguration period.
-      Band_Decode_A_Output(255);   // set all opto outputs OFF on PCB.
-      Band_Decode_B_Output(255);
-      Band_Decode_C_Output(255);
-      DBG_Serial.print("All outputs forced to OFF");
-      return;
-    }
-    block_PTT = 0;
-    DBG_Serial.println(">All outputs returned to normal");
-    if (PTT_IN_state == TX)   // We are in TX Mode
-    {
-        // Block PTT for invalid bands.  This is intended to cover the observation that when the K3 is turned off then back on, 
-        //    combined with the opto-coupler interface box at the K3 end effects, we see all 0's sent on the input 
-        //    followed by all 1's and PTT line flips to high (TX due to inversion of K3 opto box).
-        //    When the K3 is turned back on, the PTT flips from 1 to 0 (back to RX), Input all 0's, then the 
-        //    input updates to the actual band pattern.  
-        // The bad side effect of PTT on when power is off it keys the PTT relay (amps are off hopefully so no harm) 
-        //    but the Xvtr is always on and it is sent to TX mode.  If any RF flows it would send RF into the output
-        //    of a LNA.  Plus the Xvtr would be stuck in TX until the K3 is back on some day.  Not good.
-        // The long term answer is to remove the inversion of the PTT line at the K3 box. The PTT blocking logic added
-        //    wil handle it though for now.
-        // Hook up the DigOut1 signal at that time and use bit 4 (DigOut) to disable the Xvtr.
-        // The Xvtr can also be disabled by lowering setting either B3 and B4 bits to opposite of normal causing an invalid band input
-        
-        if (EEPROM.read(PTT_OUT_POLARITY) == LOW) // Change this to LOW if NOT using an inverting driver
-        {            
-            digitalWrite(PTT_OUT2, LOW);    // RX is on, TX is ACTIVE LOW so send out a 0 to PTT2 OUT pin )(sequencer for Amps first)
-            delay(SEQ_Delay);
-            digitalWrite(PTT_OUT, LOW);     // TX is on, TX is ACTIVE LOW so send out a 0 to PTT OUT pin(now Xvtr)
-            PTT_OUT_state = LOW;            // this is used when calling Port (A,B,C) update functions in case they follow PTT
-            DBG_Serial.println(">In TX Mode: PTT Output Polarity is LOW");
+        // Debounce window passed with no further edges.
+        uint8_t pin_state = digitalReadFast(BAND_DEC_PTT_IN);
+        uint8_t new_state = (pin_state == ptt_in_polarity_cached) ? TX : RX;   // pin level equal to polarity setting = TX
+        uint8_t state_changed = 0;
+        if (new_state != PTT_IN_state)
+        {
+            PTT_IN_state = new_state;
+            PTT_State_Change_ms = millis();   // adRead() briefly guards against detector settling glitches
+            state_changed = 1;
+        }
+        if (new_state == ptt_out_applied_state)
+        {
+            // Outputs already correct (e.g., a blocked TX returning to RX): refresh the
+            // block state so the loop can restore or keep forcing the band ports.
+            if (state_changed)
+            {
+                block_PTT = PTT_band_input_invalid();
+                ptt_followup_pending = 1;
+            }
+            ptt_seq_phase = 0;
+            return;
+        }
+        if (new_state == TX)
+        {
+            if (PTT_band_input_invalid())
+            {
+                // Refuse to key TX on an invalid band input; outputs stay in RX state.
+                block_PTT = 1;
+                ptt_seq_phase = 0;
+                ptt_followup_pending = 1;
+                return;
+            }
+            block_PTT = 0;
+            digitalWriteFast(PTT_OUT2, ptt_out_polarity_cached);    // key amp sequencer first
         }
         else
-        {        
-            digitalWrite(PTT_OUT2, HIGH);    // RX is on, TX is ACTIVE LOW so send out a 1 to PTT OUT pin (sequencer for Amps first)
-            delay(SEQ_Delay);
-            digitalWrite(PTT_OUT, HIGH);    // TX is on, TX is ACTIVE LOW so send out a 1 to PTT OUT pin (Now Xvtr)
-            PTT_OUT_state = HIGH;           // this is used when calling Port (A,B,C) update functions in case they follow PTT            
-            DBG_Serial.println(">In TX Mode: PTT Output Polarity is HIGH");
+        {
+            // Always unkey on RX, even with an invalid band input (safer than staying keyed).
+            block_PTT = PTT_band_input_invalid();
+            digitalWriteFast(PTT_OUT, !ptt_out_polarity_cached);    // release transverter first
         }
-        DBG_Serial.print(">In TX Mode: PTT Output ON - IO Pin is ");  DBG_Serial.println(PTT_OUT_state); 
+        ptt_seq_phase = 2;
+        if (SEQ_Delay > 0)
+        {
+            ptt_seq_timer.begin(PTT_seq_timer_handler, (uint32_t)SEQ_Delay * 1000);
+            return;
+        }
+        // no sequencing delay configured - fall through to finish immediately
     }
-    else   // We are in RX mode
+    // Phase 2: complete the sequenced pair.
+    if (PTT_IN_state == TX)
     {
-        if (EEPROM.read(PTT_OUT_POLARITY) == LOW) // Change this to LOW if NOT using an inverting driver
-        {
-            digitalWrite(PTT_OUT, HIGH);    // RX is on, TX is ACTIVE LOW so send out a 1 to PTT OUT pin (Sequence Xvtr release first)
-            PTT_OUT_state = HIGH;           // this is used when calling Port (A,B,C) update functions in case they follow PTT
-            delay(SEQ_Delay);
-            digitalWrite(PTT_OUT2, HIGH);    // RX is on, TX is ACTIVE LOW so send out a 1 to PTT OUT pin (Now amps)
-            DBG_Serial.println(">In RX Mode: PTT Output Polarity is LOW");
-        }
-        else
-        {
-            digitalWrite(PTT_OUT, LOW);     // RX is on, TX is ACTIVE HIGH so send out a 0 to PTT OUT pin  (Sequence Xvtr release first)
-            PTT_OUT_state = LOW;            // this is used when calling Port (A,B,C) update functions in case they follow PTT_OUT_state
-            delay(SEQ_Delay);
-            digitalWrite(PTT_OUT2, LOW);    // RX is on, TX is ACTIVE LOW so send out a 1 to PTT OUT pin (now Amps)
-            DBG_Serial.println(">In RX Mode: PTT Output Polarity is HIGH");
-        }
-        DBG_Serial.print(">PTT Output OFF - IO Pin is ");  DBG_Serial.println(PTT_OUT_state); 
+        digitalWriteFast(PTT_OUT, ptt_out_polarity_cached);
+        PTT_OUT_state = ptt_out_polarity_cached;
     }
-        
-    // If any of the output ports (ABC, others) are configured to follow PTT then we need to update those ports now.
-    Band_Decode_A_Output(CouplerSetNum); 
-    Band_Decode_B_Output(AuxNum1);
-    Band_Decode_C_Output(AuxNum2);
+    else
+    {
+        digitalWriteFast(PTT_OUT2, !ptt_out_polarity_cached);
+        PTT_OUT_state = !ptt_out_polarity_cached;
+    }
+    ptt_out_applied_state = PTT_IN_state;
+    ptt_seq_phase = 0;
+    ptt_followup_pending = 1;
+}
+
+void PTT_reevaluate(void)   // loop context: refresh polarity caches and apply the current pin state
+{
+    uint8_t in_pol = EEPROM.read(PTT_IN_POLARITY) ? 1 : 0;     // normalize so the ISR can compare with a 0/1 pin level
+    uint8_t out_pol = EEPROM.read(PTT_OUT_POLARITY) ? 1 : 0;
+    noInterrupts();
+    ptt_in_polarity_cached = in_pol;
+    ptt_out_polarity_cached = out_pol;
+    ptt_out_applied_state = 200;   // force the outputs to be (re)applied
+    ptt_seq_phase = 1;
+    ptt_seq_timer.end();
+    ptt_seq_timer.begin(PTT_seq_timer_handler, PTT_DEBOUNCE_US);
+    interrupts();
+}
+
+void PTT_followup(void)   // loop context: bookkeeping after the ISR path switched the PTT outputs
+{
+    DBG_Serial.print(">PTT Input = ");
+    DBG_Serial.println(PTT_IN_state == TX ? "TX" : "RX");
+#ifdef NEXTION
+    Nextion_PTT_Update(0);   // show the new T/R state on the display
+#endif
+    if (block_PTT)
+    {
+        DBG_Serial.print(">PTT Blocked - TX not permitted on Band: ");
+        DBG_Serial.println(Band_Dec_In_Byte, HEX);
+        // Invalid band input (e.g., radio power cycling): force all opto outputs OFF.
+        Band_Decode_A_Output(255);
+        Band_Decode_B_Output(255);
+        Band_Decode_C_Output(255);
+        DBG_Serial.println(">All outputs forced to OFF");
+    }
+    else
+    {
+        DBG_Serial.print(">PTT Output IO Pin is ");
+        DBG_Serial.println(PTT_OUT_state);
+        // Refresh ports that may be configured to follow PTT.
+        Band_Decode_A_Output(CouplerSetNum);
+        Band_Decode_B_Output(AuxNum1);
+        Band_Decode_C_Output(AuxNum2);
+    }
+    PTT_IN_state_last = PTT_IN_state;
 }
 
 #ifdef NEXTION    
@@ -1588,6 +1657,27 @@ void toPwrGraph_Callback(void *ptr)
     return;
 }
 
+void Nextion_PTT_Update(uint8_t force_update)
+{
+    // Show T/R state in the PTT_CW field: red background in TX, black in RX.
+    static uint8_t shown_state = 200;
+    if (!force_update && shown_state == PTT_IN_state)
+        return;
+    shown_state = PTT_IN_state;
+    if (PTT_IN_state == TX)
+    {
+        PTT_CW.setText("TX");
+        PTT_CW.Set_font_color_pco(65504);        // Yellow text
+        PTT_CW.Set_background_color_bco(63488);  // Red background for TX
+    }
+    else
+    {
+        PTT_CW.setText("RX");
+        PTT_CW.Set_font_color_pco(2016);         // LT Green text
+        PTT_CW.Set_background_color_bco(0);      // Black background for RX
+    }
+}
+
 uint8_t update_Nextion(uint8_t force_update)
 {
     uint8_t temp_value_old = 0, set_temp_max_old = 0, ret;
@@ -1621,6 +1711,7 @@ uint8_t update_Nextion(uint8_t force_update)
     // use page number to refresh each applicable page
     if (force_update || pg == 0) // only send this group of data while on page 0 every 250 ms at most
     { 
+        Nextion_PTT_Update(force_update);   // refresh the T/R indicator (sent on change or page refresh)
         // only send these Page 0 commands if we are on page 0 else we will get invalid data return messages
         // Update float fields on display        
         if (round(FwdPwr*16) != round(FwdPwr_old*16))
@@ -2667,15 +2758,15 @@ void get_remote_cmd()
                                 '\0');       
                             serial_usb_write();  
                         }
-                        if (cmd1 == 59)  // Set or Clear Band Decoder Output translate mode
+                        if (cmd1 == 59)  // Set PTT Input polarity
                         {                          
                             EEPROM.update(PTT_IN_POLARITY,cmd2);
-                            PTT_IN_pin_last = ~PTT_IN_pin_last;
+                            PTT_reevaluate();   // refresh ISR polarity caches and reapply outputs
                         }
-                        if (cmd1 == 58)  // Set or Clear Band Decoder Output translate mode
+                        if (cmd1 == 58)  // Set PTT Output polarity
                         {                          
                             EEPROM.update(PTT_OUT_POLARITY,cmd2);
-                            PTT_IN_pin_last = ~PTT_IN_pin_last;
+                            PTT_reevaluate();   // refresh ISR polarity caches and reapply outputs
                         }
                         if (cmd1 == 57)  // Set or Clear Band Decoder Output translate mode
                         {                          
@@ -3171,6 +3262,7 @@ void reset_EEPROM()
         printf("Erased Byte 0");
         EEPROM_Init_Read();     // load the values into m
         Cal_Table();
+        PTT_reevaluate();       // apply the reset PTT polarities to the ISR caches and outputs
     }
 }
 
@@ -3851,8 +3943,28 @@ uint8_t enet_read(void)
      rx_buffer[0] = _NULL;
      if (count > 0)
      {
-          Udp.read(rx_buffer, Serial_USB_BUFFER_SIZE);
+          if (count >= Serial_USB_BUFFER_SIZE || count >= (int)(sizeof(sdata) - (pSdata2 - sdata)))
+          {
+              DBG_Serial.println("ENET packet too large for command buffer");
+              return 0;
+          }
+          if (Udp.read(rx_buffer, count) != count)
+          {
+              DBG_Serial.println("ENET packet read failed");
+              return 0;
+          }
           rx_buffer[count] = '\0';
+          IPAddress sender_ip = Udp.remoteIP();
+          uint16_t sender_port = Udp.remotePort();
+          bool keepalive = strcmp((char *)rx_buffer, "RFPM_KEEPALIVE") == 0;
+          if (!keepalive || !enet_caller_known)
+          {
+              enet_caller_ip = sender_ip;
+              enet_caller_port = sender_port;
+              enet_caller_known = true;
+          }
+          if (keepalive || strcmp((char *)rx_buffer, "RFPM_SUBSCRIBE") == 0)
+              return 0;
           rx_count = count;          
           DBG_Serial.println(rx_count);
           DBG_Serial.println((char *) rx_buffer);
@@ -3869,14 +3981,11 @@ uint8_t enet_read(void)
 
 uint8_t enet_write(uint8_t *tx_buffer, uint8_t tx_count)
 {   
-    IPAddress remote_ip(192, 168, ip_adr1, dest_ip_adr0); // use EEPROM stored values
-
-    if (enet_ready & EEPROM.read(ENET_ENABLE))   // skip if no enet connection
+    if (enet_ready && enet_caller_known && EEPROM.read(ENET_ENABLE))
     {
         //DBG_Serial.print("ENET Write: ");
         //DBG_Serial.println((char *) tx_buffer);
-        //Udp.beginPacket(HostIP, remoteport);
-        Udp.beginPacket(Udp.remoteIP(), remoteport);
+        Udp.beginPacket(enet_caller_ip, enet_caller_port);
         Udp.write((char *) tx_buffer);
         if (Udp.endPacket())
         {
@@ -3891,48 +4000,17 @@ uint8_t enet_write(uint8_t *tx_buffer, uint8_t tx_count)
 void enet_start(void)
 {
     uint8_t mac[6];
-
-    // Ensure EEPROM is read first
-    IPAddress ip(192, 168, ip_adr1, my_ip_adr0); // use EEPROM stored values
-
-    teensyMAC(mac);   
-    delay(1000);
-    // start the Ethernet  
-    // If using DHCP (leave off the ip arg) works but more difficult to configure the desktop and remote touchscreen clients
-    Ethernet.begin(mac, ip);
-    // Check for Ethernet hardware present
+    char dbg_buf[64];
     enet_ready = 0;
-    if (Ethernet.hardwareStatus() == EthernetNoHardware) 
-    {
-        Serial.println("Ethernet shield was not found.  Sorry, can't run without hardware. :(");
-        //while (true) {
-        //  delay(1); // do nothing, no point running without Ethernet hardware
-        //}
-        enet_ready = 0;  // shut down usage of enet
-    }
-    else
-    {
-        delay(1000);
-        Serial.print("Ethernet Address = ");
-        Serial.println(Ethernet.localIP());
-        delay(5000);
-        if (Ethernet.linkStatus() == LinkOFF) 
-        {
-        Serial.println("Ethernet cable is not connected.");
-        enet_ready = 0;
-        }
-        else
-        {  
-        enet_ready = 1;
-        delay(100);
-        Serial.println("Ethernet cable connected.");
-        // start UDP
-        Udp.begin(localPort);
-        #ifdef Nex_UDP
-            //Udp_Nex.begin(localPort+2);
-        #endif
-        }
-    }
+    teensyMAC(mac);
+    snprintf(dbg_buf, sizeof(dbg_buf), ">MAC = %02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    DBG_Serial.println(dbg_buf);
+    // Non-blocking: a zero timeout skips Ethernet.begin()'s wait loop. The FNET stack and
+    // link watcher are initialized, then DHCP runs in the background (FNET poll timer)
+    // whenever the link is up. The main loop polls localIP() to finish bring-up, so local
+    // GPIO control (PTT, band decoding) is never delayed by networking.
+    Ethernet.begin(mac, 0, 1000);
+    enet_stack_started = 1;
 }
 
 /*  Mod required for NativeEthernet.cpp file in Ethernet.begin class.  

@@ -1,5 +1,32 @@
 ## RF-Power-Meter
 
+The Teensy 4.1 PCB V1 obtains its address by DHCP. Reserve each wattmeter's
+address using its MAC address (printed on the debug serial line at startup
+along with the leased address) and configure that address in its desktop app.
+The meter always runs standalone: local GPIO signalling (PTT in/out, band
+decoding) is processed immediately and never waits on networking or USB. The
+PTT input is interrupt driven: outputs switch a fixed 3 ms debounce after the
+input settles, with the configured 2 ms amp/transverter sequencing, regardless
+of what the main loop is doing. TX keying is still blocked on invalid band
+inputs, and a release to RX now always unkeys even if the band input is
+invalid. DHCP acquisition runs entirely in the background; the main loop only
+performs cheap non-blocking checks, so a missing cable or unresponsive DHCP
+server has no effect on local control.
+The wattmeter listens on UDP port `7941` and sends replies and telemetry to
+the IP address and source port of the latest caller. The desktop uses one
+automatically assigned local port for both sending and receiving. The optional,
+experimental Nextion UDP path is unchanged.
+
+The rotator listens on UDP port `7946`. The first desktop to contact it owns
+control; other callers receive a busy response and their commands are rejected.
+The owner sends a keepalive every two seconds and releases ownership on exit.
+Ownership expires after ten seconds without contact; a waiting desktop then
+automatically acquires it. Releasing control does not stop a movement already
+underway.
+
+This UDP protocol requires updating both desktop apps, both wattmeters and the
+rotator firmware together; older fixed-destination-port versions are not
+compatible. No wattmeter telemetry is sent until a client contacts it.
 
 ### 11/24/2026 - v2.8.2
 1. Several improvements around RF power measurement speed and accuracy
@@ -369,12 +396,13 @@ A configuration edit screen is available in the menu.  It handles things like ca
 
 The two desktop instances share the power-calibration workflow but retain these station-specific defaults:
 
-| Instance | Rig name | Meter ID | Meter IP | UDP listen/send | WSJT-X port | Power display | Sensor calibration controls |
+| Instance | Rig name | Meter ID | Reserved meter IP | Meter UDP port | WSJT-X port | Power display | Sensor calibration controls |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Desktop_App` | Cabinet | 100 | 192.168.2.188 | 7942 / 7943 | 2238 | Hidden | Shown |
-| `Desktop_App_190` | K3 w/2M Amp | 101 | 192.168.2.190 | 7940 / 7941 | 2239 | Forward only | Hidden |
+| `Desktop_App` | Cabinet | 100 | 192.168.2.188 | 7941 | 2238 | Hidden | Shown |
+| `Desktop_App_190` | K3 w/2M Amp | 101 | 192.168.2.190 | 7941 | 2239 | Forward only | Hidden |
 
-Both instances enable the rotor and listen on UDP port 7947; running both on the same host can cause a port-binding conflict. Disable the rotor in one instance if it is not needed there.
+Both instances can run on the same host without a rotor port-binding conflict,
+but only one can control the rotator at a time.
 
 For the Teensy 4.1 PCB V1 and `Desktop_App_190`, select the band and measure a steady carrier at each known level; high must exceed low, and Watts must be positive. The desktop waits for each meter response before enabling calibration. Use Cal Fwd or Cal Ref for the detector being calibrated, then Save to Meter to store the result in EEPROM. The meter calculates slope as the voltage change divided by the power change in dBm; its offset includes the configured coupling factor. Repeat both measurements after changing bands. Identical detector voltages cannot produce a usable calibration.
 

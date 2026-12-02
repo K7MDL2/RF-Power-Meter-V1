@@ -27,8 +27,48 @@ uint8_t enet_read(void)
      rx_buffer[0] = _NULL;
      if (count > 0)
      {
-          Udp.read(rx_buffer, BUFFER_SIZE);
+          if (count > 255 || count >= (int)(sizeof(sdata) - (pSdata2 - sdata)))
+          {
+              Serial.println("RTR1-ENET packet too large for command buffer");
+              return 0;
+          }
+          if (Udp.read(rx_buffer, count) != count)
+          {
+              Serial.println("RTR1-ENET packet read failed");
+              return 0;
+          }
           rx_buffer[count] = '\0';
+          IPAddress sender_ip = Udp.remoteIP();
+          uint16_t sender_port = Udp.remotePort();
+          if (enet_caller_known && millis() - enet_caller_last_seen >= ENET_CALLER_TIMEOUT_MS)
+              enet_caller_known = false;
+          bool is_owner = enet_caller_known && sender_ip == enet_caller_ip && sender_port == enet_caller_port;
+          if (strcmp((char *)rx_buffer, "RFPM_RELEASE") == 0)
+          {
+              if (is_owner)
+                  enet_caller_known = false;
+              return 0;
+          }
+          if (enet_caller_known && !is_owner)
+          {
+              Udp.beginPacket(sender_ip, sender_port);
+              Udp.write("RTR1-BUSY");
+              if (!Udp.endPacket())
+                  Serial.println("RTR1-ENET busy response failed");
+              return 0;
+          }
+          if (!enet_caller_known)
+          {
+              enet_caller_ip = sender_ip;
+              enet_caller_port = sender_port;
+              enet_caller_known = true;
+              pSdata1 = pSdata2 = sdata;
+              sdata[0] = '\0';
+          }
+          enet_caller_last_seen = millis();
+          if (strcmp((char *)rx_buffer, "RFPM_KEEPALIVE") == 0 ||
+              strcmp((char *)rx_buffer, "RFPM_SUBSCRIBE") == 0)
+              return 0;
           rx_count = count;          
           Serial.println(rx_count);
           Serial.println((char *) rx_buffer);
@@ -47,15 +87,15 @@ uint8_t enet_read(void)
 //
 uint8_t enet_write(uint8_t *tx_buffer, uint8_t tx_count)
 {   
-   if (enet_ready)   // skip if no enet connection
+   if (enet_ready && enet_caller_known)
    {
        if (DBG==6) Serial.print("RTR1-ENET Write: ");
        if (DBG==6) Serial.println((char *) tx_buffer);
-       //Udp.beginPacket(remote_ip, remoteport);
-       Udp.beginPacket(Udp.remoteIP(), remoteport);  // respond to last client that gave a command
+       Udp.beginPacket(enet_caller_ip, enet_caller_port);
        Udp.write((char *) tx_buffer);
-       Udp.endPacket();
-       return 1;
+       if (Udp.endPacket())
+           return 1;
+       Serial.println("RTR1-ENET Write Failed");
    }
    return 0;
 } 

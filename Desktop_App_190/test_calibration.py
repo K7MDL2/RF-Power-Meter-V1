@@ -139,14 +139,14 @@ class ConfigurationTests(unittest.TestCase):
     def test_instance_defaults_and_sensor_controls(self):
         for path, expected, sensor_controls in (
             (CalibrationCabinetTests.app_path,
-             ("Cabinet", "100", "192.168.2.188", 7942, 7943, 2238, 2), True),
+             ("Cabinet", "100", "192.168.2.188", 7941, 2238, 2), True),
             (Calibration190Tests.app_path,
-             ("K3 w/2M Amp", "101", "192.168.2.190", 7940, 7941, 2239, 1), False),
+             ("K3 w/2M Amp", "101", "192.168.2.190", 7941, 2239, 1), False),
         ):
             with self.subTest(path=path):
                 tree = ast.parse(path.read_text(encoding="utf-8"))
                 keys = ("myRig", "myRig_meter_ID", "IPADDR_OF_METER",
-                        "PORTNUM_OF_METER_LISTEN", "PORTNUM_OF_METER_SENDTO",
+                        "PORTNUM_OF_METER_SENDTO",
                         "WSJTX_UDP_PORT", "HIDE_POWER_INFO")
                 values = {}
                 for node in tree.body:

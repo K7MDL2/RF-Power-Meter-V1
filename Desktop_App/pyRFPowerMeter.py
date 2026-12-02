@@ -73,7 +73,7 @@ version_string = "RF Wattmeter Remote\nby K7MDL\nV2.8.2 November 24, 2026"
 #
 #   Ethernet usage:
 #       This app now supports UDP communication with the RF Meter/band decoder as an alternative the USB Serial (only one used at a time).
-#       Configure the static IP and Ports for your network in the #defines below.  This was implemented in its own thread. WSJTX and Serial are the other 2.  
+#       Configure the reserved meter IP and device port below. WSJTX and Serial use separate threads.
 #       The serial thread is stopped and started with the GUI ON/OFF button.  It will turn off on detection of serial port issues.
 #       Press the button to restore coms once fixed.  If UDP is chosen at statup instead of a COM port, the serial thread is disabled from startup. 
 #       At startup "UDP" will be at the start of the USB comm ports list, choose this to use UDP for meter and decoder control.  
@@ -170,11 +170,9 @@ HIDE_POWER_INFO = 2   # set to 0 to show (normal) or 1 to hide Ref and SWR info 
 ROTOR_ENABLE = 1  # 1 is ENABLED, any other value or commented out is DISABLED
 myRotator_meter_ID = "100"        #  Change to match the meterIS in your rotator.
 IPADDR_OF_ROTOR = '192.168.2.189'  # for rotator controller
-PORTNUM_OF_ROTOR_LISTEN = 7947     # for rotator controller
-PORTNUM_OF_ROTOR_SENDTO = 7946     # for rotator controller
+PORTNUM_OF_ROTOR_SENDTO = 7946     # rotator's UDP port
 IPADDR_OF_METER = '192.168.2.188'   # for RF Wattmeter/Band Decoder
-PORTNUM_OF_METER_LISTEN = 7942      # for RF Wattmeter/Band Decoder - listen for packets from the meter at this port number
-PORTNUM_OF_METER_SENDTO = 7943      # for RF Wattmeter/Band Decoder - send packets to the meter at this port number
+PORTNUM_OF_METER_SENDTO = 7941      # wattmeter's UDP port
 #MY_UDP_IP = '224.255.0.1'       # multicast address and port alternative
 MY_UDP_IP = "127.0.0.1"        # default local machine address
 WSJTX_UDP_PORT = 2238  #2237 normal            # change to match your WSJTX source of data port number. 2237 is a common WSJTX default port.  See below for more info...
@@ -266,6 +264,7 @@ update_cfg_win_callback = None
 meter_sock = None
 rotor_action = ["",""]
 rotor_sock = None
+rotor_busy = False
 rotor_data = ["","","","","","","","","","",""]
 send_rotor_cmd_flag = False
 rotor_cmd = ""
@@ -298,16 +297,27 @@ class UDP_Rotor(Thread):
     def stop(self):
         # Call this from another thread to stop the serial handling process
         self.keep_running_UDP_Rotor = False
-        t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        t.close()
         print(" UDP Rotor Control Network Thread Stopping ^^^^^^^^^^")
 
     def run(self):
-        # This will run when you call .start method
-        while self.keep_running_UDP_Rotor:
-            self.UDP_Rotor_Rx()
-            self.UDP_Rotor_Tx()
-            time.sleep(0.05)
+        next_keepalive = 0
+        try:
+            while self.keep_running_UDP_Rotor:
+                if time.monotonic() >= next_keepalive:
+                    try:
+                        rotor_sock.sendto(b"RFPM_KEEPALIVE", (IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+                    except OSError as e:
+                        print("Rotator keepalive failed: {}".format(e))
+                    next_keepalive = time.monotonic() + 2
+                self.UDP_Rotor_Rx()
+                self.UDP_Rotor_Tx()
+                time.sleep(0.05)
+        finally:
+            try:
+                rotor_sock.sendto(b"RFPM_RELEASE", (IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+            except OSError as e:
+                print("Rotator release failed: {}".format(e))
+            rotor_sock.close()
 
     def UDP_Rotor_Tx(self):
         global rotor_cmd
@@ -318,26 +328,20 @@ class UDP_Rotor(Thread):
         if (send_rotor_cmd_flag == True and ROTOR_ENABLE == 1):  
             print("Send UDP Rotor Commands")
             send_rotor_cmd_flag = False  
-            # Send out to ethernet via UDP also if enabled
-            # initialize a socket, think of it as a cable
-            # SOCK_DGRAM specifies that this is UDP
-            t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 # send the command
                 m = "{},120,{},{},{}" .format(myRotator_meter_ID,rotor_cmd,rotor_cmd_data,'\n').encode()
-                t.sendto(m, (IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+                rotor_sock.sendto(m, (IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
                 print("TX to Rotator Controller Msg = {}" .format(m)) 
-            except Exception as e:
+            except OSError as e:
                 print("TX to Rotator Controller FAILED Error = {}" .format(e)) 
-                #pass
-            # close the socket
-            t.close() 
         #time.sleep(0.1) 
            
     def UDP_Rotor_Rx(self):
         global rotor_sock
         global rotor_data
         global rotor_action
+        global rotor_busy
         buf = {}
         r_data = None
         
@@ -348,6 +352,13 @@ class UDP_Rotor(Thread):
                 #if sender > 1000: print(sender)    # just gets rid of unused var error, does nothing for us here.
                 #print("Received message before decode: {}" .format(buf))
                 r_data = buf.decode()
+                if r_data == "RTR1-BUSY":
+                    if not rotor_busy:
+                        print("Rotator busy: another desktop has control")
+                    rotor_busy = True
+                    return
+                if r_data.startswith("RTR1"):
+                    rotor_busy = False
                 
                 #try:
                 #    r_data = buf.decode("utf-8")  #encoding='ascii', errors='ignore')
@@ -401,16 +412,26 @@ class UDP_Meter(Thread):
     def stop(self):
         # Call this from another thread to stop the serial handling process
         self.keep_running_UDP = False
-        t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        t.close()
         print(" UDP Network Thread Stopping ^^^^^^^^^^")
 
     def run(self):
-        # This will run when you call .start method
-        while self.keep_running_UDP:
-            self.UDP_Rx()
-            self.UDP_Tx()
-            time.sleep(0.05)
+        next_keepalive = 0
+        subscribed = False
+        try:
+            while self.keep_running_UDP:
+                if time.monotonic() >= next_keepalive:
+                    try:
+                        message = b"RFPM_KEEPALIVE" if subscribed else b"RFPM_SUBSCRIBE"
+                        meter_sock.sendto(message, (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+                        subscribed = True
+                    except OSError as e:
+                        print("Meter subscription/keepalive failed: {}".format(e))
+                    next_keepalive = time.monotonic() + 2
+                self.UDP_Rx()
+                self.UDP_Tx()
+                time.sleep(0.05)
+        finally:
+            meter_sock.close()
     
     def UDP_Tx(self):
         global send_meter_cmd_flag
@@ -422,20 +443,13 @@ class UDP_Meter(Thread):
         if (comms == None and send_meter_cmd_flag == True):  
             print("send commands")
             send_meter_cmd_flag = False  
-            # Send out to ethernet via UDP also if enabled
-            # initialize a socket, think of it as a cable
-            # SOCK_DGRAM specifies that this is UDP
-            t = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 # send the command
                 m = "{},120,{},{},{}" .format(myRig_meter_ID,cmd,cmd_data,'\n').encode()
-                t.sendto(m, (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+                meter_sock.sendto(m, (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
                 print("TX to CPU Msg = {}" .format(m)) 
-            except Exception as e:
+            except OSError as e:
                 print("TX to CPU FAILED Error = {}" .format(e)) 
-                #pass
-            # close the socket
-            t.close() 
         #time.sleep(0.1) 
            
     def UDP_Rx(self):
@@ -455,6 +469,8 @@ class UDP_Meter(Thread):
                 #print(s_data)
                 #try:
                 s_data = buf.decode(encoding="utf-8", errors='ignore')
+                if not s_data:
+                    return
                 #except:
                 #    s_data = buf.decode("ascii", errors='ignore')
                 if s_data[0] == ">":
@@ -1304,7 +1320,8 @@ class App(tk.Frame):
                 self.SWR_a.configure(text='{0:4.1f}  ' .format(swr), font=('Helvetica', 12, 'bold'), bg="light green", fg="black", width=4) 
 
         if ROTOR_ENABLE == 1:
-            self.AZ.configure(text='{} deg    {}' .format(rotor_data[10], rotor_action[0]), anchor="w")
+            text = "Rotator busy" if rotor_busy else '{} deg    {}'.format(rotor_data[10], rotor_action[0])
+            self.AZ.configure(text=text, anchor="w")
             #self.AZ_action.configure(text='{}W' .format(rotor_action), width=6)
 
 
@@ -1562,8 +1579,8 @@ class App(tk.Frame):
             print(" main loop starting up UDP!")
             self.udp_meter = UDP_Meter()            
             meter_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  #UDP
-            meter_sock.bind(("", PORTNUM_OF_METER_LISTEN))
-            meter_sock.settimeout(1.0)
+            meter_sock.bind(("", 0))
+            meter_sock.settimeout(0.2)
             self.udp_meter.start()
             #pass 
         else:
@@ -1579,11 +1596,13 @@ class App(tk.Frame):
     def start_UDP_rotor(self):
         global rotor_sock
 
+        if self.udp_rotor and self.udp_rotor.is_alive():
+            return
         print(" main loop starting up UDP Rotor!")
         self.udp_rotor = UDP_Rotor()            
         rotor_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  #UDP
-        rotor_sock.bind(("", PORTNUM_OF_ROTOR_LISTEN))
-        rotor_sock.settimeout(1.0)
+        rotor_sock.bind(("", 0))
+        rotor_sock.settimeout(0.2)
         self.udp_rotor.start()
 
     def NewFile(self):

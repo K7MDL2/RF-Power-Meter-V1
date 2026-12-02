@@ -52,20 +52,19 @@
     //  0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xEC
     //};
 
-    // WATTMETER IP ADDRESS
-    // some defaults to get started with to be stored in EEPROM.  Can be updated by remote commands
+    // Legacy EEPROM address defaults, still used by the optional Nex_UDP feature.
+    // The wattmeter's own address is assigned by DHCP.
     #define DEF_NET_IP_ADR1       192
     #define DEF_NET_IP_ADR2       168
     #define DEF_SUBNET_IP_ADR1      2   // byte 3D - shared subnet byte ex: (192, 168, DEF_SUBNET_IP_ADR1, DEF_MY_IP_ADR0)
     #define DEF_MY_IP_ADR0        190   //188   // byte 3E - My ipadress static IP address byte (192, 168, DEF_SUBNET_IP_ADR1, DEF_MY_IP_ADR0)
    
-    // Desktop Monitor App Address (last byte - same subnet as device)
-    #define DEF_DEST_IP_ADR0       65   // byte 3F - Desination IP Address static IP (DEF_NET_IP_ADR1, DEF_NET_IP_ADR2, DEF_SUBNET_IP_ADR1, DEF_DEST_IP_ADR0) (old value 199)
+    // Destination for the optional Nex_UDP feature.
+    #define DEF_DEST_IP_ADR0       65   // byte 3F - destination IP last byte
 
     uint8_t ip_adr1       = DEF_SUBNET_IP_ADR1;   // set up defaults
     uint8_t my_ip_adr0    = DEF_MY_IP_ADR0;    
     uint8_t dest_ip_adr0  = DEF_DEST_IP_ADR0;
-    //char HostIP[] = "192.168.2.65";   // this seems to work best for enet_write() function
 
     // delay between serial and ethernet packet send to remote
     #define PTT_MSG_DELAY    105   // Nice to have PTT reflected on the remote scxreen closer to real time
@@ -80,11 +79,9 @@
     char packetBuffer[UDP_TX_PACKET_MAX_SIZE];  // buffer to hold incoming packet,
     char ReplyBuffer[] = "Random Reply";        // a string to send back
 
-   // HOST IP ADDRESS (WHERE the DESKTOP APP is RUN FROM - HARD CODED HERE!)
-   //Udp.beginPacket(Udp.remoteIP(), Udp.remotePort());
-   //IPAddress ip(DEF_NET_IP_ADR1, DEF_NET_IP_ADR2, ip_adr1, my_ip_adr0); // use EEPROM stored values
-   //IPAddress remote_ip(DEF_NET_IP_ADR1, DEF_NET_IP_ADR2, DEF_SUBNET_IP_ADR1, DEF_DEST_IP_ADR0);  // destination  IP (desktop app or remote display Arduino
-   unsigned int remoteport = 7940;    // the destination port to SENDTO (a remote display or Desktop app)
+   IPAddress enet_caller_ip;
+   uint16_t enet_caller_port = 0;
+   bool enet_caller_known = false;
    unsigned int remoteport_Nex = 7942;    // the destination port to SENDTO (a remote display or Desktop app)
    
     // An EthernetUDP instance to let us send and receive packets over UDP
@@ -250,6 +247,7 @@ uint8_t Band_Dec_OutA_Byte;     // Byte representing pattern for Port A (which i
 uint8_t Band_Dec_OutB_Byte;
 uint8_t Antenna_Select;         // byte value pattern overlaid on any nnumber of port pins.  Set bit commands break out which pins are used
 uint8_t SEQ_Delay = 2; //25;         // milliseconds delay between PTT Out 1 and PTT Out 2 for sequencing transverter and amps PTT
+#define PTT_DEBOUNCE_US  3000        // PTT input must be stable this long before switching outputs (tunable)
 
 #define RX 0
 #define TX 1
@@ -376,7 +374,7 @@ float total_Ref = 0;                  // the running total
 // SWR for a short window instead of the old blocking retry/delay loop.
 #define PTT_SWR_HOLDOFF_MS   (60u)
 #define PTT_SWR_SPIKE_DELTA  (1.5f)  // how far above the current filtered SWR counts as a suspect spike near an edge
-uint32_t PTT_State_Change_ms = 0;   // timestamp of last confirmed PTT_IN_state transition, set in PTT_IN_handler()
+volatile uint32_t PTT_State_Change_ms = 0;   // timestamp of last confirmed PTT_IN_state transition, set in the PTT debounce handler
 uint8_t EE_PGM_Status = 0u;
 uint8_t EE_PGM_Failed;
 uint8_t rx_buffer[Serial_USB_BUFFER_SIZE];
@@ -397,7 +395,7 @@ float value1_last;
 char AuxCmd0[20];
 uint8_t AuxNum1, AuxNum2;  // N1MM OTRSP serial protocol control for 4 2 4 bit IO ports for antenna and transverter control.  See OTRSP.C
 uint8_t decoder_band_last = 200;
-uint8_t PTT_IN_state = 0;                 // This is the state of PTT Input RX or TX independent of polarity. 1 is TX, 0 is RX.
+volatile uint8_t PTT_IN_state = 0;        // This is the state of PTT Input RX or TX independent of polarity. 1 is TX, 0 is RX.
                                           // Polarity is used to interpret the input signal to set state to RX or TX.                                        
 uint8_t PTT_IN_state_last = 200;          // Track changes
 //uint8_t PTT_IN_polarity = 0;            // 1 is ACTIVE HIGH, 0 is ACTIVE LOW.   If a input pin is low and Polarity is 0, then we have TX.
@@ -412,18 +410,24 @@ uint8_t CW_KEY_OUT_state_last = 200;      // Track changes
 //uint8_t CW_KEY_OUT_polarity = 0;        // 1 is ACTIVE HIGH, 0 is ACTIVE LOW. 
 // Generally this will follow OTRSP and and state will be ignored, but polarity will still apply.  
 // If an input pin is ever assigned to a CW key input then state will be needed like for PTT input
-unsigned long PTT_IN_debounce_timestamp = 0;
-uint8_t PTT_IN_pin = 0;
-uint8_t PTT_IN_pin_last = 200;  // Force process to set proper state at startup
-uint8_t PTT_IN_changed = 200;   // Force process to set proper state at startup
+// PTT input is interrupt driven: an edge ISR restarts a one-shot debounce timer whose
+// handler switches the sequenced PTT output pins directly, so local PTT response is
+// deterministic and independent of main loop timing. The loop finishes the bookkeeping.
+volatile uint8_t ptt_in_polarity_cached = 0;   // RAM copies of the EEPROM polarities; ISRs must not read EEPROM
+volatile uint8_t ptt_out_polarity_cached = 0;
+volatile uint8_t ptt_out_applied_state = 200;  // last T/R state fully applied to both PTT output pins
+volatile uint8_t ptt_seq_phase = 0;            // 0 idle, 1 debounce wait, 2 second sequenced pin pending
+volatile uint8_t ptt_followup_pending = 0;     // loop runs PTT_followup() (prints, port-follow updates)
+IntervalTimer ptt_seq_timer;
 uint8_t PortA_state = 0;
 uint8_t PortB_state = 0;
 uint8_t PortC_state = 0;
 uint8_t enet_ready = 0;
-unsigned long enet_start_fail_time = 0;
+uint8_t enet_stack_started = 0;   // FNET stack initialized; DHCP then runs in the background
+unsigned long enet_poll_time = 0;
 unsigned long wd_timestamp = 0;
 uint8_t WD_reset_flag = 0;
-uint8_t block_PTT = 0;
+volatile uint8_t block_PTT = 0;   // set from the PTT ISR path; blocks TX keying on invalid band input
 
 //---------------------------------------------------------
 // Icom Analog (ACC) and C-IV Serial 
