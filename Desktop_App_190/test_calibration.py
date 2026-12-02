@@ -173,6 +173,23 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class StartupConfigTests(unittest.TestCase):
+    def test_config_directory_uses_executable_when_frozen(self):
+        for path in (CalibrationCabinetTests.app_path, Calibration190Tests.app_path):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            assignment = next(node for node in tree.body
+                              if isinstance(node, ast.Assign)
+                              and any(isinstance(target, ast.Name) and target.id == "APP_DIR"
+                                      for target in node.targets))
+            code = compile(ast.Module(body=[assignment], type_ignores=[]), str(path), "exec")
+            for frozen in (False, True):
+                with self.subTest(path=path, frozen=frozen), tempfile.TemporaryDirectory() as folder:
+                    script = os.path.join(folder, "script", "app.py")
+                    executable = os.path.join(folder, "executable", "app.exe")
+                    ns = {"os": os, "sys": types.SimpleNamespace(frozen=frozen, executable=executable),
+                          "__file__": script}
+                    exec(code, ns)
+                    self.assertEqual(ns["APP_DIR"], os.path.dirname(executable if frozen else script))
+
     def test_config_and_state_round_trip(self):
         names = ("read_last_config_path", "write_last_config_path",
                  "read_startup_config", "write_startup_config", "valid_ip_address")

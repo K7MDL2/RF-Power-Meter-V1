@@ -277,7 +277,7 @@ TX_Status = "0"  # 0 is RX, 1 is TX state, updated by message 173 from meer for 
 # The startup dialog saves its selections (port, meter ID, optional meter IP address)
 # to a JSON config file. A state file remembers the last config file used so it is
 # reloaded on the next start. Browse in the dialog opens a different config file.
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 STATE_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_state.json")
 DEFAULT_CONFIG_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_config.json")
 
@@ -3377,7 +3377,8 @@ if __name__ == '__main__':
                 meterid_listbox.see(idx)
                 meterid_label.configure(text='Meter ID: {}' .format(meter_id))
             ip_var.set(str(cfg.get("meter_ip", "")))
-            config_label.configure(text='Config: {}' .format(config_path[0]))
+            config_path_var.set(config_path[0])
+            config_entry.xview_moveto(1)
 
         def Browse():
             path = askopenfilename(parent=dialog, title="Open startup config file",
@@ -3466,8 +3467,11 @@ if __name__ == '__main__':
         ip_entry = tk.Entry(dialog, textvariable=ip_var, font=('Helvetica',10), width=15)
         ip_entry.place(x=230, y=144)
 
-        config_label = tk.Label(dialog, text='Config: {}' .format(config_path[0]), font=('Helvetica',8))
+        config_label = tk.Label(dialog, text='Config:', font=('Helvetica',8))
         config_label.place(x=20, y=170)
+        config_path_var = tk.StringVar()
+        config_entry = tk.Entry(dialog, textvariable=config_path_var, state='readonly', font=('Helvetica',8))
+        config_entry.place(x=68, y=168, height=24, width=257)
         browse_btn = tk.Button(dialog, text='Browse...', font=('Helvetica',9), command = Browse)
         browse_btn.place(x=335, y=168, height=24, width=70)
 

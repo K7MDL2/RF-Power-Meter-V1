@@ -406,9 +406,10 @@ The startup dialog (shown when no valid port is given on the command line) lists
 UDP and USB serial ports, the meter ID, and an optional meter IP address that
 overrides the built-in default for that run. Pressing OK saves the selections
 (port, meter ID, meter IP) to a JSON config file and remembers that file in a
-small state file next to the script, so the same selections load on the next
-start. Browse opens a different config file, letting one app folder keep
-per-station config files.
+small state file next to the script (or executable), so the same selections
+load on the next start. Browse opens a different existing config file, letting
+one app folder keep per-station config files. For the Windows executable,
+choose a writable folder so the config and state files can be saved.
 
 One simple feature of the app is to turn the SWR value field background red for SWR value > 3.0 (or any number you want in the script). If using WSJT-X the app will automatically load the Power Meter’s calibration set to match the current radio frequency band. Otherwise there are manual band buttons in the app to change the meter’s current calibration set. The Python script code contains lots of usage and configuration details in the comments at top of the file.  The Nextion display, if used, also uses color on any of the voltages, temps, current and SWR to indicate maximum value exceeded.  
 
