@@ -85,6 +85,9 @@ uint16_t RotorPosCounts;
 uint16_t RotorPosCounts_raw;
 uint8_t SlowdownDegrees = 6;
 uint8_t MoveRotor = STOP;
+uint8_t last_motion_state = 0;   // dedupes Moving FAST/SLOW status messages; reset in allOff()
+unsigned long relay_settle_time = 0;        // set by allOff(); motion relays stay out until settled
+#define RELAY_SETTLE_MS 250                 // break-before-make deadtime after any allOff()
 uint8_t MovetoPreset = 0;
 unsigned long stall_detect_timer = 0;
 uint8_t STALL_DETECT_DISTANCE = 4;  // number of degrees rotor needs to move to reset timeout timer

@@ -1,5 +1,15 @@
 ## RF-Power-Meter
 
+### 12/1/2026 - v3.0.0 - DHCP, non-blocking networking, interrupt-driven PTT, startup config files
+1. Teensy wattmeter and rotator now obtain their addresses by DHCP; use DHCP reservations per MAC (printed on the serial console at startup). EEPROM layout and calibration are unchanged.
+2. All networking is non-blocking: DHCP runs in the background and local GPIO control (PTT, band decoding, rotor movement and stall detection) never waits on networking. Recovers automatically from cable pulls.
+3. UDP replies and telemetry go to the latest caller's source IP/port; desktop apps use one auto-assigned local port with subscribe/keepalive messages. The rotator grants exclusive control to the first caller (10 second lease, released on exit); other callers get a busy response.
+4. The wattmeter PTT input is interrupt driven: outputs switch about 5 ms after the input settles (3 ms debounce + 2 ms amp/transverter sequencing) independent of loop activity. Release to RX now always unkeys, even on an invalid band input. The Nextion now shows TX (red) / RX (green) from the hardware PTT path.
+5. Desktop startup dialog adds an optional meter IP address entry and saves its selections (port, meter ID, meter IP) to a JSON config file with Browse support; the last config file used is reloaded on the next start.
+6. Fixed a rotator teensyMAC() buffer overflow that could corrupt memory and hang startup.
+7. This UDP protocol is not compatible with pre-3.0 firmware or desktop apps; update them together.
+
+Additional info:
 The Teensy 4.1 PCB V1 obtains its address by DHCP. Reserve each wattmeter's
 address using its MAC address (printed on the debug serial line at startup
 along with the leased address) and configure that address in its desktop app.
@@ -391,6 +401,14 @@ Hardware pictures can be seen on the project Wiki pages, more on my website.
  
 ### RF Remote Power Meter application:
 The RF Remote Power Meter companion application is a small GUI display app that monitors the Power Meter USB serial data information containing comma delimited character strings representing Meter ID, Message Type, and a variable data payload based on message type.  For example: Forward Power dBm, Reflected Power dBm, Forward Power W, Reflected Power W, and SWR. Calibration data is sent and received also along withi status messages.
+
+The startup dialog (shown when no valid port is given on the command line) lists
+UDP and USB serial ports, the meter ID, and an optional meter IP address that
+overrides the built-in default for that run. Pressing OK saves the selections
+(port, meter ID, meter IP) to a JSON config file and remembers that file in a
+small state file next to the script, so the same selections load on the next
+start. Browse opens a different config file, letting one app folder keep
+per-station config files.
 
 One simple feature of the app is to turn the SWR value field background red for SWR value > 3.0 (or any number you want in the script). If using WSJT-X the app will automatically load the Power Meter’s calibration set to match the current radio frequency band. Otherwise there are manual band buttons in the app to change the meter’s current calibration set. The Python script code contains lots of usage and configuration details in the comments at top of the file.  The Nextion display, if used, also uses color on any of the voltages, temps, current and SWR to indicate maximum value exceeded.  
 

@@ -1,5 +1,8 @@
 import ast
+import json
 import math
+import os
+import tempfile
 import time
 import types
 import unittest
@@ -12,6 +15,14 @@ def load_classes(path):
                and node.name in ("PowerCalibration", "Power_Data")]
     namespace = {"math": math, "time": time}
     exec(compile(ast.Module(body=classes, type_ignores=[]), str(path), "exec"), namespace)
+    return namespace
+
+
+def load_functions(path, names, namespace):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name in names]
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
     return namespace
 
 
@@ -159,6 +170,37 @@ class ConfigurationTests(unittest.TestCase):
                 found = any(isinstance(node, ast.Attribute) and node.attr == "Cal_Temp_btn"
                             and isinstance(node.ctx, ast.Store) for node in ast.walk(window))
                 self.assertEqual(found, sensor_controls)
+
+
+class StartupConfigTests(unittest.TestCase):
+    def test_config_and_state_round_trip(self):
+        names = ("read_last_config_path", "write_last_config_path",
+                 "read_startup_config", "write_startup_config", "valid_ip_address")
+        for path in (CalibrationCabinetTests.app_path, Calibration190Tests.app_path):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as folder:
+                ns = {"json": json, "os": os,
+                      "STATE_FILE": os.path.join(folder, "state.json"),
+                      "DEFAULT_CONFIG_FILE": os.path.join(folder, "default.json")}
+                load_functions(Path(path), names, ns)
+
+                self.assertTrue(ns["valid_ip_address"]("192.168.2.190"))
+                for bad in ("192.168.2", "1.2.3.256", "a.b.c.d", "1.2.3.4.5", "", "1.2.3.-4"):
+                    self.assertFalse(ns["valid_ip_address"](bad), bad)
+
+                # no state file yet: fall back to the default config path
+                self.assertEqual(ns["read_last_config_path"](), ns["DEFAULT_CONFIG_FILE"])
+
+                config_file = os.path.join(folder, "station.json")
+                self.assertTrue(ns["write_startup_config"](config_file, "UDP", "101", "192.168.2.190"))
+                ns["write_last_config_path"](config_file)
+                self.assertEqual(ns["read_last_config_path"](), config_file)
+                self.assertEqual(ns["read_startup_config"](config_file),
+                                 {"port": "UDP", "meter_id": "101", "meter_ip": "192.168.2.190"})
+
+                # unreadable/missing configs load as empty; stale state falls back
+                self.assertEqual(ns["read_startup_config"](os.path.join(folder, "missing.json")), {})
+                ns["write_last_config_path"](os.path.join(folder, "deleted.json"))
+                self.assertEqual(ns["read_last_config_path"](), ns["DEFAULT_CONFIG_FILE"])
 
 
 if __name__ == "__main__":

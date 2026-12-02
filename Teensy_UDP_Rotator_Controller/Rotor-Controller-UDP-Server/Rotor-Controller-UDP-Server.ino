@@ -34,6 +34,8 @@ void setup()
   set_pins();
   // Open serial communications and wait for port to open:
   Serial.begin(115200);
+  analogReadResolution(10);   // position math expects 0-1023 counts
+  analogReadAveraging(32);    // hardware-average each analogRead for a quieter position reading
   digitalWrite(LED, OFF);
   // set pinMode here to prevent all relays from turning on at once.
   send_pin_Status();
@@ -112,8 +114,9 @@ void loop()
         stress_test_relays();
     #endif
   
-    // Periodically look at rotor position and move rotor to target. The move part wil likey change to only move on user command, for now it is following target vs simulated position
-    if ((millis() - rotor_state_time) > 200)  
+    // Run the rotor control tick faster while moving for finer slowdown/stop precision
+    // and quicker stall detection. Idle tick stays at 200ms.
+    if ((millis() - rotor_state_time) > (unsigned long)((MoveRotor || MovetoPreset) ? 50 : 200))
     {
         rotor_state_time = millis();
         Rotor_state();   // reads the positions updating sposition variables
@@ -135,14 +138,24 @@ void loop()
 // read the ADC voltage and store counts returned in global var
 void rotor_position_counts(void)
 {
-    RotorPosCounts_raw = analogRead(ROTOR_ANALOG_AZ_PIN);
-    delay(1);
-    RotorPosCounts_raw += analogRead(ROTOR_ANALOG_AZ_PIN); 
-    delay(1);
-    RotorPosCounts_raw += analogRead(ROTOR_ANALOG_AZ_PIN); 
-    delay(1);
-    RotorPosCounts_raw += analogRead(ROTOR_ANALOG_AZ_PIN); 
-    RotorPosCounts_raw /= 4;
+    // Denoise the position pot reading without blocking the 200ms control tick:
+    // each analogRead is hardware-averaged (32x, set in setup) and the median of
+    // 5 readings rejects impulse noise from relay and motor switching transients.
+    uint16_t samples[5];
+    for (uint8_t i = 0; i < 5; i++)
+        samples[i] = analogRead(ROTOR_ANALOG_AZ_PIN);
+    for (uint8_t i = 1; i < 5; i++)   // insertion sort the 5 samples
+    {
+        uint16_t value = samples[i];
+        int8_t j = i - 1;
+        while (j >= 0 && samples[j] > value)
+        {
+            samples[j + 1] = samples[j];
+            j--;
+        }
+        samples[j + 1] = value;
+    }
+    RotorPosCounts_raw = samples[2];   // median
 
     RotorPosCounts = map(RotorPosCounts_raw, map_pos_low_Counts, map_pos_high_Counts, 0, 1023);
     if (DBG==4)
@@ -216,7 +229,11 @@ void send_status(void)
 
 void reboot(void) 
 {
-    wdt_disable();
-    wdt_enable(WDTO_15MS);
-    while(1) {}
+    // The AVR watchdog macros are no-ops on Teensy 4.x, so the old wdt_enable + spin
+    // never reset and hung here forever. Use the ARM system reset request instead.
+    Serial.println("RTR1-Rebooting now");
+    Serial.flush();
+    delay(10);
+    SCB_AIRCR = 0x05FA0004;   // Teensy 4.x system reset
+    while(1) {}               // wait for the reset to take effect
 }

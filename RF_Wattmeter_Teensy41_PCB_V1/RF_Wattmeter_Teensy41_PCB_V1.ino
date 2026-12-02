@@ -144,6 +144,8 @@ WDT_T4<WDT1> wdt;   // internal watchdog functionality.
 
 void setup(void) 
 { 
+  RFWM_Serial.print("K7MDL RF Wattmeter and Band Decoder V");
+  RFWM_Serial.println(PROG_VERSION);
   // Set up our input pins
   #ifndef ADS1115_ADC
   pinMode(ADC_FWD,INPUT);

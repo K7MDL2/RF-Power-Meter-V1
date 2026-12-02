@@ -114,12 +114,18 @@ void Rotor_state(void)
       if (DBG==1) Serial.print(RotorTargetAZ);
   
   if (DBG==1) Serial.print(" AZ:");
-  rotor_position_AZ();
   if (DBG==1) Serial.println(RotorAZ);
 
-  if (RotorTargetAZ > 360) sprintf((char *) tx_buffer, "RTR1: AZCts:%04d AZSt:%03d AZOff:%03d AZVDC:%1.3f CWLim:%03d CCWLim:%03d AZRaw:%03.1f AZTargRaw:%03d AZTarg:%03d AZPos:%03.1f", RotorPosCounts, RotorAZ_StartPos, RotorAZ_Offset, RotorPosV, manual_limit_CW, manual_limit_CCW, RotorAZ_raw, RotorTargetAZ, RotorTargetAZ-360, RotorAZ);
-  else sprintf((char *) tx_buffer, "RTR1: AZCts:%04d AZSt:%03d AZOff:%03d AZVDC:%1.3f CWLim:%03d CCWLim:%03d AZRaw:%03.1f AZTargRaw:%03d AZTarg:%03d AZPos:%03.1f", RotorPosCounts, RotorAZ_StartPos, RotorAZ_Offset, RotorPosV, manual_limit_CW, manual_limit_CCW, RotorAZ_raw, RotorTargetAZ, RotorTargetAZ, RotorAZ);
-  send_status();
+  // Stream the position at a steady rate: the control tick runs faster during movement
+  // but the desktop display only needs ~10 updates/sec moving and 5/sec idle.
+  static unsigned long status_time;
+  if (millis() - status_time >= (unsigned long)((MoveRotor || MovetoPreset) ? 100 : 200))
+  {
+      status_time = millis();
+      if (RotorTargetAZ > 360) sprintf((char *) tx_buffer, "RTR1: AZCts:%04d AZSt:%03d AZOff:%03d AZVDC:%1.3f CWLim:%03d CCWLim:%03d AZRaw:%03.1f AZTargRaw:%03d AZTarg:%03d AZPos:%03.1f", RotorPosCounts, RotorAZ_StartPos, RotorAZ_Offset, RotorPosV, manual_limit_CW, manual_limit_CCW, RotorAZ_raw, RotorTargetAZ, RotorTargetAZ-360, RotorAZ);
+      else sprintf((char *) tx_buffer, "RTR1: AZCts:%04d AZSt:%03d AZOff:%03d AZVDC:%1.3f CWLim:%03d CCWLim:%03d AZRaw:%03.1f AZTargRaw:%03d AZTarg:%03d AZPos:%03.1f", RotorPosCounts, RotorAZ_StartPos, RotorAZ_Offset, RotorPosV, manual_limit_CW, manual_limit_CCW, RotorAZ_raw, RotorTargetAZ, RotorTargetAZ, RotorAZ);
+      send_status();
+  }
 }
 // 
 //____________________________________ get_remote_cmd _________________________________________________
@@ -542,33 +548,48 @@ void move_CW(void)
         
     if (RotorAZ_raw >= RotorTargetAZ)
     {
+        MoveRotor = STOP;       // end the move so the status is sent once and the stall detector disarms
+        MovetoPreset = OFF;
         allOff();
         sprintf((char*) tx_buffer, "RTR1-Destination Reached");
         send_status();
     }
     else if (RotorAZ_raw > man_lim_tmp)
     {
+        MoveRotor = STOP;
+        MovetoPreset = OFF;
         allOff();
         sprintf((char*) tx_buffer, "RTR1-CW Manual limit reached! %d", manual_limit_CW);
         send_status();
     }
     else if (abs(RotorAZ_raw - 360 - RotorAZ_StartPos) <= Rotor_StopBand)
     {
+        MoveRotor = STOP;
+        MovetoPreset = OFF;
         allOff();
         sprintf((char*) tx_buffer, "RTR1-AZ Motion Stopped ");
         send_status();
     }
-    else if ((RotorTargetAZ - RotorAZ_raw < SlowdownDegrees) || ((man_lim_tmp - RotorAZ_raw) < SlowdownDegrees))  
+    else if ((RotorTargetAZ - RotorAZ_raw < SlowdownDegrees) || ((man_lim_tmp - RotorAZ_raw) < SlowdownDegrees)
+             || last_motion_state == 2)   // sticky: never return to FAST once slowed, so boundary dither cannot chatter the relays
     {
         rightSlow();
-        sprintf((char*) tx_buffer, "RTR1-Moving CW SLOW ");
-        send_status();
+        if (last_motion_state != 2)   // announce state changes only; position streams separately
+        {
+            last_motion_state = 2;
+            sprintf((char*) tx_buffer, "RTR1-Moving CW SLOW ");
+            send_status();
+        }
     }
     else     
     {
         rightFast();
-        sprintf((char*) tx_buffer, "RTR1-Moving CW FAST ");              
-        send_status();
+        if (last_motion_state != 1)
+        {
+            last_motion_state = 1;
+            sprintf((char*) tx_buffer, "RTR1-Moving CW FAST ");
+            send_status();
+        }
     }
 }
 // 
@@ -584,41 +605,79 @@ void move_CCW(void)
         
     if (RotorAZ_raw <= RotorTargetAZ)
     {
+        MoveRotor = STOP;       // end the move so the status is sent once and the stall detector disarms
+        MovetoPreset = OFF;
         allOff();
         sprintf((char*) tx_buffer, "RTR1-Destination Reached");
         send_status();
     }
     else if (RotorAZ_raw < man_lim_tmp) 
     {
+        MoveRotor = STOP;
+        MovetoPreset = OFF;
         allOff();
         sprintf((char*) tx_buffer, "RTR1-CCW Manual limit reached! %d", manual_limit_CCW);
         send_status();
     }
     else if (abs(RotorAZ_raw - RotorAZ_StartPos) <= Rotor_StopBand)
     {
+        MoveRotor = STOP;
+        MovetoPreset = OFF;
         allOff();
         sprintf((char*) tx_buffer, "RTR1-AZ Motion Stopped");
         send_status();
     }
-    else if ((RotorAZ_raw - RotorTargetAZ) < SlowdownDegrees || (RotorAZ_raw - man_lim_tmp) < SlowdownDegrees)
+    else if ((RotorAZ_raw - RotorTargetAZ) < SlowdownDegrees || (RotorAZ_raw - man_lim_tmp) < SlowdownDegrees
+             || last_motion_state == 4)   // sticky: never return to FAST once slowed, so boundary dither cannot chatter the relays
     {
         leftSlow();        
-        sprintf((char*) tx_buffer, "RTR1-Moving CCW SLOW"); 
-        send_status();
+        if (last_motion_state != 4)   // announce state changes only; position streams separately
+        {
+            last_motion_state = 4;
+            sprintf((char*) tx_buffer, "RTR1-Moving CCW SLOW");
+            send_status();
+        }
     }
     else 
     {          
         leftFast();        
-        sprintf((char*) tx_buffer, "RTR1-Moving CCW FAST"); 
-        send_status();
+        if (last_motion_state != 3)
+        {
+            last_motion_state = 3;
+            sprintf((char*) tx_buffer, "RTR1-Moving CCW FAST");
+            send_status();
+        }
     }
 }
 // 
+//____________________________________ rotor_ac_power_on _________________________________________________
+//
+void rotor_ac_power_on(void)
+{
+  // Energize the motor transformer before engaging direction relays. Only block for the
+  // settle time when the AC was actually off: the move functions re-run every control
+  // tick during motion and must not stall the loop (stall detect, UDP STOP) each pass.
+  if (!digitalRead(ROTOR_AC_POWER_PIN))
+  {
+      digitalWrite(ROTOR_AC_POWER_PIN, 1);
+      delay(100);
+  }
+}
+
+uint8_t rotor_relays_ready(void)
+{
+  // Break-before-make deadtime: no motion relay may re-engage within RELAY_SETTLE_MS of
+  // an allOff(). Callers skip their relay writes when not ready; the next tick retries,
+  // so rapid control-loop decisions cannot chatter the relays.
+  return (millis() - relay_settle_time) >= RELAY_SETTLE_MS;
+}
+//
 //____________________________________ leftFast _________________________________________________
 //
 void leftFast(void)
 {
-  digitalWrite(ROTOR_AC_POWER_PIN, 1);
+  if (!rotor_relays_ready()) return;   // break-before-make deadtime after allOff()
+  rotor_ac_power_on();
   digitalWrite(LEFT_FAST_PIN, 0);
   digitalWrite(LEFT_SLOW_PIN, 1);
   digitalWrite(RIGHT_FAST_PIN, 1);
@@ -632,7 +691,8 @@ void leftFast(void)
 //
 void leftSlow(void)
 {
-  digitalWrite(ROTOR_AC_POWER_PIN, 1);
+  if (!rotor_relays_ready()) return;   // break-before-make deadtime after allOff()
+  rotor_ac_power_on();
   digitalWrite(LEFT_FAST_PIN, 1);
   digitalWrite(LEFT_SLOW_PIN, 0);
   digitalWrite(RIGHT_FAST_PIN, 1);
@@ -646,8 +706,8 @@ void leftSlow(void)
 //
 void rightFast(void)
 {
-  digitalWrite(ROTOR_AC_POWER_PIN, 1);
-  delay(100);
+  if (!rotor_relays_ready()) return;   // break-before-make deadtime after allOff()
+  rotor_ac_power_on();
   digitalWrite(LEFT_FAST_PIN, 1);
   digitalWrite(LEFT_SLOW_PIN, 1);
   digitalWrite(RIGHT_FAST_PIN, 0);
@@ -661,7 +721,8 @@ void rightFast(void)
 //
 void rightSlow(void)
 {
-  digitalWrite(ROTOR_AC_POWER_PIN, 1);
+  if (!rotor_relays_ready()) return;   // break-before-make deadtime after allOff()
+  rotor_ac_power_on();
   digitalWrite(LEFT_FAST_PIN, 1);
   digitalWrite(LEFT_SLOW_PIN, 1);
   digitalWrite(RIGHT_FAST_PIN, 1);
@@ -680,6 +741,8 @@ void allOff(void)
   digitalWrite(LEFT_SLOW_PIN, 1);
   digitalWrite(RIGHT_FAST_PIN, 1);
   digitalWrite(RIGHT_SLOW_PIN, 1);
+  last_motion_state = 0;   // next movement announces its state again
+  relay_settle_time = millis();   // start the break-before-make deadtime
   if(DBG==1) Serial.println("RTR1-All Off");
   digitalWrite(LED, OFF);
   send_pin_Status();
@@ -722,7 +785,7 @@ void init_relay_state(void)
   digitalWrite(RIGHT_SLOW_PIN, 1);
   if(DBG) Serial.println("RTR1-Completed relay driver port config");
   send_pin_Status();
-  delay(1000);
+  delay(100);   // relay drop-out settle; was 1000ms which only slowed boot
 }
 // 
 //____________________________________ stress_test_relays _________________________________________________
@@ -769,12 +832,13 @@ void set_pins(void)
     pinMode(RIGHT_FAST_PIN, INPUT);
     pinMode(RIGHT_SLOW_PIN, INPUT);
     pinMode(ROTOR_ANALOG_AZ_PIN, INPUT);
+    // short LED blink to signal startup; was 3 x 500ms which only slowed boot
     digitalWrite(LED, ON);
-    delay(500);
+    delay(100);
     digitalWrite(LED, OFF);
-    delay(500);
+    delay(100);
     digitalWrite(LED, ON);
-    delay(500);
+    delay(100);
 }
 
 void set_EE_Vars(void)

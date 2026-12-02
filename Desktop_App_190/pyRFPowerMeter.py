@@ -8,6 +8,8 @@ import select
 import serial
 import serial.tools.list_ports as cports
 import sys
+import os
+import json
 import tkinter as tk
 import tkinter.font as tkFont
 from tkinter import FALSE
@@ -44,8 +46,8 @@ import simple_server
 import tkinter.messagebox
 import socket
 
-PowerMeterVersionNum = "2.8.2"
-version_string = "RF Wattmeter Remote\nby K7MDL\nV2.8.2 November 24, 2026"
+PowerMeterVersionNum = "3.0.0"
+version_string = "RF Wattmeter Remote\nby K7MDL\nV3.0.0 December 1, 2026"
 # pyRFPowerMeter  January 30, 2021
 # Author: M. Lewis K7MDL
 #
@@ -270,6 +272,61 @@ send_rotor_cmd_flag = False
 rotor_cmd = ""
 rotor_cmd_data = ""
 TX_Status = "0"  # 0 is RX, 1 is TX state, updated by message 173 from meer for realtime state
+
+# ---------- Startup selections config file handling ----------
+# The startup dialog saves its selections (port, meter ID, optional meter IP address)
+# to a JSON config file. A state file remembers the last config file used so it is
+# reloaded on the next start. Browse in the dialog opens a different config file.
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_state.json")
+DEFAULT_CONFIG_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_config.json")
+
+def read_last_config_path():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            path = json.load(f).get("config_file", "")
+        if path and os.path.isfile(path):
+            return path
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_CONFIG_FILE
+
+def write_last_config_path(path):
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"config_file": path}, f, indent=2)
+    except OSError as e:
+        print("Could not write state file {}: {}".format(STATE_FILE, e))
+
+def read_startup_config(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            raise ValueError("config must be a JSON object")
+        return cfg
+    except (OSError, ValueError) as e:
+        print("No startup config loaded from {}: {}".format(path, e))
+        return {}
+
+def write_startup_config(path, port, meter_id, meter_ip):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"port": port, "meter_id": meter_id, "meter_ip": meter_ip}, f, indent=2)
+        return True
+    except OSError as e:
+        print("Could not write config file {}: {}".format(path, e))
+        return False
+
+def valid_ip_address(text):
+    parts = text.split(".")
+    if len(parts) != 4:
+        return False
+    try:
+        return all(part.isdigit() and 0 <= int(part) <= 255 for part in parts)
+    except ValueError:
+        return False
+# ---------- end startup config handling ----------
 
 
 def isfloat(x):
@@ -3274,6 +3331,9 @@ if __name__ == '__main__':
     def com_box():
         global comms 
         global myRig_meter_ID
+        global IPADDR_OF_METER
+
+        config_path = [read_last_config_path()]   # list so nested handlers can rebind it
 
         def ComPortSelect(event):              
             port_name = None
@@ -3296,19 +3356,63 @@ if __name__ == '__main__':
                 meterid_listbox.configure(selectbackground="BLUE")
                 meterid_label.configure(text='Meter ID: {}' .format(myRig_meter_ID))
                 print("listbox meter ID value =", myRig_meter_ID)
-        
+
+        def apply_config(cfg):
+            global myRig_meter_ID
+            port = str(cfg.get("port", ""))
+            if port:
+                for idx in range(listbox.size()):
+                    if listbox.get(idx) == port:
+                        listbox.selection_clear(0, END)
+                        listbox.selection_set(idx)
+                        com_port_var.set(port)
+                        listbox_label.configure(text='USB Port: {}' .format(port))
+                        break
+            meter_id = str(cfg.get("meter_id", ""))
+            if meter_id.isdigit() and 100 <= int(meter_id) < 120:
+                myRig_meter_ID = meter_id
+                idx = int(meter_id) - 100
+                meterid_listbox.selection_clear(0, END)
+                meterid_listbox.selection_set(idx)
+                meterid_listbox.see(idx)
+                meterid_label.configure(text='Meter ID: {}' .format(meter_id))
+            ip_var.set(str(cfg.get("meter_ip", "")))
+            config_label.configure(text='Config: {}' .format(config_path[0]))
+
+        def Browse():
+            path = askopenfilename(parent=dialog, title="Open startup config file",
+                                   initialdir=os.path.dirname(config_path[0]),
+                                   filetypes=[("JSON config", "*.json"), ("All files", "*.*")])
+            if path:
+                config_path[0] = path
+                apply_config(read_startup_config(path))
+
         def Select_done():
+            global IPADDR_OF_METER
+            ip_text = ip_var.get().strip()
+            if ip_text and not valid_ip_address(ip_text):
+                tkinter.messagebox.showerror("Invalid IP address",
+                    "Meter IP must be a dotted IPv4 address such as {}" .format(IPADDR_OF_METER),
+                    parent=dialog)
+                return
+            if ip_text:
+                IPADDR_OF_METER = ip_text
+                print("Meter IP address set to", ip_text)
+            if write_startup_config(config_path[0], com_port_var.get(), myRig_meter_ID, ip_text):
+                write_last_config_path(config_path[0])
             dialog.destroy()     
 
         dialog = tk.Tk()
         dialog.title("RF Wattmeter Remote")         
-        width = 400
-        height = 170
+        width = 420
+        height = 215
         x = 400
         y = 100
         dialog.geometry('%dx%d+%d+%d' % (width, height, x, y))     
         com_port_var=tk.StringVar()
         com_port_var.set("")
+        ip_var=tk.StringVar()
+        ip_var.set("")
 
         meterid_label = tk.Label(dialog, text='Meter ID: {}' .format(myRig_meter_ID), font=('Helvetica',12), padx=0, pady=6)
         meterid_label.place(x=180, y=0)                
@@ -3357,8 +3461,20 @@ if __name__ == '__main__':
         meterid_listbox.place(x=180, y=40, height=100) # meter ID listbox 
         listbox.selection_set(first=0)
 
+        ip_label = tk.Label(dialog, text='Meter IP (blank = {}):' .format(IPADDR_OF_METER), font=('Helvetica',10))
+        ip_label.place(x=20, y=142)
+        ip_entry = tk.Entry(dialog, textvariable=ip_var, font=('Helvetica',10), width=15)
+        ip_entry.place(x=230, y=144)
+
+        config_label = tk.Label(dialog, text='Config: {}' .format(config_path[0]), font=('Helvetica',8))
+        config_label.place(x=20, y=170)
+        browse_btn = tk.Button(dialog, text='Browse...', font=('Helvetica',9), command = Browse)
+        browse_btn.place(x=335, y=168, height=24, width=70)
+
+        apply_config(read_startup_config(config_path[0]))   # reuse selections from the last config file
+
         submit_btn = tk.Button(dialog, text='OK', font=16, command = Select_done) 
-        submit_btn.place(x=300, y=56, height=50, width=50)  # meter id and comm select OK button placement and size
+        submit_btn.place(x=330, y=56, height=50, width=50)  # meter id and comm select OK button placement and size
         
         dialog.mainloop()
         port_name = com_port_var.get()

@@ -6,6 +6,8 @@
  * ========================================
 */
 
+#define PROG_VERSION "3.0.0"   // DHCP + non-blocking networking, reply-to-caller UDP, interrupt-driven PTT
+
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
