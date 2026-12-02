@@ -17,7 +17,9 @@ the IP address and source port of the latest caller. The desktop uses one
 automatically assigned local port for both sending and receiving. The optional,
 experimental Nextion UDP path is unchanged.
 
-The rotator listens on UDP port `7946`. The first desktop to contact it owns
+The rotator also obtains its address by DHCP (reserve 192.168.2.189 against the
+MAC it prints on its serial console at startup) and listens on UDP port `7946`.
+The first desktop to contact it owns
 control; other callers receive a busy response and their commands are rejected.
 The owner sends a keepalive every two seconds and releases ownership on exit.
 Ownership expires after ten seconds without contact; a waiting desktop then

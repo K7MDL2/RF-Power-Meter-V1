@@ -39,7 +39,8 @@ K7MDL
 //byte mac[] = {
 //  0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xEC
 //};
-IPAddress ip(192, 168, 2, 189);    // Our static IP address.  Could use DHCP but preferring static address.
+// The rotator obtains its address by DHCP. Reserve its address (192.168.2.189 in the
+// desktop apps) against the MAC printed on the serial console at startup.
 unsigned int localPort = 7946;     // local port to LISTEN for the remote display/Desktop app
 //unsigned int localPort_Nex = 7945;     // local port to LISTEN for the remote display/Desktop app
 
@@ -67,7 +68,8 @@ uint8_t rx_count = 0;
 uint8_t tx_count = 0;
 uint8_t sdata[BUFFER_SIZE], *pSdata=sdata, *pSdata1=sdata, *pSdata2=sdata;
 uint8_t enet_ready = 0;
-unsigned long enet_start_fail_time = 0;
+uint8_t enet_stack_started = 0;   // FNET stack initialized; DHCP then runs in the background
+unsigned long enet_poll_time = 0;
 uint8_t DBG = 0;
 uint16_t RotorTargetAZ;
 float RotorAZ;

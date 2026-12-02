@@ -82,8 +82,27 @@ void loop()
     timer = millis() + 10000UL;                                 // length of time we will reset WDT
     
     if (!enet_ready){
-        if ((millis() - enet_start_fail_time) >  600000)  // check every 10 minutes (600K ms) and attempt a restart.
-            enet_start();
+        if ((millis() - enet_poll_time) > 1000)
+        {
+            // Cheap non-blocking checks only: rotor control and stall detection must never wait on networking.
+            enet_poll_time = millis();
+            if (!enet_stack_started)
+                enet_start();
+            else
+            {
+                IPAddress dhcp_ip = Ethernet.localIP();   // background DHCP has an address once nonzero
+                if ((uint32_t)dhcp_ip != 0)
+                {
+                    char dbg_buf[48];
+                    snprintf(dbg_buf, sizeof(dbg_buf), "RTR1-Ethernet DHCP address = %u.%u.%u.%u", dhcp_ip[0], dhcp_ip[1], dhcp_ip[2], dhcp_ip[3]);
+                    Serial.println(dbg_buf);
+                    if (Udp.begin(localPort))
+                        enet_ready = 1;
+                    else
+                        Serial.println("RTR1-Ethernet UDP listen failed; will retry.");
+                }
+            }
+        }
     }
     enet_read();   // sets rx_count if there is data
     if (rx_count!=0)

@@ -105,44 +105,17 @@ uint8_t enet_write(uint8_t *tx_buffer, uint8_t tx_count)
 void enet_start(void)
 {
   uint8_t mac[6];
-  teensyMAC(mac);   
-  delay(1000);
-  // start the Ethernet  
-  // If using DHCP (leave off the ip arg) works but more difficult to configure the desktop and remote touchscreen clients
-  Ethernet.begin(mac, ip);
-  // Check for Ethernet hardware present
+  char dbg_buf[64];
   enet_ready = 0;
-  if (Ethernet.hardwareStatus() == EthernetNoHardware) 
-  {
-    Serial.println("RTR1-Ethernet shield was not found.  Sorry, can't run without hardware. :(");
-    //while (true) {
-    //  delay(1); // do nothing, no point running without Ethernet hardware
-    //}
-    enet_ready = 0;  // shut down usage of enet
-  }
-  else
-  {
-    delay(1000);
-    Serial.print("RTR1-Ethernet Address = ");
-    Serial.println(Ethernet.localIP());
-    delay(5000);
-    if (Ethernet.linkStatus() == LinkOFF) 
-    {
-      Serial.println("RTR1-Ethernet cable is not connected.");
-      enet_ready = 0;
-    }
-    else
-    {  
-      enet_ready = 1;
-      delay(100);
-      Serial.println("RTR1-Ethernet cable connected.");
-      // start UDP
-      Udp.begin(localPort);
-      #ifdef Nex_UDP
-        //Udp_Nex.begin(localPort+2);
-      #endif
-    }
-  }
+  teensyMAC(mac);
+  snprintf(dbg_buf, sizeof(dbg_buf), "RTR1-MAC = %02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  Serial.println(dbg_buf);
+  // Non-blocking: a zero timeout skips Ethernet.begin()'s wait loop. The FNET stack and
+  // link watcher are initialized, then DHCP runs in the background (FNET poll timer)
+  // whenever the link is up. The main loop polls localIP() to finish bring-up, so rotor
+  // control and stall detection are never delayed by networking.
+  Ethernet.begin(mac, 0, 1000);
+  enet_stack_started = 1;
 }
 /*  Mod required for NativeEthernet.cpp file in Ethernet.begin class.  
  *   At end of the function is a statement that hangs if no ethernet cable is connected.  
@@ -169,7 +142,7 @@ void enet_start(void)
 //
 void teensyMAC(uint8_t *mac) {
 
-  static char teensyMac[23];
+  static char teensyMac[32];   // must fit "RTR1-MAC: " + 17-char MAC + null (28 bytes)
   
   #if defined (HW_OCOTP_MAC1) && defined(HW_OCOTP_MAC0)
     Serial.println("RTR1-using HW_OCOTP_MAC* - see https://forum.pjrc.com/threads/57595-Serial-amp-MAC-Address-Teensy-4-0");
