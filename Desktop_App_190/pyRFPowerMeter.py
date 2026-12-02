@@ -38,7 +38,6 @@ from tkinter import ttk
 from tkinter.messagebox import showinfo
 #from tkinter import *
 from tkinter.filedialog import askopenfilename
-from tktable import Table
 import sys, threading
 thread_names = {t.ident: t.name for t in threading.enumerate()}
 
