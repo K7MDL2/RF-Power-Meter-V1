@@ -9,6 +9,92 @@
 //#include <usb_serial.h>   // not required for Teensy4.1 but maybe other Arduinos?
 #include "RF_Wattmeter_Teensy41_PCB_V1.h"
 #include "Watchdog_t4.h"  // https://github.com/tonton81/WDT_T4 for internal watchdog
+#include <RFPM_EEPROMCapture.h>
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#include <LittleFS.h>
+#include <RFPM_Recovery.h>
+#include <RFPM_RecoveryStorage.h>
+#endif
+#ifdef ENET
+#include "MeterSnapshot.h"
+#endif
+
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+static RFPM_RecoveryStorage meter_recovery_storage;
+// Future restore code must clear this atomically and inhibit outputs before journal writes.
+static volatile bool meter_recovery_ready = false;
+
+void meter_force_outputs_off()
+{
+    digitalWriteFast(PTT_OUT, HIGH);
+    digitalWriteFast(PTT_OUT2, HIGH);
+#ifdef TEENSY4_CW_PTT
+    digitalWriteFast(CW_KEY_OUT, HIGH);
+#endif
+    digitalWriteFast(BAND_DEC_A_0, HIGH);
+    digitalWriteFast(BAND_DEC_A_1, HIGH);
+    digitalWriteFast(BAND_DEC_A_2, HIGH);
+    digitalWriteFast(BAND_DEC_A_3, HIGH);
+    digitalWriteFast(BAND_DEC_A_4, HIGH);
+    digitalWriteFast(BAND_DEC_A_5, HIGH);
+    digitalWriteFast(BAND_DEC_A_6, HIGH);
+    digitalWriteFast(BAND_DEC_A_7, HIGH);
+    digitalWriteFast(BAND_DEC_B_0, HIGH);
+    digitalWriteFast(BAND_DEC_B_1, HIGH);
+    digitalWriteFast(BAND_DEC_B_2, HIGH);
+    digitalWriteFast(BAND_DEC_B_3, HIGH);
+    digitalWriteFast(BAND_DEC_B_4, HIGH);
+    digitalWriteFast(BAND_DEC_B_5, HIGH);
+    digitalWriteFast(BAND_DEC_B_6, HIGH);
+    digitalWriteFast(BAND_DEC_B_7, HIGH);
+    digitalWriteFast(BAND_DEC_C_0, HIGH);
+    digitalWriteFast(BAND_DEC_C_1, HIGH);
+    digitalWriteFast(BAND_DEC_C_2, HIGH);
+}
+
+void meter_initialize_recovery()
+{
+    meter_recovery_ready = false;
+    if (meter_recovery_storage.mount() == RFPM_RecoveryStorage::MountResult::Mounted)
+    {
+        RFPM_Recovery journal(*meter_recovery_storage.filesystem(), RFPM_Recovery::Device::MeterV1);
+        meter_recovery_ready = journal.state() == RFPM_Recovery::State::Ready && EEPROM.read(0) == 'G';
+    }
+    if (!meter_recovery_ready)
+        DBG_Serial.println(">ERROR - Recovery interlock active; outputs inhibited and EEPROM untouched");
+}
+#endif
+
+bool meter_output_allowed()
+{
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+    return meter_recovery_ready;
+#else
+    return true;
+#endif
+}
+
+constexpr size_t METER_EEPROM_IMAGE_SIZE = CAL_TBL_ARR_OFFSET + sizeof(Band_Cal) * NUM_SETS;
+static_assert(E2END + 1 >= METER_EEPROM_IMAGE_SIZE, "Wattmeter snapshot exceeds EEPROM capacity");
+using MeterEEPROMCapture = RFPM_EEPROMCapture<METER_EEPROM_IMAGE_SIZE, 1>;
+static MeterEEPROMCapture meter_eeprom_capture;
+// All EEPROM writes must use this wrapper so an in-progress capture is invalidated.
+static RFPM_TrackedEEPROM<EEPROMClass, MeterEEPROMCapture>
+    meter_eeprom(EEPROM, meter_eeprom_capture);
+#ifdef ENET
+static MeterSnapshot::Session<MeterEEPROMCapture, IPAddress> meter_snapshot(meter_eeprom_capture);
+static uint8_t meter_snapshot_mac[6];
+static constexpr bool meter_snapshot_layout_supported =
+    CAL_TBL_ARR_OFFSET == 64 && NUM_SETS == 21 && sizeof(Band_Cal) == 40 &&
+    sizeof(float) == 4 && sizeof(Band_Cal_Table[0].BandName) == 12 &&
+    offsetof(Band_Cal, Cpl_Fwd) == 12 &&
+    offsetof(Band_Cal, Slope_F) == 16 && offsetof(Band_Cal, Offset_F) == 20 &&
+    offsetof(Band_Cal, Cpl_Ref) == 24 && offsetof(Band_Cal, Slope_R) == 28 &&
+    offsetof(Band_Cal, Offset_R) == 32 && offsetof(Band_Cal, band_input_pattern) == 36 &&
+    offsetof(Band_Cal, band_A_output_pattern) == 37 &&
+    offsetof(Band_Cal, band_B_output_pattern) == 38 &&
+    offsetof(Band_Cal, band_C_output_pattern) == 39;
+#endif
 /*
  *
  * RF Wattmetter and Band Decoder on Arduino Teensy 4.1 with Ethernet option - PCB V1 version
@@ -136,6 +222,9 @@
 void(* resetFunc) (void) = 0; //declare reset function @ address 0
 
 #define RESET_EEPROM 0    // Set this to 1 to force a EEPROM reset on program startup - erases stored calibration
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) && RESET_EEPROM
+#error "Automatic EEPROM reset is incompatible with the recovery interlock"
+#endif
 
 // #define SerialUSB1 SerialUSB1  // assign as needed for your CPU type. 
                                   // For Teensy set ports to Dual or Triple and Use Serial USB1 and Serial USB2 for 2 and 3rd ports
@@ -144,6 +233,10 @@ WDT_T4<WDT1> wdt;   // internal watchdog functionality.
 
 void setup(void) 
 { 
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+  // Preload Teensy output latches before changing the optocoupler pins to OUTPUT.
+  meter_force_outputs_off();
+#endif
   RFWM_Serial.print("K7MDL RF Wattmeter and Band Decoder V");
   RFWM_Serial.println(PROG_VERSION);
   // Set up our input pins
@@ -251,6 +344,9 @@ void setup(void)
 #endif
   RFWM_Serial.begin(115200); // For debug or data output
   RFWM_Serial.println(" ");   // Clear our output text from CPU init text
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+  meter_initialize_recovery();
+#endif
 
  #if defined(ICOM_ACC)
     pinMode(ADPin, INPUT);
@@ -434,14 +530,14 @@ void setup(void)
   
   write_Cal_Table_from_Default();  // Copy default values into memory in case EEPROM not yet initialized
       /*   initialize EEPROM storage if not done before - will overwrite default memory table values from EEPROM if EEPROM was written to before */    
-  if (EEPROM.read(0) == 'G') 
+  if (meter_output_allowed() && EEPROM.read(0) == 'G')
   {
     DBG_Serial.println(">EEPROM Data is Valid");
     EEPROM_Init_Read();
     //get_config_EEPROM();  // set last used values for CouplerSetNum (Band) and op_mode if there is data in the EEPROM
   }
  
-  if (EEPROM.read(0) != 'G' || RESET_EEPROM == 1) 
+  if (meter_output_allowed() && (EEPROM.read(0) != 'G' || RESET_EEPROM == 1))
   {    // Test if EEPROM has been initialized with table data yet
     DBG_Serial.println(">Write EEPROM");
     write_Cal_Table_from_Default();  // Copy default values into memory
@@ -532,10 +628,13 @@ void setup(void)
 #endif // end Nextion setup section 
   
   // PTT input is interrupt driven so local PTT response is immediate and independent of loop timing.
-  PTT_reevaluate();   // load polarity caches from EEPROM and apply the current pin state
-  attachInterrupt(digitalPinToInterrupt(BAND_DEC_PTT_IN), PTT_pin_isr, CHANGE);
+  if (meter_output_allowed()) {
+    PTT_reevaluate();   // load polarity caches from EEPROM and apply the current pin state
+    attachInterrupt(digitalPinToInterrupt(BAND_DEC_PTT_IN), PTT_pin_isr, CHANGE);
+  }
 
-  adRead(); //get and calculate power + SWR values and display them  
+  if (meter_output_allowed())
+    adRead(); //get and calculate power + SWR values and display them
 }
 
 void loop() 
@@ -548,7 +647,7 @@ void loop()
         get_remote_cmd();       // scan buffer for command strings
 
     #ifdef OTRSP_Serial
-    ret1 = OTRSP();   // set Aux output pins and change bands to match
+    ret1 = meter_output_allowed() ? OTRSP() : 0;   // set Aux output pins and change bands to match
     if (ret1)  // True if we got commands
     {
         ret1 = OTRSP_Process();  
@@ -596,16 +695,18 @@ void loop()
         enet_read();
         if (rx_count!=0)
           get_remote_cmd();       // scan buffer for command strings
+        if (meter_output_allowed())
+            meter_snapshot.step([](size_t address) { return EEPROM.read(address); });
     }
 #endif
     
-    if (Band_Decoder() && PTT_IN_state != TX)       // Process any radio band decoder changes. 
+    if (meter_output_allowed() && Band_Decoder() && PTT_IN_state != TX)       // Process any radio band decoder changes.
     {                                                    // if in transmit, skip.  Don't want RFI or band change operating relays hot.    
         Button_B = YES;
         NewBand = Band_Dec_In_Byte;
     }
     
-    if (Button_B == YES && PTT_IN_state != TX) {      // Select Cal Band
+    if (meter_output_allowed() && Button_B == YES && PTT_IN_state != TX) {      // Select Cal Band
         //++CouplerSetNum;   // increment for manual button pushes
         if (NewBand < 0)   // constrain newBand            
         {
@@ -651,27 +752,31 @@ void loop()
     // PTT input is interrupt driven: the edge ISR + one-shot timer already switched the
     // PTT output pins with debounce and sequencing. Finish the non-time-critical
     // bookkeeping (prints, band port follow updates) here in loop context.
-    if (ptt_followup_pending)
+    if (meter_output_allowed() && ptt_followup_pending)
     {
         ptt_followup_pending = 0;
         PTT_followup();
     }
     
-    adRead(); //get and calculate power + SWR values and display them        
+    if (meter_output_allowed())
+        adRead(); //get and calculate power + SWR values and display them
     
 #ifdef SSD1306_OLED
     // Process OLED Display if used
-    OLED();  // Update display for all params
+    if (meter_output_allowed())
+        OLED();  // Update display for all params
 #endif 
     
 #ifdef NEXTION
     // Process Nextion Display events
-    if (nexSerial.available()) 
-      nexLoop(nex_listen_list);  // Process Nextion Display  
-    if (NewBand != CouplerSetNum)
-        update_Nextion(1);
-    else   // skip if waiting for response from a diaplsy query to reduce traffic
-        update_Nextion(0);    
+    if (meter_output_allowed()) {
+        if (nexSerial.available())
+            nexLoop(nex_listen_list);  // Process Nextion Display
+        if (NewBand != CouplerSetNum)
+            update_Nextion(1);
+        else   // skip if waiting for response from a display query to reduce traffic
+            update_Nextion(0);
+    }
 #endif
 
   #ifdef EXT_WD
@@ -982,6 +1087,9 @@ float readChannel(ADS1115_MUX channel) {
 // CW Key Out pin from OTRSP
 void CW_KEY_OUT_OTRSP(void)
 {
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+    if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
+#endif
     // Check state of USB Serial Port DTR register for N1MM CW keying state
     if (OTRSP_Serial.dtr())                    
     {   
@@ -998,6 +1106,9 @@ void CW_KEY_OUT_OTRSP(void)
 // PTT Input pin from OTRSP Serial port
 void PTT_OTRSP(void)
 {
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+    if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
+#endif
     //Check state of USB Serial Port RTS register for N1MM PTT state
     if (OTRSP_Serial.rts())     
     {
@@ -1071,6 +1182,9 @@ void PTT_IN_handler(uint8_t pin_state)   // Normally called from ISR or OTRSP PT
 
 void PTT_pin_isr(void)
 {
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+    if (!meter_output_allowed()) return;
+#endif
     // Every edge restarts the debounce window; action happens in the timer handler.
     ptt_seq_phase = 1;
     ptt_seq_timer.end();
@@ -1098,6 +1212,13 @@ uint8_t PTT_band_input_invalid(void)
 void PTT_seq_timer_handler(void)
 {
     ptt_seq_timer.end();
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+    if (!meter_output_allowed()) {
+        meter_force_outputs_off();
+        ptt_seq_phase = 0;
+        return;
+    }
+#endif
     if (ptt_seq_phase == 1)
     {
         // Debounce window passed with no further edges.
@@ -1167,6 +1288,9 @@ void PTT_seq_timer_handler(void)
 
 void PTT_reevaluate(void)   // loop context: refresh polarity caches and apply the current pin state
 {
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+    if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
+#endif
     uint8_t in_pol = EEPROM.read(PTT_IN_POLARITY) ? 1 : 0;     // normalize so the ISR can compare with a 0/1 pin level
     uint8_t out_pol = EEPROM.read(PTT_OUT_POLARITY) ? 1 : 0;
     noInterrupts();
@@ -2331,6 +2455,14 @@ void get_remote_cmd()
                     //printf("%s",cmd_str);
                   
                     if (atoi(cmd_str) == 120)  {   // Vaidate this message type for commands.  120 = coammand, 170 is data output                              
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+                        if (!meter_output_allowed()) {
+                            snprintf((char *)tx_buffer, sizeof(tx_buffer),
+                                     ">ERROR - Recovery interlock active\r\n");
+                            serial_usb_write();
+                            return;
+                        }
+#endif
                         j = 0;
                         if (i < cmd_str_len) {                               
                             for (i += 1; (sdata[i] != ',') && (i <= cmd_str_len); i++) {
@@ -2718,26 +2850,26 @@ void get_remote_cmd()
                         }
                         if (cmd1 == 65)  // Set or Clear Band Decoder Output translate options
                         {                          
-                            EEPROM.update(TRANS_INPUT,cmd2);
+                            meter_eeprom.update(TRANS_INPUT,cmd2);
                         }
                         if (cmd1 == 64)  // Set or Clear Band Decoder Input translate mode
                         {                          
-                            EEPROM.update(TRANS_A,cmd2);
+                            meter_eeprom.update(TRANS_A,cmd2);
                         }
                         if (cmd1 == 63)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            EEPROM.update(TRANS_B,cmd2);
+                            meter_eeprom.update(TRANS_B,cmd2);
                         }
                         if (cmd1 == 62)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            EEPROM.update(TRANS_C,cmd2);
+                            meter_eeprom.update(TRANS_C,cmd2);
                         }
                         if (cmd1 == 61)  // Set Disable Band Change by OTRSP command
                         {              
                             if (cmd2 == 0)          
-                              EEPROM.update(DIS_OTRSP_BAND_CHANGE, 0);    // 0 = Enable (Default)
+                              meter_eeprom.update(DIS_OTRSP_BAND_CHANGE, 0);    // 0 = Enable (Default)
                             if (cmd2 == 1)
-                              EEPROM.update(DIS_OTRSP_BAND_CHANGE, 1);    // 1 = Disable
+                              meter_eeprom.update(DIS_OTRSP_BAND_CHANGE, 1);    // 1 = Disable
                         }
                         if (cmd1 == 60)  // Set or Clear Band Decoder Output translate mode
                         {                          
@@ -2762,34 +2894,34 @@ void get_remote_cmd()
                         }
                         if (cmd1 == 59)  // Set PTT Input polarity
                         {                          
-                            EEPROM.update(PTT_IN_POLARITY,cmd2);
+                            meter_eeprom.update(PTT_IN_POLARITY,cmd2);
                             PTT_reevaluate();   // refresh ISR polarity caches and reapply outputs
                         }
                         if (cmd1 == 58)  // Set PTT Output polarity
                         {                          
-                            EEPROM.update(PTT_OUT_POLARITY,cmd2);
+                            meter_eeprom.update(PTT_OUT_POLARITY,cmd2);
                             PTT_reevaluate();   // refresh ISR polarity caches and reapply outputs
                         }
                         if (cmd1 == 57)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            EEPROM.update(CW_KEY_OUT_POLARITY,cmd2);
+                            meter_eeprom.update(CW_KEY_OUT_POLARITY,cmd2);
                         }
                         if (cmd1 == 56)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            EEPROM.update(PORTA_IS_PTT,cmd2);
+                            meter_eeprom.update(PORTA_IS_PTT,cmd2);
                         }
                         if (cmd1 == 55)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            EEPROM.update(PORTB_IS_PTT,cmd2);
+                            meter_eeprom.update(PORTB_IS_PTT,cmd2);
                         }
                         if (cmd1 == 54)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            EEPROM.update(PORTC_IS_PTT,cmd2);
+                            meter_eeprom.update(PORTC_IS_PTT,cmd2);
                         }
                         if (cmd1 == 53)  // 1 is enable enet, 0 is disable
                         {   
                           #ifdef ENET                       
-                            EEPROM.update(ENET_ENABLE,cmd2);
+                            meter_eeprom.update(ENET_ENABLE,cmd2);
                             if (cmd2)
                                 enet_start();   // start up ethernet system
                           #endif
@@ -3014,7 +3146,7 @@ void write_Arduino_EEPROM()
     ee_row = 0;
     for(j=0; j<16; j++)
     {              
-         EEPROM.put(j+(ee_row*16), c1_array[j]);               
+         meter_eeprom.put(j+(ee_row*16), c1_array[j]);
     }
 
     /*
@@ -3042,7 +3174,7 @@ void write_Arduino_EEPROM()
     ee_row = 1;
     for(j=0; j<16; j++)
     {              
-         EEPROM.put(j+(ee_row*16), c1_array[j]);               
+         meter_eeprom.put(j+(ee_row*16), c1_array[j]);
     }
 /*
     // Read it back to display for test
@@ -3077,7 +3209,7 @@ void write_Arduino_EEPROM()
     ee_row = 2;
     for(j=0; j<16; j++)
     {              
-         EEPROM.put(j+(ee_row*16), c1_array[j]);               
+         meter_eeprom.put(j+(ee_row*16), c1_array[j]);
     }
 /*
     // Read it back to display for test
@@ -3090,11 +3222,11 @@ void write_Arduino_EEPROM()
 */  
     // Byte in Row 3 are reserved for Translate and other lesser used options and initialized in write_Cal_Table_from_Default() function
     // They are read and written direct to EEPROM so nothing to do here for these values, same for some other EEPROM only vars
-    EEPROM.update(ENET_DATA_OUT_OFFSET, enet_data_out);    // this one we want a regular variable or
+    meter_eeprom.update(ENET_DATA_OUT_OFFSET, enet_data_out);    // this one we want a regular variable or
     #ifdef ENET
-        EEPROM.update(IP_ADR1, ip_adr1);             // byte 3D - shared subnet byte ex: (192, 168, IP_ADR1, MY_IP_ADR0)
-        EEPROM.update(MY_IP_ADR0, my_ip_adr0);       // byte 3E - My ip address -  static IP address byte (192, 168, IP_ADR1, MY_IP_ADR0)
-        EEPROM.update(DEST_IP_ADR0, dest_ip_adr0);   // byte 3F - Destination IP Address - static IP (192, 168, IP_ADR1, DEST_IP_ADR0)
+        meter_eeprom.update(IP_ADR1, ip_adr1);             // byte 3D - shared subnet byte ex: (192, 168, IP_ADR1, MY_IP_ADR0)
+        meter_eeprom.update(MY_IP_ADR0, my_ip_adr0);       // byte 3E - My ip address -  static IP address byte (192, 168, IP_ADR1, MY_IP_ADR0)
+        meter_eeprom.update(DEST_IP_ADR0, dest_ip_adr0);   // byte 3F - Destination IP Address - static IP (192, 168, IP_ADR1, DEST_IP_ADR0)
     #endif
 
    // Now write the Cal Table array 
@@ -3103,13 +3235,13 @@ void write_Arduino_EEPROM()
          len_ee = EEADDR+(sizeof(Band_Cal)*i);
          DBG_Serial.print(">len_ee = ");
          DBG_Serial.println(len_ee);
-         EEPROM.put(len_ee, Band_Cal_Table[i]);       
+         meter_eeprom.put(len_ee, Band_Cal_Table[i]);
          DBG_Serial.println(">EEPROM Written");
          DBG_Serial.println(Band_Cal_Table[i].BandName);
          DBG_Serial.println(Band_Cal_Table[i].Cpl_Fwd);
          DBG_Serial.println(Band_Cal_Table[i].Cpl_Ref);        
          delay(1);
-         EEPROM.update(0,'G');
+         meter_eeprom.update(0,'G');
       }
       if (len_ee > EEPROM.length())    // EEPROM_SIZE)
       {       
@@ -3200,19 +3332,19 @@ uint8_t EE_Save_State()
     //char buf[3];
     DBG_Serial.println(">EE_Save_State");
     CouplerSetNum = constrain(CouplerSetNum,0,NUM_SETS);
-    EEPROM.update(COUPLERSETNUM_OFFSET, CouplerSetNum);
+    meter_eeprom.update(COUPLERSETNUM_OFFSET, CouplerSetNum);
     DBG_Serial.print(">CouplerSetNum Write =");
     DBG_Serial.println(CouplerSetNum);
     op_mode = constrain(op_mode,1,3);
     if (op_mode == 1 || op_mode == 2) {
-        EEPROM.update(OP_MODE_OFFSET, op_mode);
+        meter_eeprom.update(OP_MODE_OFFSET, op_mode);
         DBG_Serial.print(">op_mode Write = ");
         DBG_Serial.println(op_mode);
     }
-    EEPROM.update(SER_DATA_OUT_OFFSET, ser_data_out);
+    meter_eeprom.update(SER_DATA_OUT_OFFSET, ser_data_out);
     DBG_Serial.print(">ser_data_out Write =");
     DBG_Serial.println(ser_data_out);
-    EEPROM.update(ENET_DATA_OUT_OFFSET, enet_data_out);
+    meter_eeprom.update(ENET_DATA_OUT_OFFSET, enet_data_out);
     DBG_Serial.print(">enet_data_out Write =");
     DBG_Serial.println(enet_data_out);
     Cal_Table();
@@ -3237,27 +3369,27 @@ void reset_EEPROM()
         temp_cal_factor = 1.0;
         curr_zero_offset = 2.5;
         // erase byte 0 to force init process for testing.  Can also use to "factory" reset data
-        EEPROM.update(0, '0');
+        meter_eeprom.update(0, '0');
         write_Cal_Table_from_Default();
         // Initialize the mode of translation for each port    
-        EEPROM.update(TRANS_INPUT,0); // used to change bands from radio
-        EEPROM.update(TRANS_A, 0);    // Used for pass through to 5 band transverter
-        EEPROM.update(TRANS_B, 0);    // Used to select antennas or amps
-        EEPROM.update(TRANS_C, 0);    // Used to select antennas or amps
-        EEPROM.update(DIS_OTRSP_BAND_CHANGE, 0);    // 1 = Disable, 0 = Enable (Default)
-        EEPROM.update(PTT_IN_POLARITY, 0);
-        EEPROM.update(PTT_OUT_POLARITY, 0);
-        EEPROM.update(CW_KEY_OUT_POLARITY, 0);
-        EEPROM.update(PORTA_IS_PTT, 0);
-        EEPROM.update(PORTB_IS_PTT, 0);
-        EEPROM.update(PORTC_IS_PTT, 0);   // 0 is NO or off.  Decoder output ports can check this to see if the pin should follow PTT        
-        EEPROM.update(ENET_ENABLE, 1);   // if enet code is not compiled this is jsut ignored.  Enet is enabled by default otherwise
-        EEPROM.update(ENET_DATA_OUT_OFFSET, 1);  // if enet is enabled this will toggle the power and voltage data stream output.  Does nto stop comand responses or debug/info messages
-        EEPROM.update(SER_DATA_OUT_OFFSET, 1);  // same as for enet but for serial port power and voltage info only
+        meter_eeprom.update(TRANS_INPUT,0); // used to change bands from radio
+        meter_eeprom.update(TRANS_A, 0);    // Used for pass through to 5 band transverter
+        meter_eeprom.update(TRANS_B, 0);    // Used to select antennas or amps
+        meter_eeprom.update(TRANS_C, 0);    // Used to select antennas or amps
+        meter_eeprom.update(DIS_OTRSP_BAND_CHANGE, 0);    // 1 = Disable, 0 = Enable (Default)
+        meter_eeprom.update(PTT_IN_POLARITY, 0);
+        meter_eeprom.update(PTT_OUT_POLARITY, 0);
+        meter_eeprom.update(CW_KEY_OUT_POLARITY, 0);
+        meter_eeprom.update(PORTA_IS_PTT, 0);
+        meter_eeprom.update(PORTB_IS_PTT, 0);
+        meter_eeprom.update(PORTC_IS_PTT, 0);   // 0 is NO or off.  Decoder output ports can check this to see if the pin should follow PTT
+        meter_eeprom.update(ENET_ENABLE, 1);   // if enet code is not compiled this is jsut ignored.  Enet is enabled by default otherwise
+        meter_eeprom.update(ENET_DATA_OUT_OFFSET, 1);  // if enet is enabled this will toggle the power and voltage data stream output.  Does nto stop comand responses or debug/info messages
+        meter_eeprom.update(SER_DATA_OUT_OFFSET, 1);  // same as for enet but for serial port power and voltage info only
         #ifdef ENET
-            EEPROM.update(IP_ADR1, DEF_SUBNET_IP_ADR1);     // byte 3D - shared subnet byte ex: (192, 168, IP_ADR1, MY_IP_ADR0)
-            EEPROM.update(MY_IP_ADR0, DEF_MY_IP_ADR0);      // byte 3E - My ipadress static IP address byte (192, 168, IP_ADR1, MY_IP_ADR0)
-            EEPROM.update(DEST_IP_ADR0, DEF_DEST_IP_ADR0);  // byte 3F - Desination IP Address static IP (192, 168, IP_ADR1, DEST_IP_ADR0)
+            meter_eeprom.update(IP_ADR1, DEF_SUBNET_IP_ADR1);     // byte 3D - shared subnet byte ex: (192, 168, IP_ADR1, MY_IP_ADR0)
+            meter_eeprom.update(MY_IP_ADR0, DEF_MY_IP_ADR0);      // byte 3E - My ipadress static IP address byte (192, 168, IP_ADR1, MY_IP_ADR0)
+            meter_eeprom.update(DEST_IP_ADR0, DEF_DEST_IP_ADR0);   // byte 3F - Desination IP Address static IP (192, 168, IP_ADR1, DEST_IP_ADR0)
         #endif
 
         //EEPROM_Init(EE_SAVE_YES);
@@ -3283,11 +3415,11 @@ void toggle_enet_data_out(uint8_t mode)
               enet_data_out = 0; 
       }
       if (enet_data_out == 1){
-          EEPROM.update(ENET_DATA_OUT_OFFSET, 1);      
+          meter_eeprom.update(ENET_DATA_OUT_OFFSET, 1);
           DBG_Serial.println(">Enabled UDP Data Output");
       }
       else {
-          EEPROM.update(ENET_DATA_OUT_OFFSET, 0);      
+          meter_eeprom.update(ENET_DATA_OUT_OFFSET, 0);
           DBG_Serial.println(">Disabled UDP Data Output");
       }
 }
@@ -3307,11 +3439,11 @@ void toggle_ser_data_output(uint8_t mode)
               ser_data_out = 0; 
       }
       if (ser_data_out == 1){
-          EEPROM.update(SER_DATA_OUT_OFFSET, 1);      
+          meter_eeprom.update(SER_DATA_OUT_OFFSET, 1);
           DBG_Serial.println(">Enabled Serial Data Output");
       }
       else {
-          EEPROM.update(SER_DATA_OUT_OFFSET, 0);      
+          meter_eeprom.update(SER_DATA_OUT_OFFSET, 0);
           DBG_Serial.println(">Disabled Serial Data Output");
       }
 }
@@ -3678,6 +3810,9 @@ void Band_Decoder_Get_Input()
 // Group of pins that together are a pattern stored in 1 byte for Band Out A group
 void Band_Decode_A_Output(uint8_t pattern)
 {
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+    if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
+#endif
     uint8_t trans_a;
     
     trans_a = EEPROM.read(TRANS_A);
@@ -3750,6 +3885,9 @@ void Band_Decode_A_Output(uint8_t pattern)
 // Normally this will be used only for OTRSP AUX1 control
 void Band_Decode_B_Output(uint8_t pattern)
 {
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+    if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
+#endif
     uint8_t trans_b;
     
     trans_b = EEPROM.read(TRANS_B);
@@ -3811,6 +3949,9 @@ void Band_Decode_B_Output(uint8_t pattern)
 // Normally this will be used for OTRSP AUX2 control
 void Band_Decode_C_Output(uint8_t pattern)
 {      
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+    if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
+#endif
     uint8_t trans_c;
 
     trans_c = EEPROM.read(TRANS_C);
@@ -3945,7 +4086,7 @@ uint8_t enet_read(void)
      rx_buffer[0] = _NULL;
      if (count > 0)
      {
-          if (count >= Serial_USB_BUFFER_SIZE || count >= (int)(sizeof(sdata) - (pSdata2 - sdata)))
+          if (count >= Serial_USB_BUFFER_SIZE)
           {
               DBG_Serial.println("ENET packet too large for command buffer");
               return 0;
@@ -3958,6 +4099,38 @@ uint8_t enet_read(void)
           rx_buffer[count] = '\0';
           IPAddress sender_ip = Udp.remoteIP();
           uint16_t sender_port = Udp.remotePort();
+          if (count > (int)(sizeof(MeterSnapshot::prefix) - 1) &&
+              memcmp(rx_buffer, MeterSnapshot::prefix, sizeof(MeterSnapshot::prefix) - 1) == 0 &&
+              rx_buffer[count - 1] == '\n')
+              rx_buffer[--count] = '\0';
+          char snapshot_response[256];
+          bool snapshot_handled;
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+          if (!meter_output_allowed() && count >= (int)(sizeof(MeterSnapshot::prefix) - 1) &&
+              memcmp(rx_buffer, MeterSnapshot::prefix, sizeof(MeterSnapshot::prefix) - 1) == 0) {
+              const char message[] = "RFPM_METER_V1,INTERLOCK";
+              snprintf(snapshot_response, sizeof(snapshot_response), "%s,%08lx", message,
+                       static_cast<unsigned long>(MeterSnapshot::crc32(message, sizeof(message) - 1)));
+              snapshot_handled = true;
+          } else
+#endif
+          snapshot_handled = meter_snapshot.handle((char *)rx_buffer, count, sender_ip, sender_port, millis(),
+                                    meter_snapshot_layout_supported ? EEPROM.length() : 0,
+                                    meter_snapshot_mac, PROG_VERSION "-recovery-dev1",
+                                    snapshot_response, sizeof(snapshot_response));
+          if (snapshot_handled)
+          {
+              const size_t length = strlen(snapshot_response);
+              if (!length || !Udp.beginPacket(sender_ip, sender_port) ||
+                  Udp.write((const uint8_t *)snapshot_response, length) != length || !Udp.endPacket())
+                  DBG_Serial.println("ENET snapshot response failed");
+              return 0;
+          }
+          if (count >= (int)(sizeof(sdata) - (pSdata2 - sdata)))
+          {
+              DBG_Serial.println("ENET packet too large for command buffer");
+              return 0;
+          }
           bool keepalive = strcmp((char *)rx_buffer, "RFPM_KEEPALIVE") == 0;
           if (!keepalive || !enet_caller_known)
           {
@@ -4005,6 +4178,7 @@ void enet_start(void)
     char dbg_buf[64];
     enet_ready = 0;
     teensyMAC(mac);
+    memcpy(meter_snapshot_mac, mac, sizeof(meter_snapshot_mac));
     snprintf(dbg_buf, sizeof(dbg_buf), ">MAC = %02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     DBG_Serial.println(dbg_buf);
     // Non-blocking: a zero timeout skips Ethernet.begin()'s wait loop. The FNET stack and

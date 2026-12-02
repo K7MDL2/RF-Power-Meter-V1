@@ -5,11 +5,19 @@ import time
 import math
 import socket
 import select
-import serial
-import serial.tools.list_ports as cports
 import sys
 import os
 import json
+import debug_output
+from window_position import read_window_position, remember_window_position, save_window_position
+
+debug_log = debug_output.DebugOutput()
+debug_log.install()
+if debug_output.hide_owned_windows_console() or sys.__stderr__ is None:
+    debug_output.report_unhandled_exceptions()
+
+import serial
+import serial.tools.list_ports as cports
 import tkinter as tk
 import tkinter.font as tkFont
 from tkinter import FALSE
@@ -43,6 +51,8 @@ print('__file__={0:<35} | __name__={1:<20} | __package__={2:<20}'.format(__file_
 
 import wsjtx_packets as pywsjtx
 import simple_server
+import rotator_backup_gui
+import meter_backup_gui
 import tkinter.messagebox
 import socket
 
@@ -280,6 +290,10 @@ TX_Status = "0"  # 0 is RX, 1 is TX state, updated by message 173 from meer for 
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 STATE_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_state.json")
 DEFAULT_CONFIG_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_config.json")
+STARTUP_WINDOW_POSITION_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_startup_window.json")
+METER_CONFIG_POSITION_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_meter_config_window.json")
+METER_TABLE_POSITION_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_meter_table_window.json")
+ROTATOR_CONFIG_POSITION_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_rotator_config_window.json")
 
 def read_last_config_path():
     try:
@@ -326,6 +340,37 @@ def valid_ip_address(text):
         return all(part.isdigit() and 0 <= int(part) <= 255 for part in parts)
     except ValueError:
         return False
+
+def configure_editor_position(window, path, width, height, x, y):
+    position = read_window_position(window, path)
+    if position is not None:
+        x, y = position
+    window.geometry('%dx%d+%d+%d' % (width, height, x, y))
+    window.update_idletasks()
+    last_position = [window.winfo_x(), window.winfo_y()]
+    window.bind("<Configure>", lambda event: remember_window_position(
+        window, event, last_position), add="+")
+
+    def close():
+        save_window_position(window, last_position, path)
+        window.destroy()
+
+    window.protocol("WM_DELETE_WINDOW", close)
+
+def enable_window_drag(root, handle):
+    drag_offset = [0, 0]
+
+    def start_drag(event):
+        drag_offset[:] = [event.x_root - root.winfo_x(), event.y_root - root.winfo_y()]
+
+    def drag(event):
+        x = event.x_root - drag_offset[0]
+        y = event.y_root - drag_offset[1]
+        root.geometry("+{}+{}".format(x, y))
+
+    handle.configure(cursor="fleur")
+    handle.bind("<ButtonPress-1>", start_drag)
+    handle.bind("<B1-Motion>", drag)
 # ---------- end startup config handling ----------
 
 
@@ -960,6 +1005,7 @@ class App(tk.Frame):
         self.pack(fill=BOTH, expand=1)
         self.createWidgets()
         self.update()
+        self.last_window_position = [self.master.winfo_x(), self.master.winfo_y()]
         self.master.protocol("WM_DELETE_WINDOW", self.exit_protocol)
         print(threading.enumerate())
 
@@ -971,6 +1017,7 @@ class App(tk.Frame):
 
         #if comms:
         #if ser.isOpen() == True:                
+        save_window_position(self.master, self.last_window_position)
         if self.serial_rx:
             self.serial_rx.stop()
         #if self.wsjtx_decode:
@@ -1727,20 +1774,12 @@ class Cfg_Rtr(tk.Frame):
         # Call superclass constructor
         super().__init__(master) 
         self.Cfg_Rtr_Window()
-        self.master.protocol("WM_DELETE_WINDOW", self.exit_protocol) 
-
-    def exit_protocol(self):
-        # Will be called when the main window is closed
-        #self.after_cancel(update_cfg_win_callback)  
-        self.master.destroy()  # Destroy root window
-        self.master.quit()  # Exiting the main loop
 
     def Cfg_Rtr_Window(self):   
         #global xxx
                
         print("Config Screen Goes Here")
         rtr_cfg = tk.Tk()      
-        #   Later improve to save config file and remember the last position 
         screen_width = rtr_cfg.winfo_screenwidth()
         screen_height = rtr_cfg.winfo_screenheight()                
         w = 1000   # width of our app window
@@ -1749,7 +1788,7 @@ class Cfg_Rtr(tk.Frame):
         y = screen_height/30
         print('Window size and placement is %dx%d+%d+%d' % (w, h, x, y))
         rtr_cfg.title("Remote Rotator Configuration Editor")
-        rtr_cfg.geometry('%dx%d+%d+%d' % (w, h, x, y))
+        configure_editor_position(rtr_cfg, ROTATOR_CONFIG_POSITION_FILE, w, h, x, y)
         self.Rtr_Cfg_Band_label = tk.Label(rtr_cfg, text="Current AZ Rotor position is {}" .format(rotor_data[0]),font=('Helvetica', 18, 'bold'), bg="grey94", fg="black")
         self.Rtr_Cfg_Band_label.place(x=310, y=0)
         #time.sleep(0.1)
@@ -1854,13 +1893,6 @@ class Table_Cfg_Mtr(PowerCalibration, tk.Frame):
         self.cal_band = None
         self.cal_points = {}
         self.Table_Cfg_Window()
-        self.master.protocol("WM_DELETE_WINDOW", self.exit_protocol) 
-
-    def exit_protocol(self):
-        # Will be called when the main window is closed
-        #self.after_cancel(update_cfg_win_callback)  
-        self.master.destroy()  # Destroy root window
-        self.master.quit()  # Exiting the main loop
         
     def NexProgram(self):
         m_cmd = Send_Mtr_Cmds()
@@ -2086,7 +2118,6 @@ class Table_Cfg_Mtr(PowerCalibration, tk.Frame):
         global PORTC_IS_PTT_Val                
         print("Table Config Screen Goes Here")
         table_cfg = tk.Tk()      
-        #   Later improve to save config file and remember the last position 
         screen_width = table_cfg.winfo_screenwidth()
         screen_height = table_cfg.winfo_screenheight()                
         w = 1000   # width of our app window
@@ -2095,7 +2126,7 @@ class Table_Cfg_Mtr(PowerCalibration, tk.Frame):
         y = screen_height/30
         print('Window size and placement is %dx%d+%d+%d' % (w, h, x, y))
         table_cfg.title("Remote Wattmeter Configuration Table Editor")
-        table_cfg.geometry('%dx%d+%d+%d' % (w, h, x, y))
+        configure_editor_position(table_cfg, METER_TABLE_POSITION_FILE, w, h, x, y)
         
         self.Table_Cfg_Band_label = tk.Label(table_cfg, text="Current Band for Edit is {}" .format(meter_data[2]),font=('Helvetica', 18, 'bold'), bg="grey94", fg="black")
         self.Table_Cfg_Band_label.place(x=330, y=10) 
@@ -2580,13 +2611,6 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.cal_band = None
         self.cal_points = {}
         self.Cfg_Window()
-        self.master.protocol("WM_DELETE_WINDOW", self.exit_protocol) 
-
-    def exit_protocol(self):
-        # Will be called when the main window is closed
-        #self.after_cancel(update_cfg_win_callback)  
-        self.master.destroy()  # Destroy root window
-        self.master.quit()  # Exiting the main loop
         
     def NexProgram(self):
         m_cmd = Send_Mtr_Cmds()
@@ -2811,7 +2835,6 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         global PORTC_IS_PTT_Val                
         print("Config Screen Goes Here")
         cfg = tk.Tk()      
-        #   Later improve to save config file and remember the last position 
         screen_width = cfg.winfo_screenwidth()
         screen_height = cfg.winfo_screenheight()                
         w = 1000   # width of our app window
@@ -2820,7 +2843,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         y = screen_height/30
         print('Window size and placement is %dx%d+%d+%d' % (w, h, x, y))
         cfg.title("Remote Wattmeter Configuration Editor")
-        cfg.geometry('%dx%d+%d+%d' % (w, h, x, y))
+        configure_editor_position(cfg, METER_CONFIG_POSITION_FILE, w, h, x, y)
         self.Cfg_Band_label = tk.Label(cfg, text="Current Band for Edit is {}" .format(meter_data[2]),font=('Helvetica', 18, 'bold'), bg="grey94", fg="black")
         self.Cfg_Band_label.place(x=310, y=0) 
         self.NexOperate_btn = tk.Button(cfg, text='Nextion\nOperate', command = self.NexOperate,font=('Helvetica', 12, 'bold'))
@@ -3234,8 +3257,7 @@ def main():
     global meter_sock
 
     root = tk.Tk()
-    # Place window in the upper right corner of the desktop display for now.  
-    #   Later improve to save config file and remember the last position 
+    # Default to the upper-right corner if no saved position is visible.
     screen_width = root.winfo_screenwidth()
     screen_height = root.winfo_screenheight()
     print('Screen Width and Height is ', screen_width, screen_height)
@@ -3250,26 +3272,46 @@ def main():
         h = 66   # height of our app window
         x = screen_width - (w+10)
         y = 2
+    position = read_window_position(root)
+    if position is not None:
+        x, y = position
     print('Window size and placement is %dx%d+%d+%d' % (w, h, x, y))
     root.geometry('%dx%d+%d+%d' % (w, h, x, y))
     root.update_idletasks()
     app = App() # frame within the Menu type window
+    root.bind("<Configure>", lambda event: remember_window_position(root, event, app.last_window_position), add="+")
     menu = Menu(root)  # Menu type top level window
     root.config(menu=menu)
     app.master.title(myTitle)           # title can be edited in string constant at top of this file
     if (hide_titlebar) == TRUE:
         root.overrideredirect(1)
+        enable_window_drag(root, app.meter_id_f)
+        enable_window_drag(root, app.spacer4)
     filemenu = Menu(menu)
     menu.add_cascade(label="File", menu=filemenu)
     filemenu.add_command(label="New", command=(app.NewFile))
     filemenu.add_command(label="Open...", command=app.OpenFile)
     filemenu.add_separator()
-    filemenu.add_command(label="Exit", command=app.quit)
+    filemenu.add_command(label="Show Debug Log...", command=lambda: debug_log.show(root))
+    filemenu.add_separator()
+    filemenu.add_command(label="Exit", command=app.exit_protocol)
     configmenu = Menu(menu)
     menu.add_cascade(label="Configuration", menu=configmenu)
     configmenu.add_command(label="Edit Meter Config...", command=app.start_cfg)   
     configmenu.add_command(label="Edit Meter Table...", command=app.start_table_cfg)   
     configmenu.add_command(label="Edit Rotor Config...", command=app.start_cfg_rtr)   
+    configmenu.add_separator()
+    configmenu.add_command(label="Backup Meter EEPROM...",
+                           command=lambda: meter_backup_gui.backup_meter(
+                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    configmenu.add_command(label="Inspect/Compare Meter Backups...",
+                           command=lambda: meter_backup_gui.inspect_meter_backup(root))
+    configmenu.add_separator()
+    configmenu.add_command(label="Backup Rotor EEPROM...",
+                           command=lambda: rotator_backup_gui.backup_rotator(
+                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+    configmenu.add_command(label="Inspect/Compare Rotor Backups...",
+                           command=lambda: rotator_backup_gui.inspect_rotator_backup(root))
     helpmenu = Menu(app)
     menu.add_cascade(label="Help", menu=helpmenu)
     helpmenu.add_command(label="About...", command=app.About)   
@@ -3401,7 +3443,11 @@ if __name__ == '__main__':
                 print("Meter IP address set to", ip_text)
             if write_startup_config(config_path[0], com_port_var.get(), myRig_meter_ID, ip_text):
                 write_last_config_path(config_path[0])
-            dialog.destroy()     
+            close_dialog()
+
+        def close_dialog():
+            save_window_position(dialog, last_dialog_position, STARTUP_WINDOW_POSITION_FILE)
+            dialog.destroy()
 
         dialog = tk.Tk()
         dialog.title("RF Wattmeter Remote")         
@@ -3409,7 +3455,15 @@ if __name__ == '__main__':
         height = 215
         x = 400
         y = 100
-        dialog.geometry('%dx%d+%d+%d' % (width, height, x, y))     
+        position = read_window_position(dialog, STARTUP_WINDOW_POSITION_FILE)
+        if position is not None:
+            x, y = position
+        dialog.geometry('%dx%d+%d+%d' % (width, height, x, y))
+        dialog.update_idletasks()
+        last_dialog_position = [dialog.winfo_x(), dialog.winfo_y()]
+        dialog.bind("<Configure>", lambda event: remember_window_position(
+            dialog, event, last_dialog_position), add="+")
+        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
         com_port_var=tk.StringVar()
         com_port_var.set("")
         ip_var=tk.StringVar()

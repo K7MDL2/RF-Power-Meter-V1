@@ -9,6 +9,16 @@ K7MDL
 
  This code is in the public domain.
  */
+
+#include "RotorSnapshot.h"
+
+static_assert(sizeof(map_pos_low_Counts) == 2 && sizeof(map_pos_high_Counts) == 2 &&
+              sizeof(manual_limit_CW) == 2 && sizeof(manual_limit_CCW) == 2 &&
+              sizeof(RotorAZ_StartPos) == 2 && sizeof(STALL_DETECT_DISTANCE) == 1 &&
+              sizeof(STALL_TIMEOUT) == 2 && sizeof(Rotor_StopBand) == 1 &&
+              sizeof(RotorAZ_Offset) == 2, "Rotator snapshot EEPROM layout changed");
+
+static uint8_t enet_device_mac[6];
 // 
 //____________________________________ enet_read _________________________________________________
 //
@@ -40,6 +50,28 @@ uint8_t enet_read(void)
           rx_buffer[count] = '\0';
           IPAddress sender_ip = Udp.remoteIP();
           uint16_t sender_port = Udp.remotePort();
+          if (strncmp((char *)rx_buffer, "RFPM_SNAPSHOT_V1", 16) == 0)
+          {
+              char response[160];
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+              if (!rotor_motion_allowed())
+                  snprintf(response, sizeof(response), "RFPM_SNAPSHOT_V1,INTERLOCK");
+              else
+#endif
+              if (!RotorSnapshot::response((char *)rx_buffer, count, enet_device_mac,
+                                           response, sizeof(response)))
+                  snprintf(response, sizeof(response), "RFPM_SNAPSHOT_V1,ERROR");
+              bool sent = false;
+              if (Udp.beginPacket(sender_ip, sender_port))
+              {
+                  const size_t length = strlen(response);
+                  const size_t written = Udp.write((const uint8_t *)response, length);
+                  sent = Udp.endPacket() && written == length;
+              }
+              if (!sent)
+                  Serial.println("RTR1-ENET snapshot response failed");
+              return 0;
+          }
           if (enet_caller_known && millis() - enet_caller_last_seen >= ENET_CALLER_TIMEOUT_MS)
               enet_caller_known = false;
           bool is_owner = enet_caller_known && sender_ip == enet_caller_ip && sender_port == enet_caller_port;
@@ -104,17 +136,16 @@ uint8_t enet_write(uint8_t *tx_buffer, uint8_t tx_count)
 //
 void enet_start(void)
 {
-  uint8_t mac[6];
   char dbg_buf[64];
   enet_ready = 0;
-  teensyMAC(mac);
-  snprintf(dbg_buf, sizeof(dbg_buf), "RTR1-MAC = %02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  teensyMAC(enet_device_mac);
+  snprintf(dbg_buf, sizeof(dbg_buf), "RTR1-MAC = %02X:%02X:%02X:%02X:%02X:%02X", enet_device_mac[0], enet_device_mac[1], enet_device_mac[2], enet_device_mac[3], enet_device_mac[4], enet_device_mac[5]);
   Serial.println(dbg_buf);
   // Non-blocking: a zero timeout skips Ethernet.begin()'s wait loop. The FNET stack and
   // link watcher are initialized, then DHCP runs in the background (FNET poll timer)
   // whenever the link is up. The main loop polls localIP() to finish bring-up, so rotor
   // control and stall detection are never delayed by networking.
-  Ethernet.begin(mac, 0, 1000);
+  Ethernet.begin(enet_device_mac, 0, 1000);
   enet_stack_started = 1;
 }
 /*  Mod required for NativeEthernet.cpp file in Ethernet.begin class.  

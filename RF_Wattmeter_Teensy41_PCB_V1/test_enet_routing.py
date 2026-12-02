@@ -45,18 +45,27 @@ struct FakeUDP {
         packet.clear();
         return count;
     }
-    void beginPacket(IPAddress ip, uint16_t port) {
-        destination = ip; destination_port = port; output.clear();
+    int beginPacket(IPAddress ip, uint16_t port) {
+        destination = ip; destination_port = port; output.clear(); return 1;
     }
     void write(const char *text) { output += text; }
+    size_t write(const uint8_t *data, size_t count) {
+        output.append(reinterpret_cast<const char *>(data), count);
+        return count;
+    }
     int endPacket() { ++sends; return 1; }
 } Udp;
-struct FakeEEPROM { int enabled = 1; int read(int) { return enabled; } } EEPROM;
+struct FakeEEPROM {
+    int enabled = 1;
+    uint8_t bytes[904] = {};
+    int read(int address) { return address == 1000 ? enabled : bytes[address]; }
+    size_t length() { return sizeof bytes; }
+} EEPROM;
 struct FakeSerial {
     template <typename T> void print(T) {}
     template <typename T> void println(T) {}
 } DBG_Serial, Serial;
-const int ENET_ENABLE = 0, Serial_USB_BUFFER_SIZE = 128, BUFFER_SIZE = 512, _NULL = 0;
+const int ENET_ENABLE = 1000, Serial_USB_BUFFER_SIZE = 128, BUFFER_SIZE = 512, _NULL = 0;
 uint8_t enet_ready = 1, DBG = 0;
 uint8_t rx_buffer[BUFFER_SIZE], rx_count = 0, sdata[BUFFER_SIZE];
 uint8_t *pSdata1 = sdata, *pSdata2 = sdata;
@@ -77,6 +86,40 @@ int main() {
     packet(a, 50001, "RFPM_SUBSCRIBE");
     assert(enet_read() == 0 && enet_write(message, 8));
     assert(Udp.destination == a && Udp.destination_port == 50001);
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+    meter_allowed = false;
+    const char blocked[] = "RFPM_METER_V1,INTERLOCK";
+    char expected[64];
+    std::snprintf(expected, sizeof(expected), "%s,%08lx", blocked,
+                  static_cast<unsigned long>(MeterSnapshot::crc32(blocked, sizeof(blocked) - 1)));
+    packet(b, 50002, "RFPM_METER_V1,START,0123456789abcdef\n");
+    assert(enet_read() == 0 && Udp.output == expected);
+    assert(Udp.destination == b && Udp.destination_port == 50002);
+    assert(enet_caller_ip == a && enet_caller_port == 50001);
+    meter_allowed = true;
+#endif
+    EEPROM.bytes[0] = 'G';
+    pSdata2 = sdata + sizeof(sdata) - 1;
+    packet(b, 50002, "RFPM_METER_V1,START,0123456789abcdef\n");
+    assert(enet_read() == 0 && Udp.destination == b && Udp.destination_port == 50002);
+    assert(Udp.output.find(",CAPTURING,") != std::string::npos);
+    assert(enet_caller_ip == a && enet_caller_port == 50001);
+    assert(pSdata2 == sdata + sizeof(sdata) - 1);
+    pSdata1 = pSdata2 = sdata;
+    for (unsigned i = 0; i < 904; ++i)
+        meter_snapshot.step([](size_t address) { return EEPROM.read(address); });
+    packet(b, 50002, "RFPM_METER_V1,GET,0123456789abcdef,0\n");
+    assert(enet_read() == 0 && Udp.output.find(",DATA,meter-v1,") != std::string::npos);
+    assert(enet_write(message, 8) && Udp.destination == a && Udp.destination_port == 50001);
+    packet(b, 50002, "RFPM_METER_V1,START,broken");
+    assert(enet_read() == 0 && Udp.output.find(",ERROR,") != std::string::npos);
+    assert(enet_caller_ip == a && enet_caller_port == 50001);
+    packet(b, 50002, "RFPM_METER_V1,CLOSE,0123456789abcdef");
+    assert(enet_read() == 0 && Udp.output.find(",CLOSED,") != std::string::npos);
+    meter_snapshot_layout_supported = false;
+    packet(b, 50002, "RFPM_METER_V1,START,0123456789abcdef");
+    assert(enet_read() == 0 && Udp.output.find(",INVALID,") != std::string::npos);
+    assert(enet_caller_ip == a && enet_caller_port == 50001);
     packet(b, 50002, "RFPM_KEEPALIVE");
     assert(enet_read() == 0 && enet_write(message, 8));
     assert(Udp.destination == a && Udp.destination_port == 50001);
@@ -97,6 +140,17 @@ int main() {
     packet(a, 50001, "RFPM_KEEPALIVE");
     assert(enet_read() == 0 && enet_write(message, 8));
     assert(Udp.destination == a && Udp.destination_port == 50001);
+    packet(b, 50002, "RFPM_SNAPSHOT_V1,0123456789abcdef");
+    assert(enet_read() == 0 && Udp.output == "RFPM_SNAPSHOT_V1,ERROR");
+    assert(snapshot_calls == 1);
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+    rotor_allowed = false;
+    packet(b, 50002, "RFPM_SNAPSHOT_V1,0123456789abcdef");
+    assert(enet_read() == 0 && Udp.output == "RFPM_SNAPSHOT_V1,INTERLOCK");
+    assert(snapshot_calls == 1);
+    rotor_allowed = true;
+#endif
+    assert(enet_caller_known && enet_caller_ip == a && enet_caller_port == 50001);
     packet(b, 50002, "100,120,230,\n");
     assert(enet_read() == 0);
     assert(Udp.destination == b && Udp.destination_port == 50002 && Udp.output == "RTR1-BUSY");
@@ -123,10 +177,34 @@ int main() {
         rotor_header = (ROTOR / "Rotor-Controller-UDP-Server.h").read_text(encoding="utf-8")
         timeout = re.search(r"^const unsigned long ENET_CALLER_TIMEOUT_MS = .*;$",
                             rotor_header, re.MULTILINE).group()
-        rotor_state = "\nunsigned long enet_caller_last_seen = 0;\n" + timeout + "\n"
+        rotor_state = r"""
+uint8_t enet_device_mac[6];
+int snapshot_calls = 0;
+bool rotor_allowed = true;
+bool rotor_motion_allowed() { return rotor_allowed; }
+namespace RotorSnapshot {
+bool response(const char *, size_t, const uint8_t *, char *, size_t) { ++snapshot_calls; return false; }
+}
+unsigned long enet_caller_last_seen = 0;
+""" + timeout + "\n"
+        meter_state = r"""
+#include "RFPM_EEPROMCapture.h"
+#include "MeterSnapshot.h"
+#define PROG_VERSION "3.0.0"
+using MeterEEPROMCapture = RFPM_EEPROMCapture<904, 1>;
+MeterEEPROMCapture meter_eeprom_capture;
+MeterSnapshot::Session<MeterEEPROMCapture, IPAddress> meter_snapshot(meter_eeprom_capture);
+uint8_t meter_snapshot_mac[6] = {};
+bool meter_snapshot_layout_supported = true;
+bool meter_allowed = true;
+bool meter_output_allowed() { return meter_allowed; }
+"""
         for source_path, extra, main in (
-            (SKETCH, "", meter_main),
+            (SKETCH, meter_state, meter_main),
+            (SKETCH, "#define RFPM_METER_RECOVERY_INTERLOCK\n" + meter_state, meter_main),
             (ROTOR / "Rotor-Controller-UDP-Server-Enet.ino", rotor_state, rotor_main),
+            (ROTOR / "Rotor-Controller-UDP-Server-Enet.ino",
+             "#define RFPM_ROTATOR_RECOVERY_INTERLOCK\n" + rotor_state, rotor_main),
         ):
             with self.subTest(source=source_path.name), tempfile.TemporaryDirectory() as directory:
                 source = source_path.read_text(encoding="utf-8")
@@ -135,7 +213,10 @@ int main() {
                 path = Path(directory)
                 (path / "routing.cpp").write_text(harness, encoding="utf-8")
                 executable = path / "routing.exe"
-                subprocess.run(["g++", "-std=c++11", str(path / "routing.cpp"), "-o", str(executable)], check=True)
+                subprocess.run(["g++", "-std=c++11",
+                                "-I", str(ROOT / "RFPM_Recovery" / "src"),
+                                "-I", str(SKETCH.parent),
+                                str(path / "routing.cpp"), "-o", str(executable)], check=True)
                 subprocess.run([str(executable)], check=True)
 
 

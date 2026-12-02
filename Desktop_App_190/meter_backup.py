@@ -1,0 +1,270 @@
+"""Read-only backup client for the experimental wattmeter snapshot protocol."""
+
+import argparse
+import hmac
+import re
+import secrets
+import socket
+import struct
+import sys
+import time
+import zlib
+
+import eeprom_backup
+
+
+PROTOCOL = "RFPM_METER_V1"
+LAYOUT = "meter-v1"
+IMAGE_SIZE = 904
+CHUNK_SIZE = 64
+BYTE_FIELDS = (
+    ("Operating mode", 0x02), ("Selected band", 0x03), ("Serial data output", 0x04),
+    ("Temperature maximum", 0x0d), ("Meter ID", 0x0e),
+    ("Input translation", 0x30), ("Port A translation", 0x31),
+    ("Port B translation", 0x32), ("Port C translation", 0x33),
+    ("Disable OTRSP band changes", 0x34), ("PTT input polarity", 0x35),
+    ("PTT output polarity", 0x36), ("CW output polarity", 0x37),
+    ("Port A PTT mode", 0x38), ("Port B PTT mode", 0x39),
+    ("Port C PTT mode", 0x3a), ("Ethernet enabled", 0x3b),
+    ("Ethernet data output", 0x3c), ("Legacy subnet byte", 0x3d),
+    ("Legacy local IP byte", 0x3e), ("Legacy destination IP byte", 0x3f),
+)
+TEXT_FIELDS = (
+    ("High voltage maximum (stored ASCII)", 0x05, 4),
+    ("14V maximum (stored ASCII)", 0x09, 4),
+    ("Callsign (stored ASCII)", 0x10, 7),
+    ("Current maximum (stored ASCII)", 0x17, 4),
+    ("High voltage calibration x100 (stored ASCII)", 0x1b, 4),
+    ("14V calibration x100 (stored ASCII)", 0x20, 4),
+    ("Current calibration x100 (stored ASCII)", 0x24, 4),
+    ("Temperature calibration x1000 (stored ASCII)", 0x28, 4),
+    ("Current zero offset (stored ASCII)", 0x2c, 4),
+)
+BAND_FIELDS = (
+    ("Name", 0, 12, "name"),
+    ("Forward coupling", 12, 4, "float"),
+    ("Forward slope", 16, 4, "float"),
+    ("Forward offset", 20, 4, "float"),
+    ("Reflected coupling", 24, 4, "float"),
+    ("Reflected slope", 28, 4, "float"),
+    ("Reflected offset", 32, 4, "float"),
+    ("Input pattern", 36, 1, "byte"),
+    ("Port A output pattern", 37, 1, "byte"),
+    ("Port B output pattern", 38, 1, "byte"),
+    ("Port C output pattern", 39, 1, "byte"),
+)
+
+
+def parse_packet(packet, nonce):
+    try:
+        text = packet.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise ValueError("Meter response is not ASCII") from error
+    fields = text.split(",")
+    if fields[0] != PROTOCOL:
+        raise ValueError(
+            "The meter returned an unexpected response. It may not have the experimental "
+            "snapshot firmware. Older firmware may redirect telemetry; send a read-only command "
+            "from the intended desktop to reclaim it."
+        )
+    if len(fields) < 3 or not re.fullmatch(r"[0-9a-f]{8}", fields[-1]):
+        raise ValueError("Invalid meter response")
+    expected = f"{zlib.crc32(text.rsplit(',', 1)[0].encode('ascii')):08x}"
+    if not hmac.compare_digest(fields[-1], expected):
+        raise ValueError("Meter response checksum mismatch")
+    if fields[1] == "ERROR":
+        raise ValueError("Meter rejected the snapshot request")
+    if fields[1] == "INTERLOCK" and len(fields) == 3:
+        raise ValueError("Meter recovery interlock is active; snapshot unavailable")
+    if fields[1] != nonce:
+        return None
+    return fields[:-1]
+
+
+def exchange(sock, command, nonce, offset=None):
+    request = f"{PROTOCOL},{command},{nonce}"
+    if offset is not None:
+        request += f",{offset}"
+    for _ in range(3):
+        sock.send((request + "\n").encode("ascii"))
+        until = time.monotonic() + 0.75
+        while time.monotonic() < until:
+            sock.settimeout(max(0.001, until - time.monotonic()))
+            try:
+                packet = sock.recv(512)
+            except socket.timeout:
+                break
+            fields = parse_packet(packet, nonce)
+            if fields is None:
+                continue
+            if len(fields) < 3:
+                raise ValueError("Invalid meter response fields")
+            state = fields[2]
+            if state == "DATA":
+                if len(fields) != 9:
+                    raise ValueError("Invalid meter snapshot chunk")
+                if command != "GET" or fields[7] != str(offset):
+                    continue
+                return fields
+            if len(fields) != 3:
+                raise ValueError("Invalid meter status response")
+            if state in ("BUSY", "EXPIRED", "CHANGED", "INVALID", "BAD_OFFSET"):
+                raise ValueError(f"Meter snapshot failed: {state}")
+            if command == "START" and state in ("CAPTURING", "READY"):
+                return fields
+            if command == "GET" and state in ("CAPTURING", "READY"):
+                continue
+            raise ValueError(f"Unexpected meter snapshot status: {state}")
+    raise TimeoutError("Meter did not respond; snapshot-capable firmware is required")
+
+
+def read_meter(host, port=7941):
+    nonce = secrets.token_hex(8)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect((host, port))
+        session_established = False
+        try:
+            deadline = time.monotonic() + 120
+            while True:
+                fields = exchange(sock, "START", nonce)
+                session_established = True
+                if fields[2] == "READY":
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Meter snapshot capture did not complete")
+                time.sleep(0.1)
+
+            chunks = []
+            identity = None
+            for offset in range(0, IMAGE_SIZE, CHUNK_SIZE):
+                fields = exchange(sock, "GET", nonce, offset)
+                _, _, _, layout, firmware, hardware_id, size, _, image_hex = fields
+                if layout != LAYOUT or size != str(IMAGE_SIZE):
+                    raise ValueError("Unsupported meter EEPROM layout")
+                if not re.fullmatch(r"[a-zA-Z0-9.+_-]{1,48}", firmware):
+                    raise ValueError("Invalid meter firmware identifier")
+                if not re.fullmatch(r"[0-9a-f]{12}", hardware_id):
+                    raise ValueError("Invalid meter hardware identifier")
+                current = (layout, firmware, hardware_id)
+                if identity is not None and current != identity:
+                    raise ValueError("Meter identity changed during snapshot")
+                identity = current
+                length = min(CHUNK_SIZE, IMAGE_SIZE - offset)
+                if not re.fullmatch(rf"[0-9a-f]{{{length * 2}}}", image_hex):
+                    raise ValueError("Invalid meter snapshot chunk length or encoding")
+                chunks.append(image_hex)
+            image = "".join(chunks)
+            if not image.startswith("47"):
+                raise ValueError("Meter EEPROM is uninitialized")
+            return {
+                "device": "meter",
+                "layout": layout,
+                "firmware": firmware,
+                "hardware_id": hardware_id,
+                "eeprom_offset": 0,
+                "eeprom_hex": image,
+            }
+        finally:
+            if session_established:
+                try:
+                    sock.send(f"{PROTOCOL},CLOSE,{nonce}\n".encode("ascii"))
+                except OSError as error:
+                    print(f"Warning: could not close meter snapshot session: {error}", file=sys.stderr)
+
+
+def validate_backup(backup):
+    return eeprom_backup.validate_backup(backup, "meter", LAYOUT, IMAGE_SIZE)
+
+
+def write_backup(path, snapshot):
+    eeprom_backup.write_backup(path, snapshot, validate_backup)
+
+
+def read_backup(path):
+    return eeprom_backup.read_backup(path, validate_backup)
+
+
+def _fields():
+    yield from ((name, offset, 1, "byte") for name, offset in BYTE_FIELDS)
+    yield from ((name, offset, size, "text") for name, offset, size in TEXT_FIELDS)
+    for band in range(21):
+        for name, offset, size, kind in BAND_FIELDS:
+            yield (f"Band {band:02d} {name}", 64 + band * 40 + offset, size, kind)
+
+
+def _format_field(data, kind):
+    if kind == "byte":
+        return f"{data[0]} (0x{data[0]:02x})"
+    if kind == "float":
+        return f"{struct.unpack('<f', data)[0]:.9g}"
+    if kind == "name":
+        data = data.split(b"\0", 1)[0]
+    return repr(data.decode("ascii", errors="backslashreplace"))
+
+
+def describe_backups(first, second=None):
+    first_snapshot = validate_backup(first)
+    first_image = bytes.fromhex(first_snapshot["eeprom_hex"])
+    lines = [
+        "Meter EEPROM backup (checksum valid; calibration values are not validated)",
+        "Saved EEPROM only; unsaved RAM edits are not included.",
+        f"Captured: {first['captured_at']}",
+        f"Hardware: {first_snapshot['hardware_id']}",
+        f"Firmware: {first_snapshot['firmware']}",
+        f"Layout: {first_snapshot['layout']}",
+        "",
+        "Decoded saved fields:",
+    ]
+    for name, offset, size, kind in _fields():
+        lines.append(f"{name}: {_format_field(first_image[offset:offset + size], kind)}")
+    lines.extend(("", "All saved EEPROM bytes:"))
+    for offset in range(0, IMAGE_SIZE, 16):
+        lines.append(f"0x{offset:04x}: {first_image[offset:offset + 16].hex(' ')}")
+
+    if second is not None:
+        second_snapshot = validate_backup(second)
+        second_image = bytes.fromhex(second_snapshot["eeprom_hex"])
+        lines.extend(("", "Comparison with second backup (checksum valid)",
+                      f"Captured: {second['captured_at']}",
+                      f"Hardware: {second_snapshot['hardware_id']}",
+                      f"Firmware: {second_snapshot['firmware']}"))
+        if first_snapshot["hardware_id"] != second_snapshot["hardware_id"]:
+            lines.append("WARNING: backups are from different devices.")
+        changed_fields = []
+        for name, offset, size, kind in _fields():
+            before, after = first_image[offset:offset + size], second_image[offset:offset + size]
+            if before != after:
+                changed_fields.append(
+                    f"{name}: {_format_field(before, kind)} -> {_format_field(after, kind)} "
+                    f"(bytes {before.hex()} -> {after.hex()})"
+                )
+        lines.extend(("", "Changed decoded fields:" if changed_fields else "No decoded fields changed."))
+        lines.extend(changed_fields)
+        byte_changes = [f"0x{offset:04x}: {before:02x} -> {after:02x}"
+                        for offset, (before, after) in
+                        enumerate(zip(first_image, second_image)) if before != after]
+        lines.extend(("", "Changed EEPROM bytes:" if byte_changes else "No EEPROM bytes changed."))
+        lines.extend(byte_changes)
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", help="Wattmeter IPv4 address")
+    parser.add_argument("output", help="New backup JSON file (existing files are not overwritten)")
+    parser.add_argument("--port", type=int, default=7941, help="Wattmeter UDP port (default: 7941)")
+    args = parser.parse_args()
+    if not 1 <= args.port <= 65535:
+        parser.error("port must be between 1 and 65535")
+    try:
+        snapshot = read_meter(args.host, args.port)
+        write_backup(args.output, snapshot)
+    except (OSError, ValueError) as error:
+        print(f"Meter backup failed: {error}", file=sys.stderr)
+        return 1
+    print(f"Saved meter {snapshot['hardware_id']} EEPROM backup to {args.output}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

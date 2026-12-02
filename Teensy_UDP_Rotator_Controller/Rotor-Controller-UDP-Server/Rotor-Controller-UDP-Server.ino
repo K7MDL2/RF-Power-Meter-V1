@@ -22,6 +22,24 @@ K7MDL
 #include <NativeEthernetUdp.h>
 #include "Rotor-Controller-UDP-Server.h"
 #include <avr/wdt.h>
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+#include <LittleFS.h>
+#include <RFPM_Recovery.h>
+#include <RFPM_RecoveryStorage.h>
+
+static RFPM_RecoveryStorage rotor_recovery_storage;
+// Future restore code must clear this before beginning a journal transition.
+static bool rotor_recovery_ready = false;
+#endif
+
+bool rotor_motion_allowed()
+{
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+  return rotor_recovery_ready;
+#else
+  return true;
+#endif
+}
 
 //void(* resetFunc) (void) = 0;   // set up software reset function - causes a hang on Teensy 4.1
 // 
@@ -41,7 +59,22 @@ void setup()
   send_pin_Status();
   init_relay_state();
   enet_start();
-  
+
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+  rotor_recovery_ready = false;
+  if (rotor_recovery_storage.mount() == RFPM_RecoveryStorage::MountResult::Mounted)
+  {
+      RFPM_Recovery journal(*rotor_recovery_storage.filesystem(), RFPM_Recovery::Device::RotatorV1);
+      rotor_recovery_ready = journal.state() == RFPM_Recovery::State::Ready && EEPROM.read(0) == 'G';
+  }
+  if (rotor_recovery_ready)
+  {
+      get_EE_Vars();
+      Serial.println("RTR1-Recovery journal ready; EEPROM loaded");
+  }
+  else
+      Serial.println("RTR1-ERROR - Recovery interlock active; outputs inhibited and EEPROM untouched");
+#else
   //if (1)    // force EEPROM rewrite to defaults
   if (EEPROM.read(0) != 'G') 
   {
@@ -55,6 +88,7 @@ void setup()
       get_EE_Vars();   // found a 'G' in byte 0, read it, esle skip and use the defaults in memory.
       Serial.println("RTR1-EEPROM Read completed");
   }
+#endif
   
   //load_presets();  can use this function if desired.  When commented out, uses the values initialized in the .h file
       
@@ -119,6 +153,15 @@ void loop()
     if ((millis() - rotor_state_time) > (unsigned long)((MoveRotor || MovetoPreset) ? 50 : 200))
     {
         rotor_state_time = millis();
+        if (!rotor_motion_allowed())
+        {
+            if (MoveRotor || MovetoPreset)
+                allOff();
+            MoveRotor = STOP;
+            MovetoPreset = OFF;
+            RotorTargetAZ = 0;
+            return;
+        }
         Rotor_state();   // reads the positions updating sposition variables
         stall_detect();   // check for stall during movement and stop with error msg if timeout exceeded      
         compute_rotor_move();  // mnually or auto move rotor

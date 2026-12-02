@@ -207,6 +207,13 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                   
                         // Now do the commands     
                         // add code to limit variables received to allowed range
+                        if (!rotor_motion_allowed() && cmd1 != 242) {
+                            snprintf((char *)tx_buffer, sizeof(tx_buffer),
+                                     "RTR1-ERROR - Recovery interlock active");
+                            Serial.println((char *)tx_buffer);
+                            send_status();
+                            return;
+                        }
                         if (cmd1 == 240) {   // Move rotor CCW
                             Serial.print("RTR1-Cmd1=");
                             Serial.print(cmd1);
@@ -654,6 +661,7 @@ void move_CCW(void)
 //
 void rotor_ac_power_on(void)
 {
+  if (!rotor_motion_allowed()) return;
   // Energize the motor transformer before engaging direction relays. Only block for the
   // settle time when the AC was actually off: the move functions re-run every control
   // tick during motion and must not stall the loop (stall detect, UDP STOP) each pass.
@@ -669,7 +677,7 @@ uint8_t rotor_relays_ready(void)
   // Break-before-make deadtime: no motion relay may re-engage within RELAY_SETTLE_MS of
   // an allOff(). Callers skip their relay writes when not ready; the next tick retries,
   // so rapid control-loop decisions cannot chatter the relays.
-  return (millis() - relay_settle_time) >= RELAY_SETTLE_MS;
+  return rotor_motion_allowed() && (millis() - relay_settle_time) >= RELAY_SETTLE_MS;
 }
 //
 //____________________________________ leftFast _________________________________________________
@@ -826,11 +834,25 @@ void set_pins(void)
 {
     pinMode(LED, OUTPUT);
     digitalWrite(LED, OFF);
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+    // Teensy digitalWrite() on an input changes its pull resistor, not its output latch.
+    digitalWriteFast(ROTOR_AC_POWER_PIN, 0);
+    digitalWriteFast(LEFT_FAST_PIN, 1);
+    digitalWriteFast(LEFT_SLOW_PIN, 1);
+    digitalWriteFast(RIGHT_FAST_PIN, 1);
+    digitalWriteFast(RIGHT_SLOW_PIN, 1);
+    pinMode(ROTOR_AC_POWER_PIN, OUTPUT);
+    pinMode(LEFT_FAST_PIN, OUTPUT);
+    pinMode(LEFT_SLOW_PIN, OUTPUT);
+    pinMode(RIGHT_FAST_PIN, OUTPUT);
+    pinMode(RIGHT_SLOW_PIN, OUTPUT);
+#else
     pinMode(ROTOR_AC_POWER_PIN, INPUT);
     pinMode(LEFT_FAST_PIN, INPUT);
     pinMode(LEFT_SLOW_PIN, INPUT);
     pinMode(RIGHT_FAST_PIN, INPUT);
     pinMode(RIGHT_SLOW_PIN, INPUT);
+#endif
     pinMode(ROTOR_ANALOG_AZ_PIN, INPUT);
     // short LED blink to signal startup; was 3 x 500ms which only slowed boot
     digitalWrite(LED, ON);
