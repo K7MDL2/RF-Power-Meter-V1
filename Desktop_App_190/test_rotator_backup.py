@@ -14,6 +14,7 @@ import zlib
 import rotator_backup
 import rotator_backup_gui
 import eeprom_backup_gui
+import eeprom_restore
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -235,6 +236,45 @@ class RotatorInspectionTests(unittest.TestCase):
             "eeprom_offset": 0,
             "eeprom_hex": image.hex(),
         }
+
+    def test_restore_preflight_saves_matching_rotator_before_image(self):
+        with tempfile.TemporaryDirectory() as folder:
+            candidate_path = Path(folder) / "candidate.json"
+            pre_restore_path = Path(folder) / "before.json"
+            rotator_backup.write_backup(candidate_path, self.snapshot())
+            current = self.snapshot()
+            current["eeprom_hex"] = (bytes.fromhex(current["eeprom_hex"])[:1] + b"\x00" +
+                                     bytes.fromhex(current["eeprom_hex"])[2:]).hex()
+            with mock.patch.object(rotator_backup, "read_rotator", return_value=current) as read:
+                candidate, live = eeprom_restore.prepare_restore(
+                    "rotator", "192.0.2.2", 7946, candidate_path, pre_restore_path)
+            read.assert_called_once_with("192.0.2.2", 7946)
+            self.assertEqual(candidate, self.snapshot())
+            self.assertEqual(live, current)
+            self.assertEqual(rotator_backup.read_backup(pre_restore_path)["snapshot"], current)
+            current["hardware_id"] = "04e9e5010204"
+            mismatch_path = Path(folder) / "mismatch.json"
+            with mock.patch.object(rotator_backup, "read_rotator", return_value=current):
+                with self.assertRaisesRegex(ValueError, "hardware ID"):
+                    eeprom_restore.prepare_restore("rotator", "192.0.2.2", 7946,
+                                                   candidate_path, mismatch_path)
+            self.assertFalse(mismatch_path.exists())
+
+    def test_restore_preflight_rejects_equal_adc_endpoints_before_contact(self):
+        with tempfile.TemporaryDirectory() as folder:
+            candidate_path = Path(folder) / "candidate.json"
+            pre_restore_path = Path(folder) / "before.json"
+            candidate = self.snapshot()
+            image = bytearray.fromhex(candidate["eeprom_hex"])
+            image[4:6] = image[2:4]
+            candidate["eeprom_hex"] = image.hex()
+            rotator_backup.write_backup(candidate_path, candidate)
+            with mock.patch.object(rotator_backup, "read_rotator") as read:
+                with self.assertRaisesRegex(ValueError, "Equal rotator ADC endpoints"):
+                    eeprom_restore.prepare_restore("rotator", "192.0.2.2", 7946,
+                                                   candidate_path, pre_restore_path)
+            read.assert_not_called()
+            self.assertFalse(pre_restore_path.exists())
 
     def test_compare_decodes_signed_values_and_reports_all_changed_bytes(self):
         first = rotator_backup.make_backup(self.snapshot())

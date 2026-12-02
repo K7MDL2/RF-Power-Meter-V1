@@ -7,6 +7,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -17,11 +18,28 @@ import zlib
 
 import eeprom_backup
 import eeprom_backup_gui
+import eeprom_restore
 import meter_backup
 import meter_backup_gui
 
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def valid_meter_image():
+    image = bytearray(904)
+    image[0] = ord("G")
+    image[2:5] = bytes((2, 1, 1))
+    for offset in (5, 9, 23, 27, 32, 36, 40, 44):
+        image[offset:offset + 4] = b"1.00"
+    for band in range(21):
+        struct.pack_into("<12s6f4B", image, 64 + band * 40, b"2M",
+                         72.0, -0.02, 0.5, 73.0, -0.03, 0.6,
+                         0x3d, 0xfe, 0xff, 0xfd)
+    image[5:9] = b"28.5"
+    image[14] = 101
+    image[16:23] = b"CALL123"
+    return image
 
 
 class MeterBackupTests(unittest.TestCase):
@@ -124,6 +142,29 @@ class MeterBackupTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checksum mismatch"):
                 eeprom_backup.read_backup(path, meter_backup.validate_backup)
 
+    def test_restore_preflight_with_firmware_snapshot_protocol(self):
+        candidate = {
+            "device": "meter", "layout": "meter-v1",
+            "firmware": "3.0.0-recovery-dev1", "hardware_id": "04e9e5010203",
+            "eeprom_offset": 0, "eeprom_hex": valid_meter_image().hex(),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            candidate_path = Path(folder) / "candidate.json"
+            pre_restore_path = Path(folder) / "before.json"
+            meter_backup.write_backup(candidate_path, candidate)
+            with self.server("drop") as (port, dropped):
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / "Desktop_App_190" / "eeprom_restore.py"),
+                     "meter", "127.0.0.1", str(candidate_path), str(pre_restore_path),
+                     "--port", str(port)],
+                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(dropped, [True])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("no restore was performed", result.stdout)
+            current = meter_backup.read_backup(pre_restore_path)["snapshot"]
+            self.assertEqual(bytes.fromhex(current["eeprom_hex"]),
+                             b"G" + bytes(i & 255 for i in range(1, 904)))
+
     def test_corruption_and_identity_changes_fail_closed(self):
         for mode, message in (("corrupt", "checksum mismatch"), ("identity", "identity changed")):
             with self.subTest(mode=mode), self.server(mode) as (port, _):
@@ -200,6 +241,58 @@ class MeterBackupTests(unittest.TestCase):
             root.destroy()
 
 
+class RestoreValidationParityTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("g++"), "g++ is required for firmware validation parity")
+    def test_candidate_checks_match_firmware_structural_checks(self):
+        meter = valid_meter_image()
+        rotator = bytearray(b"G\xff" + struct.pack("<5HBHBh", 245, 775, 359, 1, 1, 4, 4000, 2, -15))
+        cases = [("meter", meter, True), ("rotator", rotator, True)]
+
+        def altered(device, image, offset, data, valid):
+            changed = image.copy()
+            changed[offset:offset + len(data)] = data
+            cases.append((device, changed, valid))
+
+        cases.append(("meter", meter[:-1], False))
+        altered("meter", meter, 0, b"R", False)
+        altered("meter", meter, 3, b"\x15", False)
+        for value, valid in ((b"oops", False), (b"1e99", False), (b" 1.0", True),
+                             (b"0x1\0", True), (b"+.5 ", True), (b"1\0xx", True),
+                             (b"nan ", False), (b"\xff1.0", False)):
+            altered("meter", meter, 23, value, valid)
+        altered("meter", meter, 64 + 20 * 40, b"A" * 12, False)
+        altered("meter", meter, 80, struct.pack("<I", 0x80000000), False)
+        altered("meter", meter, 64 + 20 * 40 + 28, struct.pack("<I", 0), False)
+        altered("meter", meter, 96, struct.pack("<I", 0x7f800000), False)
+        altered("meter", meter, 64 + 20 * 40 + 12, struct.pack("<I", 0x7fc00000), False)
+        cases.append(("rotator", rotator[:-1], False))
+        altered("rotator", rotator, 0, b"R", False)
+        altered("rotator", rotator, 4, bytes(rotator[2:4]), False)
+
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / ("validation.exe" if os.name == "nt" else "validation")
+            subprocess.run(
+                ["g++", "-std=c++11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(ROOT / "RFPM_Recovery" / "src"),
+                 str(ROOT / "RFPM_Recovery" / "tests" / "restore_validation_bridge.cpp"),
+                 "-o", str(exe)], check=True)
+            result = subprocess.run(
+                [str(exe)], input="".join(f"{device} {image.hex()}\n" for device, image, _ in cases),
+                capture_output=True, text=True, check=True)
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), len(cases))
+        for (device, image, expected), line in zip(cases, lines):
+            with self.subTest(device=device, firmware_result=line):
+                firmware_valid = int(line.split()[0]) == 0
+                try:
+                    eeprom_restore.validate_candidate_image(device, image)
+                    desktop_valid = True
+                except ValueError:
+                    desktop_valid = False
+                self.assertEqual(firmware_valid, expected)
+                self.assertEqual(desktop_valid, expected)
+
+
 class MeterInspectionTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -210,18 +303,10 @@ class MeterInspectionTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def snapshot(self):
-        image = bytearray(904)
-        image[0] = ord("G")
-        image[2:5] = bytes((2, 1, 1))
-        image[5:9] = b"28.5"
-        image[14] = 101
-        image[16:23] = b"CALL123"
-        struct.pack_into("<12s6f4B", image, 64, b"2M", 72.0, -0.02, 0.5,
-                         73.0, -0.03, 0.6, 0x3d, 0xfe, 0xff, 0xfd)
         return {
             "device": "meter", "layout": "meter-v1",
             "firmware": "3.0.0-recovery-dev1", "hardware_id": "04e9e5010203",
-            "eeprom_offset": 0, "eeprom_hex": image.hex(),
+            "eeprom_offset": 0, "eeprom_hex": valid_meter_image().hex(),
         }
 
     def test_backup_creation_checks_saved_file_before_reporting_success(self):
@@ -232,6 +317,103 @@ class MeterInspectionTests(unittest.TestCase):
                 meter_backup.write_backup(path, self.snapshot())
             read.assert_called_once_with(path, meter_backup.validate_backup)
             self.assertEqual(original_read(path, meter_backup.validate_backup)["snapshot"], self.snapshot())
+
+    def test_restore_preflight_checks_identity_and_saves_verified_current_image(self):
+        with tempfile.TemporaryDirectory() as folder:
+            candidate_path = Path(folder) / "candidate.json"
+            pre_restore_path = Path(folder) / "before.json"
+            candidate = self.snapshot()
+            current = self.snapshot()
+            current["firmware"] = "3.0.0-recovery-dev2"
+            image = bytearray.fromhex(current["eeprom_hex"])
+            image[14] = 102
+            current["eeprom_hex"] = image.hex()
+            meter_backup.write_backup(candidate_path, candidate)
+            with mock.patch.object(meter_backup, "read_meter", return_value=current) as read:
+                selected, live = eeprom_restore.prepare_restore(
+                    "meter", "192.0.2.1", 7941, candidate_path, pre_restore_path)
+            read.assert_called_once_with("192.0.2.1", 7941)
+            self.assertEqual(selected, candidate)
+            self.assertEqual(live, current)
+            self.assertEqual(meter_backup.read_backup(pre_restore_path)["snapshot"], current)
+
+    def test_restore_preflight_fails_closed_before_backup_or_on_readback_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            candidate_path = Path(folder) / "candidate.json"
+            pre_restore_path = Path(folder) / "before.json"
+            meter_backup.write_backup(candidate_path, self.snapshot())
+            wrong_device = self.snapshot()
+            wrong_device["hardware_id"] = "04e9e5010204"
+            with mock.patch.object(meter_backup, "read_meter", return_value=wrong_device):
+                with self.assertRaisesRegex(ValueError, "hardware ID"):
+                    eeprom_restore.prepare_restore("meter", "192.0.2.1", 7941,
+                                                   candidate_path, pre_restore_path)
+            self.assertFalse(pre_restore_path.exists())
+            invalid = self.snapshot()
+            invalid["eeprom_hex"] = "00"
+            with mock.patch.object(meter_backup, "read_meter", return_value=invalid):
+                with self.assertRaisesRegex(ValueError, "EEPROM image"):
+                    eeprom_restore.prepare_restore("meter", "192.0.2.1", 7941,
+                                                   candidate_path, pre_restore_path)
+            self.assertFalse(pre_restore_path.exists())
+            original = candidate_path.read_bytes()
+            with mock.patch.object(meter_backup, "read_meter", return_value=self.snapshot()):
+                with self.assertRaises(FileExistsError):
+                    eeprom_restore.prepare_restore("meter", "192.0.2.1", 7941,
+                                                   candidate_path, candidate_path)
+                self.assertEqual(candidate_path.read_bytes(), original)
+                with mock.patch.object(eeprom_backup, "read_backup", side_effect=[
+                        meter_backup.read_backup(candidate_path), OSError("readback unavailable")]):
+                    with self.assertRaisesRegex(OSError, "readback unavailable"):
+                        eeprom_restore.prepare_restore("meter", "192.0.2.1", 7941,
+                                                       candidate_path, pre_restore_path)
+            self.assertTrue(pre_restore_path.exists())
+
+    def test_restore_preflight_rejects_bad_candidate_before_contacting_meter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            candidate_path = Path(folder) / "candidate.json"
+            meter_backup.write_backup(candidate_path, self.snapshot())
+            backup = json.loads(candidate_path.read_text(encoding="utf-8"))
+            backup["snapshot"]["hardware_id"] = "04e9e5010204"
+            candidate_path.write_text(json.dumps(backup), encoding="utf-8")
+            with mock.patch.object(meter_backup, "read_meter") as read:
+                with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                    eeprom_restore.prepare_restore("meter", "192.0.2.1", 7941, candidate_path,
+                                                   Path(folder) / "before.json")
+            read.assert_not_called()
+
+    def test_restore_preflight_rejects_structurally_unsafe_candidate_before_contact(self):
+        image = valid_meter_image()
+        bad_images = []
+        bad = image.copy()
+        bad[3] = 21
+        bad_images.append((bad, "Invalid selected band"))
+        bad = image.copy()
+        bad[23:27] = b"oops"
+        bad_images.append((bad, "Invalid numeric setting"))
+        bad = image.copy()
+        bad[64:76] = b"A" * 12
+        bad_images.append((bad, "Unterminated band name"))
+        bad = image.copy()
+        struct.pack_into("<I", bad, 80, 0x80000000)
+        bad_images.append((bad, "Zero calibration slope"))
+        bad = image.copy()
+        struct.pack_into("<I", bad, 96, 0x7f800000)
+        bad_images.append((bad, "Non-finite calibration"))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "candidate.json"
+            for bad, message in bad_images:
+                with self.subTest(message=message):
+                    candidate = self.snapshot()
+                    candidate["eeprom_hex"] = bad.hex()
+                    candidate_path = Path(folder) / (message.replace(" ", "-") + ".json")
+                    meter_backup.write_backup(candidate_path, candidate)
+                    with mock.patch.object(meter_backup, "read_meter") as read:
+                        with self.assertRaisesRegex(ValueError, message):
+                            eeprom_restore.prepare_restore("meter", "192.0.2.1", 7941,
+                                                           candidate_path, path)
+                    read.assert_not_called()
+                    self.assertFalse(path.exists())
 
     def test_backup_creation_rejects_bad_readback(self):
         original_read = eeprom_backup.read_backup
@@ -347,6 +529,131 @@ class MeterInspectionTests(unittest.TestCase):
                 error.assert_called_once()
                 window.assert_not_called()
 
+    def test_preflight_gui_reports_read_only_results_for_both_devices(self):
+        class InlineThread:
+            def __init__(self, target, daemon):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+            def is_alive(self):
+                return False
+
+        for device, port in (("meter", 7941), ("rotator", 7946)):
+            with self.subTest(device=device):
+                progress = mock.Mock()
+                progress.after.side_effect = lambda delay, callback: callback()
+                candidate = {"firmware": "candidate-version"}
+                current = {"firmware": "current-version", "hardware_id": "device-id"}
+                with (mock.patch.object(eeprom_backup_gui.filedialog, "askopenfilename", return_value="candidate.json"),
+                      mock.patch.object(eeprom_backup_gui.filedialog, "asksaveasfilename", return_value="before.json"),
+                      mock.patch.object(eeprom_backup_gui.messagebox, "askyesno", return_value=True) as confirm,
+                      mock.patch.object(eeprom_backup_gui.messagebox, "showinfo") as info,
+                      mock.patch.object(eeprom_backup_gui.tk, "Toplevel", return_value=progress),
+                      mock.patch.object(eeprom_backup_gui.tk, "Label"),
+                      mock.patch.object(eeprom_backup_gui.threading, "Thread", InlineThread),
+                      mock.patch.object(eeprom_backup_gui.window_position, "track_auxiliary_window") as track,
+                      mock.patch.object(eeprom_restore, "prepare_restore", return_value=(candidate, current)) as prepare):
+                    eeprom_backup_gui.preflight(None, "192.0.2.1", port, device)
+                    prepare.assert_called_once_with(device, "192.0.2.1", port, "candidate.json", "before.json")
+                    self.assertIn(f"192.0.2.1:{port}", confirm.call_args.args[1])
+                    self.assertIn("does not restore", confirm.call_args.args[1])
+                    if device == "meter":
+                        self.assertIn("may redirect telemetry", confirm.call_args.args[1])
+                    report = info.call_args.args[1]
+                    for text in ("device-id", "candidate-version", "current-version", "before.json",
+                                 "no restore was performed", "not authenticated", "physical safety"):
+                        self.assertIn(text, report)
+                    track.assert_called_once_with(
+                        progress, f"pyRFPowerMeter_{device}_preflight_window.json", allow_close=False)
+                    progress.destroy.assert_called_once()
+
+    def test_preflight_gui_cancellation_and_failure(self):
+        for candidate, before, confirm in (("", "before.json", True),
+                                           ("candidate.json", "", True),
+                                           ("candidate.json", "before.json", False)):
+            with self.subTest(candidate=candidate, before=before, confirm=confirm):
+                with (mock.patch.object(eeprom_backup_gui.filedialog, "askopenfilename", return_value=candidate),
+                      mock.patch.object(eeprom_backup_gui.filedialog, "asksaveasfilename", return_value=before),
+                      mock.patch.object(eeprom_backup_gui.messagebox, "askyesno", return_value=confirm),
+                      mock.patch.object(eeprom_restore, "prepare_restore") as prepare,
+                      mock.patch.object(eeprom_backup_gui.tk, "Toplevel") as progress):
+                    eeprom_backup_gui.preflight(None, "192.0.2.1", 7941, "meter")
+                    prepare.assert_not_called()
+                    progress.assert_not_called()
+
+        class InlineThread:
+            def __init__(self, target, daemon):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+            def is_alive(self):
+                return False
+
+        progress = mock.Mock()
+        progress.after.side_effect = lambda delay, callback: callback()
+        with (mock.patch.object(eeprom_backup_gui.filedialog, "askopenfilename", return_value="candidate.json"),
+              mock.patch.object(eeprom_backup_gui.filedialog, "asksaveasfilename", return_value="before.json"),
+              mock.patch.object(eeprom_backup_gui.messagebox, "askyesno", return_value=True),
+              mock.patch.object(eeprom_backup_gui.messagebox, "showerror") as error,
+              mock.patch.object(eeprom_backup_gui.messagebox, "showinfo") as info,
+              mock.patch.object(eeprom_backup_gui.tk, "Toplevel", return_value=progress),
+              mock.patch.object(eeprom_backup_gui.tk, "Label"),
+              mock.patch.object(eeprom_backup_gui.window_position, "track_auxiliary_window"),
+              mock.patch.object(eeprom_backup_gui.threading, "Thread", InlineThread),
+              mock.patch.object(eeprom_restore, "prepare_restore", side_effect=ValueError("hardware ID mismatch"))):
+            eeprom_backup_gui.preflight(None, "192.0.2.1", 7941, "meter")
+            self.assertIn("hardware ID mismatch", error.call_args.args[1])
+            self.assertIn("incomplete or unverified", error.call_args.args[1])
+            info.assert_not_called()
+            progress.destroy.assert_called_once()
+
+    def test_real_tk_preflight_saves_both_device_snapshots(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        root.withdraw()
+        try:
+            for device, client, read_name, snapshot in (
+                ("meter", meter_backup, "read_meter", self.snapshot()),
+                ("rotator", eeprom_restore.rotator_backup, "read_rotator", {
+                    "device": "rotator", "layout": "rotator-v1",
+                    "firmware": "3.0.0-recovery-dev1", "hardware_id": "04e9e5010203",
+                    "eeprom_offset": 0,
+                    "eeprom_hex": (b"G\xff" + struct.pack(
+                        "<5HBHBh", 245, 775, 359, 1, 1, 4, 4000, 2, -15)).hex(),
+                }),
+            ):
+                with self.subTest(device=device), tempfile.TemporaryDirectory() as folder:
+                    candidate = Path(folder) / "candidate.json"
+                    before = Path(folder) / "before.json"
+                    client.write_backup(candidate, snapshot)
+                    with (mock.patch.object(eeprom_backup_gui.filedialog, "askopenfilename",
+                                            return_value=str(candidate)),
+                          mock.patch.object(eeprom_backup_gui.filedialog, "asksaveasfilename",
+                                            return_value=str(before)),
+                          mock.patch.object(eeprom_backup_gui.messagebox, "askyesno", return_value=True),
+                          mock.patch.object(eeprom_backup_gui.messagebox, "showinfo") as info,
+                          mock.patch.object(eeprom_backup_gui.messagebox, "showerror") as error,
+                          mock.patch.object(client, read_name, return_value=snapshot)):
+                        port = 7941 if device == "meter" else 7946
+                        eeprom_backup_gui.preflight(root, "192.0.2.1", port, device)
+                        deadline = time.monotonic() + 5
+                        while not info.called and not error.called and time.monotonic() < deadline:
+                            root.update()
+                            time.sleep(0.01)
+                        error.assert_not_called()
+                        info.assert_called_once()
+                        self.assertEqual(client.read_backup(before)["snapshot"], snapshot)
+                        self.assertFalse(any(isinstance(child, tk.Toplevel)
+                                             for child in root.winfo_children()))
+        finally:
+            root.destroy()
+
     def test_real_tk_inspection_displays_comparison(self):
         try:
             root = tk.Tk()
@@ -461,9 +768,10 @@ class MeterInspectionTests(unittest.TestCase):
 
         namespace = {
             "tk": mock.Mock(Tk=mock.Mock(return_value=root)), "Menu": Menu,
-            "App": lambda: app, "ROTOR_ENABLE": 0, "hide_titlebar": False,
+            "App": lambda master: app, "ROTOR_ENABLE": 0, "hide_titlebar": False,
             "TRUE": True, "myTitle": "Meter", "meter_backup_gui": mock.Mock(),
-            "rotator_backup_gui": mock.Mock(), "IPADDR_OF_METER": "192.168.2.123",
+            "rotator_backup_gui": mock.Mock(), "eeprom_backup_gui": mock.Mock(),
+            "IPADDR_OF_METER": "192.168.2.123",
             "PORTNUM_OF_METER_SENDTO": 7941, "IPADDR_OF_ROTOR": "192.168.2.189",
             "PORTNUM_OF_ROTOR_SENDTO": 7946, "read_window_position": lambda _: (-100, 100),
             "remember_window_position": mock.Mock(), "debug_log": mock.Mock(),
@@ -479,6 +787,14 @@ class MeterInspectionTests(unittest.TestCase):
         namespace["meter_backup_gui"].backup_meter.assert_called_once_with(root, "192.168.2.123", 7941)
         commands["Inspect/Compare Meter Backups..."]()
         namespace["meter_backup_gui"].inspect_meter_backup.assert_called_once_with(root)
+        namespace["IPADDR_OF_METER"] = "192.0.2.10"
+        namespace["IPADDR_OF_ROTOR"] = "192.0.2.11"
+        commands["Check Meter Restore Backup (Read-only)..."]()
+        commands["Check Rotor Restore Backup (Read-only)..."]()
+        self.assertEqual(namespace["eeprom_backup_gui"].preflight.call_args_list, [
+            mock.call(root, "192.0.2.10", 7941, "meter"),
+            mock.call(root, "192.0.2.11", 7946, "rotator"),
+        ])
         root.geometry.reset_mock()
         namespace["read_window_position"] = lambda _: None
         namespace["ROTOR_ENABLE"] = 1

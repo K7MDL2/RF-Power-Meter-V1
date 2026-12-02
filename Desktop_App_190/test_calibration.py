@@ -2,10 +2,13 @@ import ast
 import json
 import math
 import os
+import socket
 import tempfile
+import threading
 import time
 import tkinter as tk
 import types
+import typing
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,7 +20,8 @@ def load_classes(path):
     tree = ast.parse(path.read_text(encoding="utf-8"))
     classes = [node for node in tree.body if isinstance(node, ast.ClassDef)
                and node.name in ("PowerCalibration", "Power_Data")]
-    namespace = {"math": math, "time": time}
+    namespace = {"math": math, "time": time, "tk": tk,
+                 "Dict": typing.Dict, "Optional": typing.Optional, "Tuple": typing.Tuple}
     exec(compile(ast.Module(body=classes, type_ignores=[]), str(path), "exec"), namespace)
     return namespace
 
@@ -145,9 +149,367 @@ class CalibrationCases:
 class Calibration190Tests(CalibrationCases, unittest.TestCase):
     app_path = Path(__file__).with_name("pyRFPowerMeter.py")
 
+    def test_unrecognized_meter_message_clears_previous_readings(self):
+        self.namespace["myRig_meter_ID"] = "101"
+        self.namespace["meter_data"] = ["101", "170", "144MHz", "10.0"]
+        self.namespace["meter_data_fl"] = [101.0, 170.0, 144.0, 10.0]
+        self.namespace["Power_Data"]().get_power_data("101,199,example\r\n")
+        self.assertEqual(self.namespace["meter_data"], ["", "", "", ""])
+        self.assertEqual(self.namespace["meter_data_fl"], [0.0, 0.0, 0.0, 0.0])
+
+    def test_decoder_response_uses_integers_and_rejects_incomplete_updates(self):
+        names = (
+            "Dis_OTRPS_Ch_flag", "Inp_Val", "PortA_Val", "PortB_Val", "PortC_Val",
+            "PTT_IN_POLARITY_Val", "PTT_OUT_POLARITY_Val", "CW_KEY_OUT_POLARITY_val",
+            "PORTA_IS_PTT_Val", "PORTB_IS_PTT_Val", "PORTC_IS_PTT_Val",
+        )
+        patterns = ("InputPort_pattern", "PortA_pattern", "PortB_pattern", "PortC_pattern")
+        self.namespace["myRig_meter_ID"] = "101"
+        fields = ["101", "172", "1", "2", "3", "4", "5", "060", "255", "1", "0",
+                  "1", "0", "1", "0", "1", "2"]
+        reader = self.namespace["Power_Data"]()
+        reader.get_power_data(",".join(fields) + "\r\n")
+        expected = [1, 2, 3, 4, 5, 1, 0, 1, 0, 1, 2]
+        self.assertEqual([self.namespace[name] for name in names], expected)
+        self.assertTrue(all(type(self.namespace[name]) is int for name in names))
+        self.assertEqual([self.namespace[name] for name in patterns], ["060", "255", "1", "0"])
+
+        changed_fields = fields[:]
+        changed_fields[2:11] = ["9", "8", "7", "6", "5", "new", "patterns", "4", "3"]
+        for invalid in (changed_fields[:-1], changed_fields[:15] + ["invalid"] + changed_fields[16:]):
+            with self.subTest(message=invalid), mock.patch("builtins.print") as log:
+                reader.get_power_data(",".join(invalid) + "\r\n")
+                self.assertIn("Invalid band decoder response", log.call_args.args[0])
+                self.assertEqual([self.namespace[name] for name in names], expected)
+                self.assertEqual([self.namespace[name] for name in patterns], ["060", "255", "1", "0"])
+
+    def test_decoder_values_initialize_both_tk_configuration_windows(self):
+        root = tk.Tcl()
+        tree = ast.parse(self.app_path.read_text(encoding="utf-8"))
+        self.namespace.update({
+            "StringVar": tk.StringVar, "IntVar": tk.IntVar,
+            "Dis_OTRPS_Ch_flag": 1, "Inp_Val": 2, "PortA_Val": 1, "PortB_Val": 0, "PortC_Val": 2,
+            "InputPort_pattern": "060", "PortA_pattern": "255", "PortB_pattern": "1",
+            "PortC_pattern": "0", "PTT_IN_POLARITY_Val": 1, "PTT_OUT_POLARITY_Val": 0,
+            "CW_KEY_OUT_POLARITY_val": 1, "PORTA_IS_PTT_Val": 0, "PORTB_IS_PTT_Val": 1,
+            "PORTC_IS_PTT_Val": 2,
+        })
+        for class_name, method_name, variable, update in (
+            ("Cfg_Mtr", "Cfg_Window", "cfg", "Update_cfg_Decoder"),
+            ("Table_Cfg_Mtr", "Table_Cfg_Window", "table_cfg", "Update_table_cfg_Decoder"),
+        ):
+            with self.subTest(window=class_name):
+                cls = next(node for node in tree.body
+                           if isinstance(node, ast.ClassDef) and node.name == class_name)
+                method = next(node for node in cls.body
+                              if isinstance(node, ast.FunctionDef) and node.name == method_name)
+                start = next(index for index, statement in enumerate(method.body)
+                             if isinstance(statement, ast.Assign)
+                             and any(isinstance(target, ast.Attribute) and target.attr == "CustomInp"
+                                     for target in statement.targets))
+                end = next(index for index, statement in enumerate(method.body[start:], start)
+                           if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                           and isinstance(statement.value.func, ast.Attribute)
+                           and isinstance(statement.value.func.value, ast.Attribute)
+                           and statement.value.func.value.attr == "PORTC_IS_PTT_var"
+                           and statement.value.func.attr == "set")
+                owner = types.SimpleNamespace(**{update: lambda: None})
+                self.namespace.update({"self": owner, variable: root})
+                body = method.body[start:end + 1]
+                exec(compile(ast.Module(body=body, type_ignores=[]), "<decoder controls>", "exec"),
+                     self.namespace)
+                self.assertEqual((owner.BDec_In.get(), owner.BDec_A.get(), owner.BDec_B.get(),
+                                  owner.BDec_C.get()), (2, 1, 0, 2))
+                self.assertEqual((owner.PTT_IN_pol.get(), owner.PORTC_IS_PTT_var.get()), (1, 2))
+                self.assertEqual(owner.CustomInp.get(), "060")
+
+    def test_real_meter_configuration_calibration_controls(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        root.withdraw()
+        tree = ast.parse(self.app_path.read_text(encoding="utf-8"))
+        cfg_class = next(node for node in tree.body
+                         if isinstance(node, ast.ClassDef) and node.name == "Cfg_Mtr")
+        window_method = next(node for node in cfg_class.body
+                             if isinstance(node, ast.FunctionDef) and node.name == "Cfg_Window")
+        for index, statement in enumerate(window_method.body):
+            if (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                    and isinstance(statement.value.func, ast.Attribute)
+                    and isinstance(statement.value.func.value, ast.Attribute)
+                    and statement.value.func.value.attr == "Cal_Ref_btn"
+                    and statement.value.func.attr == "place"):
+                window_method.body = window_method.body[:index + 1]
+                break
+        else:
+            self.fail("Calibration controls not found in configuration window")
+        self.namespace.update({
+            "StringVar": tk.StringVar, "LEFT": tk.LEFT,
+            "METER_CONFIG_POSITION_FILE": "unused.json",
+            "configure_editor_position": lambda *_: None,
+        })
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[cfg_class], type_ignores=[])),
+                     "<meter configuration>", "exec"), self.namespace)
+        try:
+            window = self.namespace["Cfg_Mtr"](root)
+            dialog = window.Cal_Hi_btn.winfo_toplevel()
+            try:
+                window.Cal_Hi_btn.invoke()
+                self.assertEqual(self.commands[-1], ("78", "50.0", True))
+                self.assertEqual(window.Cal_Hi_btn.cget("state"), "disabled")
+                self.namespace["cal_response"] = (1, "161", "144MHz", "78", ("1", "0", "2", "0"))
+                deadline = time.monotonic() + 3
+                while window.Cal_Hi_btn.cget("state") == "disabled" and time.monotonic() < deadline:
+                    dialog.update()
+                    time.sleep(0.01)
+                self.assertEqual(window.Cal_Hi_btn.cget("state"), "normal")
+                self.assertEqual(window.cal_points[True], (50.0, 1.0, 2.0))
+                self.assertEqual(window.Cal_HiV_F_Text.cget("text"), "F:1VDC")
+            finally:
+                dialog.destroy()
+        finally:
+            root.destroy()
+
+    def test_real_table_sensor_calibration_controls(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display is unavailable: {error}")
+        root.withdraw()
+        tree = ast.parse(self.app_path.read_text(encoding="utf-8"))
+        table_class = next(node for node in tree.body
+                           if isinstance(node, ast.ClassDef) and node.name == "Table_Cfg_Mtr")
+        window_method = next(node for node in table_class.body
+                             if isinstance(node, ast.FunctionDef) and node.name == "Table_Cfg_Window")
+        for index, statement in enumerate(window_method.body):
+            if (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                    and isinstance(statement.value.func, ast.Attribute)
+                    and isinstance(statement.value.func.value, ast.Attribute)
+                    and statement.value.func.value.attr == "CalV_Text"
+                    and statement.value.func.attr == "place"):
+                window_method.body = window_method.body[:index + 1]
+                break
+        else:
+            self.fail("Sensor calibration controls not found in table window")
+        self.namespace.update({
+            "StringVar": tk.StringVar, "LEFT": tk.LEFT, "Listbox": tk.Listbox, "END": tk.END,
+            "METER_TABLE_POSITION_FILE": "unused.json",
+            "configure_editor_position": lambda *_: None,
+        })
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[table_class], type_ignores=[])),
+                     "<table configuration>", "exec"), self.namespace)
+        try:
+            window = self.namespace["Table_Cfg_Mtr"](root)
+            dialog = window.Cal_Temp_btn.winfo_toplevel()
+            try:
+                for name in ("Cal_Temp_btn", "Cal_HVDC_btn", "Cal_V14_btn",
+                             "Cal_Curr_btn", "Cal_Curr0_btn"):
+                    getattr(window, name).invoke()
+                self.assertEqual(self.commands, [
+                    ("84", "0", True), ("88", "28.0", True), ("87", "13.6", True),
+                    ("86", "10.0", True), ("85", "0.0", True),
+                ])
+            finally:
+                dialog.destroy()
+        finally:
+            root.destroy()
+
 
 class CalibrationCabinetTests(CalibrationCases, unittest.TestCase):
     app_path = Path(__file__).parent.parent / "Desktop_App" / "pyRFPowerMeter.py"
+
+
+class MessageDispatchTests(unittest.TestCase):
+    def load_method(self, class_name, method_name, namespace):
+        source = Calibration190Tests.app_path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+        method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method_name)
+        exec(compile(ast.Module(body=[method], type_ignores=[]), "<message dispatch>", "exec"), namespace)
+        return namespace[method_name]
+
+    def test_udp_and_serial_dispatch_to_power_data_instance(self):
+        parser = mock.Mock()
+        udp_socket = mock.Mock()
+        udp_socket.recvfrom.return_value = (b"101,170,144MHz\r\n", ("127.0.0.1", 1))
+        namespace = {"Power_Data": lambda: parser, "comms": None, "socket": socket}
+        self.load_method("UDP_Meter", "UDP_Rx", namespace)(types.SimpleNamespace(sock=udp_socket))
+        parser.get_power_data.assert_called_once_with("101,170,144MHz\r\n")
+
+        parser.reset_mock()
+        port = mock.Mock()
+        port.is_open = True
+        port.in_waiting = 16
+        port.read.return_value = b"101,170,144MHz\r\n"
+        namespace.update({"restart_serial": 0,
+                          "serial": types.SimpleNamespace(SerialException=OSError), "time": time})
+        self.load_method("Serial_RxTx", "meter_reader", namespace)(types.SimpleNamespace(port=port))
+        parser.get_power_data.assert_called_once_with("101,170,144MHz\r\n")
+
+    def test_wsjtx_dispatches_frequency_to_command_instance(self):
+        class StatusPacket:
+            wsjtx_id = "station"
+            de_call = "TEST"
+            dial_frequency = 144000000
+
+        class HeartBeatPacket:
+            pass
+
+        sender = mock.Mock()
+        namespace = {
+            "s": types.SimpleNamespace(rx_packet=lambda: (b"packet", ("127.0.0.1", 1))),
+            "pywsjtx": types.SimpleNamespace(
+                WSJTXPacketClassFactory=types.SimpleNamespace(from_udp_packet=lambda *_: StatusPacket()),
+                HeartBeatPacket=HeartBeatPacket, StatusPacket=StatusPacket),
+            "myWSJTX_ID": "station", "last_freq": "", "meter_data": ["", "", "50MHz"],
+            "Send_Mtr_Cmds": lambda: sender,
+        }
+        self.load_method("WSJTX_Decode", "wsjt_reader", namespace)(None)
+        sender.send_meter_cmd.assert_called_once_with(144, "", False)
+
+
+class ConnectionOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        import serial
+        source = Calibration190Tests.app_path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        nodes = [node for node in tree.body
+                 if (isinstance(node, ast.FunctionDef) and node.name == "open_udp_socket")
+                 or (isinstance(node, ast.ClassDef)
+                     and node.name in ("UDP_Meter", "UDP_Rotor", "Serial_RxTx"))]
+        self.parser = mock.Mock()
+        self.namespace = {
+            "Thread": threading.Thread, "socket": socket, "serial": serial, "time": time,
+            "Power_Data": lambda: self.parser, "comms": None, "ROTOR_ENABLE": 1,
+            "IPADDR_OF_METER": "127.0.0.1", "IPADDR_OF_ROTOR": "127.0.0.1",
+            "send_meter_cmd_flag": False, "send_rotor_cmd_flag": False,
+            "rotor_busy": False, "rotor_data": [""] * 11, "rotor_action": ["", ""],
+        }
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "<connection workers>", "exec"),
+             self.namespace)
+        app = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "App")
+        methods = [node for node in app.body
+                   if isinstance(node, ast.FunctionDef) and node.name in ("comm", "start_UDP_rotor")]
+        exec(compile(ast.Module(body=methods, type_ignores=[]), "<connection startup>", "exec"),
+             self.namespace)
+
+    def test_udp_workers_own_independent_sockets_and_close_them(self):
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(3)
+        self.addCleanup(server.close)
+        port = server.getsockname()[1]
+        self.namespace["PORTNUM_OF_METER_SENDTO"] = port
+        self.namespace["PORTNUM_OF_ROTOR_SENDTO"] = port
+        meter = self.namespace["UDP_Meter"]()
+        rotor = self.namespace["UDP_Rotor"]()
+        self.assertNotEqual(meter.sock.getsockname(), rotor.sock.getsockname())
+        meter.start()
+        rotor.start()
+        try:
+            requests = {}
+            for _ in range(2):
+                data, peer = server.recvfrom(1024)
+                requests[data] = peer
+            self.assertEqual(set(requests), {b"RFPM_SUBSCRIBE", b"RFPM_KEEPALIVE"})
+            server.sendto(b"101,170,144MHz\r\n", requests[b"RFPM_SUBSCRIBE"])
+            server.sendto(b"RTR1-BUSY", requests[b"RFPM_KEEPALIVE"])
+            deadline = time.monotonic() + 3
+            while (not self.parser.get_power_data.called or not self.namespace["rotor_busy"]) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.parser.get_power_data.assert_called_once_with("101,170,144MHz\r\n")
+            self.assertTrue(self.namespace["rotor_busy"])
+        finally:
+            meter.stop()
+            rotor.stop()
+            meter.join(3)
+            rotor.join(3)
+        self.assertFalse(meter.is_alive())
+        self.assertFalse(rotor.is_alive())
+        self.assertEqual(meter.sock.fileno(), -1)
+        self.assertEqual(rotor.sock.fileno(), -1)
+        release, sender = server.recvfrom(1024)
+        self.assertEqual((release, sender), (b"RFPM_RELEASE", requests[b"RFPM_KEEPALIVE"]))
+
+    def test_socket_setup_failure_closes_socket(self):
+        failed_socket = mock.Mock()
+        failed_socket.bind.side_effect = OSError("bind failed")
+        with mock.patch.object(socket, "socket", return_value=failed_socket):
+            with self.assertRaisesRegex(OSError, "bind failed"):
+                self.namespace["open_udp_socket"]()
+        failed_socket.close.assert_called_once_with()
+
+    def test_serial_worker_owns_port_and_can_reopen_it(self):
+        serial = self.namespace["serial"]
+        port = serial.serial_for_url("loop://", timeout=1, do_not_open=True)
+        self.addCleanup(port.close)
+        self.namespace.update({
+            "port_name": "loop://", "restart_serial": 0, "comms": True,
+            "send_meter_cmd_flag": True, "cmd": "60", "cmd_data": "",
+            "myRig_meter_ID": "101",
+        })
+        worker = self.namespace["Serial_RxTx"](port)
+        self.assertIs(worker.port, port)
+        self.assertTrue(port.is_open)
+        worker.ser_meter_cmd()
+        worker.meter_reader()
+        self.parser.get_power_data.assert_called_once_with("101,120,60,,\n")
+        self.assertFalse(self.namespace["send_meter_cmd_flag"])
+        worker.stop()
+        self.assertFalse(port.is_open)
+        retry = self.namespace["Serial_RxTx"](port)
+        self.assertTrue(port.is_open)
+        retry.stop()
+        self.assertFalse(port.is_open)
+
+    def test_udp_start_is_idempotent_and_start_failures_close_socket(self):
+        worker = mock.Mock()
+        worker.is_alive.return_value = True
+        factory = mock.Mock(return_value=worker)
+        app = types.SimpleNamespace(udp_meter=None, start_UDP_rotor=mock.Mock())
+        self.namespace.update({"UDP_Meter": factory, "ROTOR_ENABLE": 0})
+        self.namespace["comm"](app)
+        self.namespace["comm"](app)
+        factory.assert_called_once_with()
+        worker.start.assert_called_once_with()
+
+        for method, worker_name in (("comm", "UDP_Meter"), ("start_UDP_rotor", "UDP_Rotor")):
+            with self.subTest(worker=worker_name):
+                failed = mock.Mock()
+                failed.start.side_effect = RuntimeError("thread start failed")
+                self.namespace[worker_name] = mock.Mock(return_value=failed)
+                instance = types.SimpleNamespace(udp_meter=None, udp_rotor=None,
+                                                 start_UDP_rotor=mock.Mock())
+                with self.assertRaisesRegex(RuntimeError, "thread start failed"):
+                    self.namespace[method](instance)
+                failed.sock.close.assert_called_once_with()
+                self.assertIsNone(instance.udp_meter if worker_name == "UDP_Meter" else instance.udp_rotor)
+
+    def test_serial_start_failure_closes_port_and_resets_state(self):
+        worker = mock.Mock()
+        worker.start.side_effect = RuntimeError("thread start failed")
+        app = types.SimpleNamespace(QUIT=mock.Mock(), serial_rx=None)
+        self.namespace.update({"ser": object(), "comms": False, "Serial_RxTx": mock.Mock(return_value=worker)})
+        with self.assertRaisesRegex(RuntimeError, "thread start failed"):
+            self.namespace["comm"](app)
+        worker.stop.assert_called_once_with()
+        self.assertIsNone(app.serial_rx)
+        self.assertFalse(self.namespace["comms"])
+
+    def test_missing_serial_port_or_worker_is_reported(self):
+        error = mock.Mock()
+        self.namespace["tkinter"] = types.SimpleNamespace(
+            messagebox=types.SimpleNamespace(showerror=error))
+        app = types.SimpleNamespace(QUIT=mock.Mock(), serial_rx=None)
+        self.namespace.update({"ser": None, "comms": False})
+        self.namespace["comm"](app)
+        error.assert_called_with("Serial communication", "Serial port is unavailable.")
+        self.assertFalse(self.namespace["comms"])
+        self.namespace["comms"] = True
+        self.namespace["comm"](app)
+        error.assert_called_with("Serial communication", "Serial worker is unavailable.")
+        self.assertFalse(self.namespace["comms"])
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -378,6 +740,70 @@ class WindowPositionTests(unittest.TestCase):
         self.assertEqual(observed, [(400, 100), (230, 160)])
         self.assertEqual(json.loads(startup_path.read_text(encoding="utf-8")), {"x": 230, "y": 160})
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), {"x": -300, "y": 50})
+
+    def test_startup_dialog_reports_port_disappearing_during_selection(self):
+        source = Calibration190Tests.app_path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        startup = next(node for node in tree.body if isinstance(node, ast.If)
+                       and any(isinstance(n, ast.FunctionDef) and n.name == "com_box" for n in node.body))
+        functions = [node for node in startup.body if isinstance(node, ast.FunctionDef)
+                     and node.name in ("com_box", "ask_for_input")]
+        calls = []
+
+        def create_dialog():
+            dialog = tk.Tk()
+
+            def interact():
+                port_list = next(widget for widget in dialog.winfo_children()
+                                 if isinstance(widget, tk.Listbox) and widget.cget("width") == 12)
+                port_list.selection_clear(0, tk.END)
+                port_list.selection_set(1)
+                port_list.event_generate("<ButtonRelease-1>", x=5, y=5)
+                calls.append((self.namespace["tkinter"].messagebox.showerror.call_args,
+                              self.namespace["comms"], port_list.curselection()))
+                button = next(widget for widget in dialog.winfo_children()
+                              if isinstance(widget, tk.Button) and widget.cget("text") == "OK")
+                button.invoke()
+
+            dialog.after(100, interact)
+            return dialog
+
+        folder = Path(self.directory.name)
+        self.namespace.update({
+            "os": os, "STATE_FILE": str(folder / "state.json"),
+            "DEFAULT_CONFIG_FILE": str(folder / "config.json"),
+            "STARTUP_WINDOW_POSITION_FILE": str(folder / "startup.json"),
+            "tk": types.SimpleNamespace(Tk=create_dialog, StringVar=tk.StringVar, Label=tk.Label,
+                                        Entry=tk.Entry, Button=tk.Button),
+            "Listbox": tk.Listbox, "Scrollbar": tk.Scrollbar, "SINGLE": tk.SINGLE,
+            "VERTICAL": tk.VERTICAL, "END": tk.END,
+            "cports": types.SimpleNamespace(comports=mock.Mock()),
+            "IPADDR_OF_METER": "192.168.2.190", "myRig_meter_ID": "101",
+            "comms": None, "sys": __import__("sys"),
+        })
+        load_functions(Calibration190Tests.app_path,
+                       ("read_last_config_path", "write_last_config_path",
+                        "read_startup_config", "write_startup_config", "valid_ip_address"), self.namespace)
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "<startup dialog>", "exec"),
+             self.namespace)
+        for updated_ports in ([], [("COM12", "USB Serial", "other-hwid")]):
+            with self.subTest(updated_ports=updated_ports):
+                calls.clear()
+                self.namespace["comms"] = None
+                self.namespace["tkinter"].messagebox.showerror.reset_mock()
+                self.namespace["cports"].comports.side_effect = [
+                    [("COM11", "USB Serial", "hwid")], updated_ports]
+                try:
+                    self.assertEqual(self.namespace["com_box"](), "UDP")
+                except tk.TclError as error:
+                    if not calls:
+                        self.skipTest(f"Tk display is unavailable: {error}")
+                    raise
+                self.assertEqual(len(calls), 1)
+                error_call, comms, selection = calls[0]
+                self.assertIn("available ports changed", error_call.args[1])
+                self.assertIsNone(comms)
+                self.assertEqual(selection, (0,))
 
     def test_config_editors_restore_independent_positions_and_leave_main_close_handler(self):
         try:

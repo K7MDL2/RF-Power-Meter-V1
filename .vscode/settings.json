@@ -1,4 +1,5 @@
 {
+  "python.analysis.typeCheckingMode": "basic",
   "files.exclude": {
     "__pycache__": "explorerExcludedFiles",
     "__init__.py": "explorerExcludedFiles",

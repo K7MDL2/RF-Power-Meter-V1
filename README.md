@@ -64,6 +64,25 @@ not validate device identity, calibration accuracy, configured limits, output
 polarity, or the safety of connected equipment. Existing backup and inspection
 remain available even when saved values need attention.
 
+An experimental read-only preflight checks a backup's format, checksum and
+known structural hazards, compares its hardware ID with a fresh device
+snapshot, and saves a verified pre-restore backup to a new file. In
+Desktop_App_190, choose **Configuration → Check Meter Restore Backup
+(Read-only)...** or **Check Rotor Restore Backup (Read-only)...**. The
+preflight can also be run from the command line:
+
+```console
+python Desktop_App_190\eeprom_restore.py meter 192.168.2.190 candidate.json before.json
+```
+
+Use `rotator` and the rotator's address for a rotator backup. This does not
+restore anything or authorize a later restore; the device may change after the
+check, so a future restore must repeat it. Structural checks are not complete
+validation of calibration accuracy, configured limits or physical safety, and
+the hardware ID is not authenticated. Use a trusted network and verify the
+device independently. The current snapshot is saved even if its settings
+need attention, so it remains available for recovery.
+
 The rotator has an experimental, compile-time-only recovery interlock under
 `RFPM_ROTATOR_RECOVERY_INTERLOCK`. It is disabled in normal builds and has no
 provisioning or restore interface. When enabled it inhibits motion unless its

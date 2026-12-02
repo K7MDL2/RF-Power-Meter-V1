@@ -4,6 +4,7 @@ import queue
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
+import eeprom_restore
 import window_position
 
 
@@ -103,3 +104,77 @@ def inspect(parent, device, read_backup, describe_backups):
     text.config(state=tk.DISABLED)
     window_position.track_auxiliary_window(
         window, f"pyRFPowerMeter_{device.lower()}_inspection_window.json")
+
+
+def preflight(parent, host, port, device):
+    title = f"{device.capitalize()} restore preflight"
+    candidate_path = filedialog.askopenfilename(
+        parent=parent, title="Select backup to check",
+        filetypes=[("JSON files", "*.json"), ("All files", "*")],
+    )
+    if not candidate_path:
+        return
+    before_path = filedialog.asksaveasfilename(
+        parent=parent, title="Save a new backup of current EEPROM",
+        defaultextension=".json", filetypes=[("JSON files", "*.json"), ("All files", "*")],
+        confirmoverwrite=False,
+    )
+    if not before_path:
+        return
+    warning = (
+        f"Check this backup against {device} at {host}:{port} and save its current EEPROM?\n\n"
+        "This is read-only and does not restore anything. Unsaved edits are not included. "
+        "Verify the target independently and use a trusted network."
+    )
+    if device == "meter":
+        warning += (" The meter must have experimental snapshot firmware; older firmware "
+                    "may redirect telemetry.")
+    if not messagebox.askyesno(title, warning, parent=parent):
+        return
+
+    progress = tk.Toplevel(parent)
+    progress.title(title)
+    tk.Label(progress, text=f"Checking backup and reading {device} EEPROM...").pack(padx=24, pady=20)
+    window_position.track_auxiliary_window(
+        progress, f"pyRFPowerMeter_{device}_preflight_window.json", allow_close=False)
+    results = queue.Queue()
+
+    def worker():
+        try:
+            results.put((eeprom_restore.prepare_restore(
+                device, host, port, candidate_path, before_path), None))
+        except (OSError, ValueError) as error:
+            results.put((None, error))
+
+    thread = threading.Thread(target=worker, daemon=True)
+
+    def poll():
+        if thread.is_alive():
+            progress.after(100, poll)
+            return
+        try:
+            result, error = results.get_nowait()
+        except queue.Empty:
+            progress.destroy()
+            messagebox.showerror(
+                title, "Preflight failed unexpectedly; see the debug log for details. "
+                "Any new backup file may be incomplete or unverified.", parent=parent)
+            return
+        progress.destroy()
+        if error is not None:
+            messagebox.showerror(
+                title, f"Preflight failed: {error}\n\nAny new backup file may be incomplete "
+                "or unverified. Choose a new filename if retrying.", parent=parent)
+            return
+        candidate, current = result
+        messagebox.showinfo(
+            title, f"Matching hardware ID: {current['hardware_id']}\n"
+            f"Backup firmware: {candidate['firmware']}\n"
+            f"Target firmware: {current['firmware']}\n"
+            f"Verified current EEPROM backup: {before_path}\n\n"
+            "Read-only preflight only: no restore was performed or authorized. "
+            "Recheck before any future restore. Hardware IDs are not authenticated; "
+            "calibration, limits and physical safety were not checked.", parent=parent)
+
+    thread.start()
+    progress.after(100, poll)
