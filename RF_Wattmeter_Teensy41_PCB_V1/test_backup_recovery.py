@@ -147,6 +147,18 @@ class RecoveryJournalTests(unittest.TestCase):
             )
             subprocess.run([str(exe)], check=True)
 
+    @unittest.skipUnless(shutil.which("g++"), "g++ is required for rotator speed control tests")
+    def test_rotator_speed_control_ramp_and_adaptive_slowdown(self):
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / ("speed.exe" if os.name == "nt" else "speed")
+            subprocess.run(
+                ["g++", "-std=c++11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(ROOT / "Teensy_UDP_Rotator_Controller" / "Rotor-Controller-UDP-Server"),
+                 str(ROOT / "RFPM_Recovery" / "tests" / "test_rotator_speed_control.cpp"),
+                 "-o", str(exe)], check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
     @unittest.skipUnless(shutil.which("g++"), "g++ is required for file-backed rotator tests")
     def test_rotator_file_config_boot_and_saves(self):
         sketch = ROOT / "Teensy_UDP_Rotator_Controller" / "Rotor-Controller-UDP-Server"

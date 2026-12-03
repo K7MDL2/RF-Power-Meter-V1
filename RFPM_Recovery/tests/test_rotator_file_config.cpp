@@ -48,6 +48,7 @@ uint16_t map_pos_low_Counts = 245, map_pos_high_Counts = 775, STALL_TIMEOUT = 40
 int16_t RotorAZ_Offset = 0;
 uint8_t STALL_DETECT_DISTANCE = 4, Rotor_StopBand = 2, tx_buffer[512];
 uint8_t METERID = 100, rx_count = 0, sdata[512];
+bool RotorHasDestination = false;
 uint8_t *pSdata = sdata, *pSdata1 = sdata, *pSdata2 = sdata;
 float RotorAZ = 0, RotorAZ_raw = 0, Preset[10] = {};
 unsigned long stall_detect_timer = 0, RotorAZ_raw_last = 0;

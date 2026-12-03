@@ -219,6 +219,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.print(cmd1);
                             MoveRotor = CCW; // valid options are CW, CCW or STOP
                             MovetoPreset = OFF;
+                            RotorHasDestination = true;
                             RotorTargetAZ = cmd2;
                             allOff();  
                             delay(200); 
@@ -235,6 +236,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.print(cmd1);
                             MoveRotor = CCW; // valid options are CW, CCW or STOP
                             MovetoPreset = OFF;
+                            RotorHasDestination = false;
                             RotorTargetAZ = manual_limit_CCW;
                             allOff();  
                             delay(200); 
@@ -251,6 +253,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.print(cmd1);
                             MoveRotor = CW; // valid options are CW, CCW or STOP
                             MovetoPreset = OFF;
+                            RotorHasDestination = true;
                             RotorTargetAZ = cmd2; 
                             allOff();  
                             delay(200);
@@ -267,6 +270,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.print(cmd1);
                             MoveRotor = CW; // valid options are CW, CCW or STOP
                             MovetoPreset = OFF;
+                            RotorHasDestination = false;
                             RotorTargetAZ = manual_limit_CW; 
                             allOff();  
                             delay(200);
@@ -290,6 +294,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.print("RTR1-Cmd1=");
                             Serial.print(cmd1);
                             MovetoPreset = ON; // valid options are CW, CCW or STOP 
+                            RotorHasDestination = true;
                             constrain((uint8_t)cmd2, 0, 9); 
                             RotorTargetAZ = Preset[(uint8_t)cmd2];
                             Serial.print("  Move to Preset #");
@@ -596,25 +601,33 @@ void move_CW(void)
         sprintf((char*) tx_buffer, "RTR1-AZ Motion Stopped ");
         send_status();
     }
-    else if ((RotorTargetAZ - RotorAZ_raw < SlowdownDegrees) || ((man_lim_tmp - RotorAZ_raw) < SlowdownDegrees)
-             || last_motion_state == 2)   // sticky: never return to FAST once slowed, so boundary dither cannot chatter the relays
+    else
     {
-        rightSlow();
-        if (last_motion_state != 2)   // announce state changes only; position streams separately
+        if (!rotor_relays_ready()) return;
+        const float remaining_target = (float)RotorTargetAZ - RotorAZ_raw;
+        const float remaining_limit = man_lim_tmp - RotorAZ_raw;
+        const auto speed = rotor_speed.update(
+            RotorAZ_raw, millis(), remaining_target, remaining_limit,
+            RotorHasDestination, (float)SlowdownDegrees);
+        if (speed == RotorSpeedControl::Speed::Slow)
         {
-            last_motion_state = 2;
-            sprintf((char*) tx_buffer, "RTR1-Moving CW SLOW ");
-            send_status();
+            rightSlow();
+            if (last_motion_state != 2)   // announce state changes only; position streams separately
+            {
+                last_motion_state = 2;
+                sprintf((char*) tx_buffer, "RTR1-Moving CW SLOW ");
+                send_status();
+            }
         }
-    }
-    else     
-    {
-        rightFast();
-        if (last_motion_state != 1)
+        else
         {
-            last_motion_state = 1;
-            sprintf((char*) tx_buffer, "RTR1-Moving CW FAST ");
-            send_status();
+            rightFast();
+            if (last_motion_state != 1)
+            {
+                last_motion_state = 1;
+                sprintf((char*) tx_buffer, "RTR1-Moving CW FAST ");
+                send_status();
+            }
         }
     }
 }
@@ -653,25 +666,33 @@ void move_CCW(void)
         sprintf((char*) tx_buffer, "RTR1-AZ Motion Stopped");
         send_status();
     }
-    else if ((RotorAZ_raw - RotorTargetAZ) < SlowdownDegrees || (RotorAZ_raw - man_lim_tmp) < SlowdownDegrees
-             || last_motion_state == 4)   // sticky: never return to FAST once slowed, so boundary dither cannot chatter the relays
+    else
     {
-        leftSlow();        
-        if (last_motion_state != 4)   // announce state changes only; position streams separately
+        if (!rotor_relays_ready()) return;
+        const float remaining_target = RotorAZ_raw - (float)RotorTargetAZ;
+        const float remaining_limit = RotorAZ_raw - man_lim_tmp;
+        const auto speed = rotor_speed.update(
+            RotorAZ_raw, millis(), remaining_target, remaining_limit,
+            RotorHasDestination, (float)SlowdownDegrees);
+        if (speed == RotorSpeedControl::Speed::Slow)
         {
-            last_motion_state = 4;
-            sprintf((char*) tx_buffer, "RTR1-Moving CCW SLOW");
-            send_status();
+            leftSlow();
+            if (last_motion_state != 4)   // announce state changes only; position streams separately
+            {
+                last_motion_state = 4;
+                sprintf((char*) tx_buffer, "RTR1-Moving CCW SLOW");
+                send_status();
+            }
         }
-    }
-    else 
-    {          
-        leftFast();        
-        if (last_motion_state != 3)
+        else
         {
-            last_motion_state = 3;
-            sprintf((char*) tx_buffer, "RTR1-Moving CCW FAST");
-            send_status();
+            leftFast();
+            if (last_motion_state != 3)
+            {
+                last_motion_state = 3;
+                sprintf((char*) tx_buffer, "RTR1-Moving CCW FAST");
+                send_status();
+            }
         }
     }
 }
@@ -769,6 +790,7 @@ void allOff(void)
   digitalWrite(RIGHT_FAST_PIN, 1);
   digitalWrite(RIGHT_SLOW_PIN, 1);
   last_motion_state = 0;   // next movement announces its state again
+  rotor_speed.reset();     // reset active ramp phase; keep learned RAM speeds
   relay_settle_time = millis();   // start the break-before-make deadtime
   if(DBG==1) Serial.println("RTR1-All Off");
   digitalWrite(LED, OFF);

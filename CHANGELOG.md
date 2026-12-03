@@ -123,6 +123,16 @@ python Desktop_App_190\firmware_hex_guard.py <firmware.hex>
   history rollback (versions `1`–`5`), and manual recovery (`KEEP_NEW`,
   `KEEP_OLD`, `REPAIR_V1`–`REPAIR_V5`) with `RFPM_MAINT_ACK_V1` reboot
   acknowledgement and a 5-second fallback timer.
+- **Rotator soft-start & adaptive slowdown (`RotorSpeedControl.h`)**:
+  - Every move starts in SLOW for 3 seconds (`ramp_up_ms = 3000`) before
+    ramping to FAST on destination moves `> 10°` and simple left/right moves
+    with no destination (`cmd1 == 230` / `231`); destination moves `<= 10°`
+    stay in SLOW for the full move.
+  - Continuously measures and records FAST and SLOW rotation speeds (deg/s) in
+    RAM (1 s sampling window, clamped to `0.5`–`30.0` deg/s with EMA smoothing)
+    and uses the recorded slow speed to enter sticky SLOW deceleration 3
+    seconds before reaching the destination or manual limit (floored at
+    `SlowdownDegrees`, capped at `45°`).
 - **Rotator bench test results (isolated hardware `04e9e50bad22`, motor power
   disconnected)**:
   - Verified migration, changed and unchanged restores, acknowledgment
