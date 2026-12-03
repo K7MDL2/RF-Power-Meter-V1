@@ -24,6 +24,28 @@ struct FakeStorage {
 };
 
 int main() {
+    RFPM_EEPROMWriteGate gate;
+    bool called = false;
+    assert(gate.write([&] { called = true; return true; }) && called);
+    called = false;
+    assert(gate.exclusive([&] {
+        assert(!gate.write([&] { called = true; return true; }));
+        assert(!gate.exclusive([] { return true; }));
+        assert(gate.conflicted());
+        return true;
+    }));
+    assert(!called && gate.conflicted());
+    assert(gate.write([&] {
+        assert(!gate.conflicted());
+        assert(!gate.exclusive([] { return true; }));
+        assert(!gate.write([] { return true; }));
+        return true;
+    }));
+    assert(gate.conflicted());
+    assert(!gate.exclusive([] { return false; }));
+    assert(!gate.conflicted());
+    assert(gate.write([] { return true; }));
+
     uint8_t eeprom[904];
     for (size_t i = 0; i < sizeof eeprom; ++i)
         eeprom[i] = static_cast<uint8_t>(i);
@@ -65,6 +87,21 @@ int main() {
     assert(capture.state() == Capture::State::Changed && capture.data() == nullptr);
 
     assert(capture.begin(sizeof eeprom));
+    capture.step([&](size_t offset) {
+        assert(capture.step(read) == Capture::State::Invalid);
+        return eeprom[offset];
+    });
+    assert(capture.state() == Capture::State::Invalid && capture.data() == nullptr);
+
+    assert(capture.begin(sizeof eeprom));
+    capture.step([&](size_t offset) {
+        capture.cancel();
+        assert(!capture.begin(sizeof eeprom));
+        return eeprom[offset];
+    });
+    assert(capture.state() == Capture::State::Idle && capture.data() == nullptr);
+
+    assert(capture.begin(sizeof eeprom));
     for (unsigned i = 0; i < 56; ++i) capture.step(read);
     capture.step([&](size_t offset) {
         if (offset == sizeof eeprom - 1) capture.invalidate_on_write();
@@ -91,4 +128,25 @@ int main() {
     uint16_t stored;
     std::memcpy(&stored, storage.bytes + 7, sizeof stored);
     assert(capture.state() == Capture::State::Changed && stored == value);
+
+    using FullCapture = RFPM_FullEEPROMCapture<4284, 37>;
+    uint8_t full_image[4284] = {};
+    full_image[0] = 'G';
+    FullCapture full;
+    assert(!full.begin(sizeof full_image - 1) && full.state() == FullCapture::State::Invalid);
+    assert(!full.begin(sizeof full_image + 1) && full.state() == FullCapture::State::Invalid);
+    assert(full.begin(sizeof full_image));
+    unsigned full_reads = 0;
+    while (full.state() == FullCapture::State::Capturing) {
+        const unsigned prior_reads = full_reads;
+        full.step([&](size_t offset) { ++full_reads; return full_image[offset]; });
+        assert(full_reads - prior_reads <= 37);
+    }
+    assert(full_reads == sizeof full_image && full.state() == FullCapture::State::Ready);
+    assert(capture.begin(sizeof eeprom));
+    RFPM_EEPROMWriteObservers<FullCapture, Capture> observers(full, capture);
+    RFPM_TrackedEEPROM<FakeStorage, decltype(observers)> shared_writes(storage, observers);
+    shared_writes.update(5, 24);
+    assert(full.state() == FullCapture::State::Changed && full.data() == nullptr);
+    assert(capture.state() == Capture::State::Changed && storage.bytes[5] == 24);
 }

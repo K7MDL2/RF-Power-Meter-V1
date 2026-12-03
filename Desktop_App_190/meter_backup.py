@@ -55,13 +55,13 @@ BAND_FIELDS = (
 )
 
 
-def parse_packet(packet, nonce):
+def parse_packet(packet, nonce, protocol=PROTOCOL):
     try:
         text = packet.decode("ascii")
     except UnicodeDecodeError as error:
         raise ValueError("Meter response is not ASCII") from error
     fields = text.split(",")
-    if fields[0] != PROTOCOL:
+    if fields[0] != protocol:
         raise ValueError(
             "The meter returned an unexpected response. It may not have the experimental "
             "snapshot firmware. Older firmware may redirect telemetry; send a read-only command "
@@ -81,8 +81,8 @@ def parse_packet(packet, nonce):
     return fields[:-1]
 
 
-def exchange(sock, command, nonce, offset=None):
-    request = f"{PROTOCOL},{command},{nonce}"
+def exchange(sock, command, nonce, offset=None, protocol=PROTOCOL):
+    request = f"{protocol},{command},{nonce}"
     if offset is not None:
         request += f",{offset}"
     for _ in range(3):
@@ -94,7 +94,7 @@ def exchange(sock, command, nonce, offset=None):
                 packet = sock.recv(512)
             except socket.timeout:
                 break
-            fields = parse_packet(packet, nonce)
+            fields = parse_packet(packet, nonce, protocol=protocol)
             if fields is None:
                 continue
             if len(fields) < 3:
@@ -119,6 +119,19 @@ def exchange(sock, command, nonce, offset=None):
 
 
 def read_meter(host, port=7941):
+    snapshot = _read_snapshot(host, port, LAYOUT)
+    return {
+        "device": snapshot["device"],
+        "layout": snapshot["layout"],
+        "firmware": snapshot["firmware"],
+        "hardware_id": snapshot["hardware_id"],
+        "eeprom_offset": 0,
+        "eeprom_hex": snapshot["image_hex"],
+    }
+
+
+def _read_snapshot(host, port, expected_layout, protocol=PROTOCOL):
+    kind = "EEPROM" if expected_layout == LAYOUT else "configuration file"
     nonce = secrets.token_hex(8)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.connect((host, port))
@@ -126,7 +139,7 @@ def read_meter(host, port=7941):
         try:
             deadline = time.monotonic() + 120
             while True:
-                fields = exchange(sock, "START", nonce)
+                fields = exchange(sock, "START", nonce, protocol=protocol)
                 session_established = True
                 if fields[2] == "READY":
                     break
@@ -137,10 +150,10 @@ def read_meter(host, port=7941):
             chunks = []
             identity = None
             for offset in range(0, IMAGE_SIZE, CHUNK_SIZE):
-                fields = exchange(sock, "GET", nonce, offset)
+                fields = exchange(sock, "GET", nonce, offset, protocol=protocol)
                 _, _, _, layout, firmware, hardware_id, size, _, image_hex = fields
-                if layout != LAYOUT or size != str(IMAGE_SIZE):
-                    raise ValueError("Unsupported meter EEPROM layout")
+                if layout != expected_layout or size != str(IMAGE_SIZE):
+                    raise ValueError(f"Unsupported meter {kind} layout")
                 if not re.fullmatch(r"[a-zA-Z0-9.+_-]{1,48}", firmware):
                     raise ValueError("Invalid meter firmware identifier")
                 if not re.fullmatch(r"[0-9a-f]{12}", hardware_id):
@@ -155,19 +168,18 @@ def read_meter(host, port=7941):
                 chunks.append(image_hex)
             image = "".join(chunks)
             if not image.startswith("47"):
-                raise ValueError("Meter EEPROM is uninitialized")
+                raise ValueError(f"Meter {kind} is uninitialized")
             return {
                 "device": "meter",
                 "layout": layout,
                 "firmware": firmware,
                 "hardware_id": hardware_id,
-                "eeprom_offset": 0,
-                "eeprom_hex": image,
+                "image_hex": image,
             }
         finally:
             if session_established:
                 try:
-                    sock.send(f"{PROTOCOL},CLOSE,{nonce}\n".encode("ascii"))
+                    sock.send(f"{protocol},CLOSE,{nonce}\n".encode("ascii"))
                 except OSError as error:
                     print(f"Warning: could not close meter snapshot session: {error}", file=sys.stderr)
 
@@ -203,11 +215,22 @@ def _format_field(data, kind):
 
 
 def describe_backups(first, second=None):
-    first_snapshot = validate_backup(first)
-    first_image = bytes.fromhex(first_snapshot["eeprom_hex"])
+    return _describe_backups(first, second, validate_backup, "eeprom_hex", "EEPROM",
+                             "Saved EEPROM only; unsaved RAM edits are not included.")
+
+
+def _field_label(name, offset, image_key):
+    if image_key == "image_hex" and offset in (2, 3, 4, 60):
+        return f"{name} (file byte, not current state)"
+    return name
+
+
+def _describe_backups(first, second, validate, image_key, medium, note):
+    first_snapshot = validate(first)
+    first_image = bytes.fromhex(first_snapshot[image_key])
     lines = [
-        "Meter EEPROM backup (checksum valid; calibration values are not validated)",
-        "Saved EEPROM only; unsaved RAM edits are not included.",
+        f"Meter {medium} backup (checksum valid; calibration values are not validated)",
+        note,
         f"Captured: {first['captured_at']}",
         f"Hardware: {first_snapshot['hardware_id']}",
         f"Firmware: {first_snapshot['firmware']}",
@@ -215,15 +238,17 @@ def describe_backups(first, second=None):
         "",
         "Decoded saved fields:",
     ]
-    for name, offset, size, kind in _fields():
-        lines.append(f"{name}: {_format_field(first_image[offset:offset + size], kind)}")
-    lines.extend(("", "All saved EEPROM bytes:"))
+    for name, offset, size, field_kind in _fields():
+        label = _field_label(name, offset, image_key)
+        lines.append(f"{label}: {_format_field(first_image[offset:offset + size], field_kind)}")
+    medium = "configuration" if image_key == "image_hex" else "EEPROM"
+    lines.extend(("", f"All saved {medium} bytes:"))
     for offset in range(0, IMAGE_SIZE, 16):
         lines.append(f"0x{offset:04x}: {first_image[offset:offset + 16].hex(' ')}")
 
     if second is not None:
-        second_snapshot = validate_backup(second)
-        second_image = bytes.fromhex(second_snapshot["eeprom_hex"])
+        second_snapshot = validate(second)
+        second_image = bytes.fromhex(second_snapshot[image_key])
         lines.extend(("", "Comparison with second backup (checksum valid)",
                       f"Captured: {second['captured_at']}",
                       f"Hardware: {second_snapshot['hardware_id']}",
@@ -231,11 +256,12 @@ def describe_backups(first, second=None):
         if first_snapshot["hardware_id"] != second_snapshot["hardware_id"]:
             lines.append("WARNING: backups are from different devices.")
         changed_fields = []
-        for name, offset, size, kind in _fields():
+        for name, offset, size, field_kind in _fields():
             before, after = first_image[offset:offset + size], second_image[offset:offset + size]
             if before != after:
+                label = _field_label(name, offset, image_key)
                 changed_fields.append(
-                    f"{name}: {_format_field(before, kind)} -> {_format_field(after, kind)} "
+                    f"{label}: {_format_field(before, field_kind)} -> {_format_field(after, field_kind)} "
                     f"(bytes {before.hex()} -> {after.hex()})"
                 )
         lines.extend(("", "Changed decoded fields:" if changed_fields else "No decoded fields changed."))
@@ -243,7 +269,7 @@ def describe_backups(first, second=None):
         byte_changes = [f"0x{offset:04x}: {before:02x} -> {after:02x}"
                         for offset, (before, after) in
                         enumerate(zip(first_image, second_image)) if before != after]
-        lines.extend(("", "Changed EEPROM bytes:" if byte_changes else "No EEPROM bytes changed."))
+        lines.extend(("", f"Changed {medium} bytes:" if byte_changes else f"No {medium} bytes changed."))
         lines.extend(byte_changes)
     return "\n".join(lines)
 

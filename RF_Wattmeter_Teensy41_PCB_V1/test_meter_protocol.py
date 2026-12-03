@@ -9,6 +9,34 @@ from test_power_sampling import SKETCH, firmware_function
 
 
 class MeterProtocolFirmwareTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("g++"), "g++ is required for calibration output tests")
+    def test_calibration_output_rejects_bad_rows_without_truncating(self):
+        source = SKETCH.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / "meter_calibration_output.inc").write_text(
+                firmware_function(source, "print_cal_table"), encoding="utf-8")
+            exe = path / ("cal-output.exe" if os.name == "nt" else "cal-output")
+            test = SKETCH.parent.parent / "RFPM_Recovery" / "tests" / "test_meter_calibration_output.cpp"
+            subprocess.run(["g++", "-std=c++11", "-static-libstdc++", "-static-libgcc",
+                            "-Wall", "-Wextra", "-Werror",
+                            "-I", str(path), str(test), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+    @unittest.skipUnless(shutil.which("g++"), "g++ is required for serial input tests")
+    def test_serial_input_is_bounded_and_separate_from_network_buffer(self):
+        source = SKETCH.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / "meter_serial_input.inc").write_text(
+                firmware_function(source, "serial_usb_read"), encoding="utf-8")
+            exe = path / ("serial-input.exe" if os.name == "nt" else "serial-input")
+            test = SKETCH.parent.parent / "RFPM_Recovery" / "tests" / "test_meter_serial_input.cpp"
+            subprocess.run(["g++", "-std=c++11", "-static-libstdc++", "-static-libgcc",
+                            "-Wall", "-Wextra", "-Werror",
+                            "-I", str(path), str(test), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
     @unittest.skipUnless(shutil.which("g++"), "g++ is required for the version response test")
     def test_version_command_emits_protocol_and_firmware_without_writes(self):
         source = SKETCH.read_text(encoding="utf-8")

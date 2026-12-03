@@ -189,6 +189,7 @@ IPADDR_OF_ROTOR = '192.168.2.189'  # for rotator controller
 PORTNUM_OF_ROTOR_SENDTO = 7946     # rotator's UDP port
 IPADDR_OF_METER = '192.168.2.190'   # for RF Wattmeter/Band Decoder
 PORTNUM_OF_METER_SENDTO = 7941      # wattmeter's UDP port
+LEGACY_METER_LISTEN_PORT = 7940     # pre-3.0 meter's fixed reply port
 #MY_UDP_IP = '224.255.0.1'       # multicast address and port alternative
 MY_UDP_IP = "127.0.0.1"        # default local machine address
 WSJTX_UDP_PORT = 2239  #2238  #2237 normal            # change to match your WSJTX source of data port number. 2237 is a common WSJTX default port.  See below for more info...
@@ -243,6 +244,11 @@ restart_serial = 0
 meter_protocol_monitor = meter_protocol.MeterProtocol()
 heartbeat_timer = 0
 send_meter_cmd_flag = False   # Boolean to gate Serial thread to send cmd byte to meter.  Cmd comes from USB thread
+meter_command_lock = threading.Lock()
+meter_command_owner = None
+meter_command_inflight = False
+meter_reset_owner = None
+meter_reset_claim_sequence = None
 out = ""
 s_data = ""
 cmd = ""
@@ -254,6 +260,7 @@ meter_data_fl2  = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0] # stores the same in
 cal_flag = 0
 cal_response: Tuple[int, str, str, str, Tuple[str, ...]] = (0, "", "", "", ())
 cmd_flag = 0
+cmd_progress_response: Tuple[int, str] = (0, "")
 FwdVal_Hi = ""
 FwdVal_Lo = ""
 RefVal_Hi = ""
@@ -388,10 +395,10 @@ def isfloat(x):
 #__________  UDP Rotator Network handler in its own thread.  ________________________________________________________________
 #               Monitors and Commands Rotator controller
 #
-def open_udp_socket():
+def open_udp_socket(port=0):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        sock.bind(("", 0))
+        sock.bind(("", port))
         sock.settimeout(0.2)
     except OSError:
         sock.close()
@@ -523,6 +530,22 @@ class UDP_Meter(Thread):
         if comms != None:
             raise RuntimeError("Cannot start meter UDP while serial communication is selected")
         self.sock = open_udp_socket()
+        self.maintenance_commands = queue.Queue()
+        self.legacy_sock = None
+        self.legacy_socket_error = None
+        try:
+            self.legacy_sock = open_udp_socket(LEGACY_METER_LISTEN_PORT)
+            self.legacy_sock.setblocking(False)
+        except OSError as error:
+            if self.legacy_sock is not None:
+                self.legacy_sock.close()
+                self.legacy_sock = None
+            self.legacy_socket_error = str(error)
+            print(f"Legacy meter UDP port {LEGACY_METER_LISTEN_PORT} unavailable: {error}")
+
+    def request_legacy_capture(self, token):
+        self.maintenance_commands.put((token, "252"))
+        self.maintenance_commands.put((token, "60"))
 
     def stop(self):
         # Call this from another thread to stop the serial handling process
@@ -546,29 +569,78 @@ class UDP_Meter(Thread):
                         print("Meter subscription/keepalive failed: {}".format(e))
                     next_keepalive = time.monotonic() + 2
                 self.UDP_Rx()
+                self.UDP_Rx_legacy()
                 self.UDP_Tx()
                 time.sleep(0.05)
         finally:
+            meter_protocol_monitor.fail_capture("Meter UDP connection stopped during legacy capture")
             self.sock.close()
+            if self.legacy_sock is not None:
+                self.legacy_sock.close()
     
     def UDP_Tx(self):
-        global send_meter_cmd_flag
         global comms
-        global cmd_data
-        global cmd
         global myRig_meter_ID
        
-        if (comms == None and send_meter_cmd_flag == True):  
+        if comms is None:
+            try:
+                token, maintenance_command = self.maintenance_commands.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                if not meter_protocol_monitor.capture_is_active(token):
+                    return
+                if discard_meter_command():
+                    meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
+                    return
+                try:
+                    request = f"{myRig_meter_ID},120,{maintenance_command},,\n".encode("ascii")
+                    if self.sock.sendto(request, (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO)) != len(request):
+                        meter_protocol_monitor.fail_capture("Legacy capture command had a short UDP write")
+                except OSError as error:
+                    meter_protocol_monitor.fail_capture(f"Legacy capture UDP command failed: {error}")
+                return
+            if meter_protocol_monitor.is_capturing():
+                if discard_meter_command():
+                    meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
+                return
+            command = claim_meter_command()
+            if command is None:
+                return
+            command_name, command_data, _owner = command
             print("send commands")
-            send_meter_cmd_flag = False  
             try:
                 # send the command
-                m = "{},120,{},{},{}" .format(myRig_meter_ID,cmd,cmd_data,'\n').encode()
+                m = "{},120,{},{},{}" .format(myRig_meter_ID,command_name,command_data,'\n').encode()
                 self.sock.sendto(m, (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
                 print("TX to CPU Msg = {}" .format(m)) 
             except OSError as e:
                 print("TX to CPU FAILED Error = {}" .format(e)) 
+            finally:
+                finish_meter_command(command)
         #time.sleep(0.1) 
+
+    def UDP_Rx_legacy(self):
+        if self.legacy_sock is None or comms is not None:
+            return
+        for _ in range(64):
+            try:
+                data, sender = self.legacy_sock.recvfrom(4096)
+            except BlockingIOError:
+                return
+            except OSError as error:
+                meter_protocol_monitor.fail_capture(f"Legacy meter UDP receive failed: {error}")
+                print(f"Legacy meter UDP receive failed: {error}")
+                self.legacy_sock.close()
+                self.legacy_sock = None
+                self.legacy_socket_error = str(error)
+                return
+            if sender[0] != IPADDR_OF_METER:
+                continue
+            text = data.decode("utf-8", errors="ignore")
+            if text:
+                meter_protocol_monitor.feed(text)
+                Power_Data().get_power_data(text)
            
     def UDP_Rx(self):
         global s_data
@@ -733,8 +805,6 @@ class Serial_RxTx(Thread):
 
     def ser_meter_cmd(self):
         global send_meter_cmd_flag
-        global cmd
-        global cmd_data        
         try:
             maintenance = self.maintenance_commands.get_nowait()
         except queue.Empty:
@@ -743,8 +813,7 @@ class Serial_RxTx(Thread):
             token, maintenance_command = maintenance
             if not meter_protocol_monitor.capture_is_active(token):
                 return
-            if send_meter_cmd_flag:
-                send_meter_cmd_flag = False
+            if discard_meter_command():
                 meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
                 print("Meter command rejected during legacy capture")
                 return
@@ -759,21 +828,31 @@ class Serial_RxTx(Thread):
                 meter_protocol_monitor.fail_capture(f"Legacy capture command failed: {error}")
             return
         if meter_protocol_monitor.is_capturing():
-            if send_meter_cmd_flag:
-                send_meter_cmd_flag = False
+            if discard_meter_command():
                 meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
                 print("Meter command rejected during legacy capture")
             return
-        if send_meter_cmd_flag == True and comms != None:   # if True then the UDP thread has a cmd waiting to send out.       
+        if comms != None:
             if self.port.is_open:
-                try:              
-                    print("---> Write Cmd:{}  Cmd2:{}" .format(str(cmd), str(cmd_data)))                    
-                    self.port.write("{},120,{},{},{}" .format(myRig_meter_ID,cmd,cmd_data,'\n').encode())
+                command = claim_meter_command()
+                if command is None:
+                    return
+                command_name, command_data, owner = command
+                retry = False
+                try:
+                    print("---> Write Cmd:{}  Cmd2:{}" .format(str(command_name), str(command_data)))
+                    request = "{},120,{},{},{}" .format(myRig_meter_ID,command_name,command_data,'\n').encode()
+                    written = self.port.write(request)
+                    if written != len(request):
+                        print("Meter command had a short serial write; outcome is unknown")
+                        return
                     print("---> Write Completed")
-                    send_meter_cmd_flag = False                             
                 except serial.SerialException:
                     print ("error communicating while writing serial port: " + str(port_name))
-            else:
+                    retry = owner is None
+                finally:
+                    finish_meter_command(command, retry)
+            elif send_meter_cmd_flag:
                 print("cannot access serial port to send commands")    
         #time.sleep(0.1) 
         
@@ -840,6 +919,7 @@ class Power_Data():
         global cal_flag
         global cal_response
         global cmd_flag
+        global cmd_progress_response
         global FwdVal_Hi
         global FwdVal_Lo
         global RefVal_Hi
@@ -899,6 +979,9 @@ class Power_Data():
                             cmd_flag = 1       
                             print(" -------------cmd flag = 1 -------------")                            
                         elif meter_data_tmp[1] == "162":   # Cmd progress message end
+                            result = meter_data_tmp[7] if len(meter_data_tmp) == 8 else (
+                                "" if len(meter_data_tmp) <= 7 else "INVALID_RESPONSE")
+                            cmd_progress_response = (cmd_progress_response[0] + 1, result)
                             cmd_flag = 0                            
                             print(" -------------cmd flag = 0 -------------")
                         elif meter_data_tmp[1] == "173":   # real time PTT status
@@ -973,8 +1056,50 @@ class Power_Data():
 #_____________________________________________________________________________________________________________
 # Used by the app to queue up a command to be sent the meter via either of the Network and Serial threads.
 #
+def claim_meter_command():
+    global send_meter_cmd_flag, meter_command_owner, meter_command_inflight, meter_reset_claim_sequence
+    with meter_command_lock:
+        if not send_meter_cmd_flag or meter_command_inflight:
+            return None
+        command = (cmd, cmd_data, meter_command_owner)
+        if cmd == "194" and meter_command_owner is not None and meter_command_owner is meter_reset_owner:
+            meter_reset_claim_sequence = cmd_progress_response[0]
+        send_meter_cmd_flag = False
+        meter_command_owner = None
+        meter_command_inflight = True
+        return command
+
+
+def discard_meter_command():
+    global send_meter_cmd_flag, meter_command_owner
+    with meter_command_lock:
+        pending = send_meter_cmd_flag
+        send_meter_cmd_flag = False
+        meter_command_owner = None
+        return pending
+
+
+def finish_meter_command(command, retry=False):
+    global send_meter_cmd_flag, cmd, cmd_data, meter_command_owner, meter_command_inflight
+    name, data, owner = command
+    with meter_command_lock:
+        meter_command_inflight = False
+        if retry and not send_meter_cmd_flag and owner is None and meter_reset_owner is None:
+            cmd, cmd_data, meter_command_owner = name, data, owner
+            send_meter_cmd_flag = True
+
+
 class Send_Mtr_Cmds():
-    def send_meter_cmd(self, cmd_str, cmd_data_str, direct_cmd):
+    def send_meter_cmd(self, cmd_str, cmd_data_str, direct_cmd, reset_owner=None):
+        with meter_command_lock:
+            if ((meter_reset_owner is not None and meter_reset_owner is not reset_owner) or
+                    (reset_owner is not None and
+                     (meter_reset_owner is not reset_owner or send_meter_cmd_flag or meter_command_inflight))):
+                print("Meter command rejected while factory reset is active or the command slot is busy")
+                return False
+            return self._send_meter_cmd(cmd_str, cmd_data_str, direct_cmd, reset_owner)
+
+    def _send_meter_cmd(self, cmd_str, cmd_data_str, direct_cmd, reset_owner):
         # cmd is type chr to be converted to byte
         # direct_cmd is BOOL to specify if it is a direct command such as button push for 144 
         #    vs a UDP freqwuency which can vary in a range
@@ -985,10 +1110,11 @@ class Send_Mtr_Cmds():
         global send_meter_cmd_flag
         global cmd
         global cmd_data
+        global meter_command_owner
         if meter_protocol_monitor.is_capturing():
             meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
             print("Meter command rejected during legacy capture")
-            return
+            return False
 
         # parse the frequency passed to call specific band command byte to be sent by another function
         #print("Meter Cmd Order is to " + str(cmd))
@@ -1045,6 +1171,8 @@ class Send_Mtr_Cmds():
             else: 
                 pass                    # in case we add more
         send_meter_cmd_flag = True
+        meter_command_owner = reset_owner
+        return True
         #time.sleep(0.0001)
 
 # # # _____________________Window Frame Handler for the GUI and managing starting and stopping._____________________________
@@ -1111,9 +1239,16 @@ class App(tk.Frame):
     def backup_legacy_meter(self):
         title = "Legacy meter capture"
         state, _, _, seen = meter_protocol_monitor.status()
-        if comms is not True or self.serial_rx is None or not self.serial_rx.is_alive():
-            tkinter.messagebox.showerror(title, "Connect the meter using its main USB serial port first.",
+        worker = self.serial_rx if comms is True else self.udp_meter if comms is None else None
+        if worker is None or not worker.is_alive():
+            tkinter.messagebox.showerror(title, "Start the meter connection (UDP or USB) first.",
                                          parent=self.master)
+            return
+        if comms is None and worker.legacy_sock is None:
+            tkinter.messagebox.showerror(
+                title, f"Cannot listen for older meter replies on UDP port {LEGACY_METER_LISTEN_PORT}: "
+                f"{worker.legacy_socket_error}. Close the application using that port and restart UDP.",
+                parent=self.master)
             return
         if state != "unknown" or not seen or time.monotonic() - self.protocol_started_at < 5:
             tkinter.messagebox.showerror(title, "Legacy capture requires a responding meter with an unknown version.",
@@ -1131,21 +1266,24 @@ class App(tk.Frame):
                                  confirmoverwrite=False)
         if not path:
             return
-        if send_meter_cmd_flag or not meter_protocol_monitor.begin_capture():
+        with meter_command_lock:
+            started = (meter_reset_owner is None and not send_meter_cmd_flag and
+                       not meter_command_inflight and meter_protocol_monitor.begin_capture())
+        if not started:
             tkinter.messagebox.showerror(title, "Meter is busy or its version changed; retry.",
                                          parent=self.master)
             return
-        self.serial_rx.request_legacy_capture(meter_protocol_monitor.capture_token())
-        self.master.after(100, self._poll_legacy_capture, path, time.monotonic() + 15)
+        worker.request_legacy_capture(meter_protocol_monitor.capture_token())
+        self.master.after(100, self._poll_legacy_capture, path, time.monotonic() + 15, worker)
 
-    def _poll_legacy_capture(self, path, deadline):
+    def _poll_legacy_capture(self, path, deadline, worker):
         title = "Legacy meter capture"
         try:
             report = meter_protocol_monitor.capture_result()
             if report is None:
-                if self.serial_rx is None or not self.serial_rx.is_alive() or time.monotonic() >= deadline:
-                    raise ValueError("Incomplete report or serial connection lost")
-                self.master.after(100, self._poll_legacy_capture, path, deadline)
+                if not worker.is_alive() or time.monotonic() >= deadline:
+                    raise ValueError("Incomplete report or meter connection lost")
+                self.master.after(100, self._poll_legacy_capture, path, deadline, worker)
                 return
             legacy_meter_backup.save(path, myRig_meter_ID, report)
         except (OSError, ValueError) as error:
@@ -1166,6 +1304,8 @@ class App(tk.Frame):
 
         #if comms:
         #if ser.isOpen() == True:                
+        if cancel_factory_reset():
+            print("Factory reset cancelled on exit; any transmitted command has an unknown outcome")
         save_window_position(self.master, self.last_window_position)
         if self.serial_rx:
             self.serial_rx.stop()
@@ -1855,6 +1995,8 @@ class App(tk.Frame):
                     self.udp_meter.start()
                 except RuntimeError:
                     self.udp_meter.sock.close()
+                    if self.udp_meter.legacy_sock is not None:
+                        self.udp_meter.legacy_sock.close()
                     self.udp_meter = None
                     raise
             #pass 
@@ -2063,6 +2205,84 @@ class PowerCalibration:
 
     def Cal_Ref(self):
         self.calculate_power(False)
+
+
+def cancel_factory_reset(owner=None):
+    global meter_reset_owner, meter_command_owner, meter_reset_claim_sequence, send_meter_cmd_flag
+    with meter_command_lock:
+        if meter_reset_owner is None or (owner is not None and owner is not meter_reset_owner):
+            return False
+        if send_meter_cmd_flag and meter_command_owner is meter_reset_owner:
+            send_meter_cmd_flag = False
+            meter_command_owner = None
+        meter_reset_owner = None
+        meter_reset_claim_sequence = None
+        return True
+
+
+def finish_factory_reset(window, owner, error=None):
+    if not cancel_factory_reset(owner):
+        return
+    if not window.Reset_btn.winfo_exists():
+        print("Factory reset window closed; any transmitted command has an unknown outcome")
+        return
+    window.Reset_btn.configure(state="normal", font=('Helvetica', 12, 'bold'), bg="grey94")
+    if error:
+        tkinter.messagebox.showerror("Factory reset", error)
+
+
+def poll_factory_reset(window, owner, stage, deadline, previous_response):
+    if meter_reset_owner is not owner:
+        return
+    if not window.Reset_btn.winfo_exists():
+        finish_factory_reset(window, owner)
+        return
+    if time.monotonic() >= deadline:
+        message = ("The meter did not respond; the reset start timed out." if stage == "start" else
+                   "The reset response timed out. Its outcome is unknown; check the meter before retrying.")
+        finish_factory_reset(window, owner, message)
+        return
+    if stage == "start" and cmd_flag == 1:
+        previous_response = cmd_progress_response[0]
+        if not Send_Mtr_Cmds().send_meter_cmd("194", "", True, owner):
+            finish_factory_reset(window, owner, "Could not queue the reset command; its outcome is unknown.")
+            return
+        stage = "end"
+        deadline = time.monotonic() + 5.0
+    elif stage == "end" and cmd_flag == 0:
+        sequence, result = cmd_progress_response
+        if meter_reset_claim_sequence is None or sequence <= max(previous_response, meter_reset_claim_sequence):
+            window._root().after(100, poll_factory_reset, window, owner, stage, deadline, previous_response)
+            return
+        if result == "EEPROM_WRITE_BLOCKED":
+            finish_factory_reset(window, owner,
+                "An EEPROM write was blocked during reset. Its outcome is unknown; check the meter before retrying.")
+        elif result:
+            finish_factory_reset(window, owner,
+                "The meter returned an unrecognized reset response; its outcome is unknown.")
+        else:
+            finish_factory_reset(window, owner)
+        return
+    window._root().after(100, poll_factory_reset, window, owner, stage, deadline, previous_response)
+
+
+def factory_reset(window):
+    global meter_reset_owner
+    owner = object()
+    with meter_command_lock:
+        busy = (meter_reset_owner is not None or meter_command_inflight or
+                send_meter_cmd_flag or cmd_flag or meter_protocol_monitor.is_capturing())
+        if not busy:
+            meter_reset_owner = owner
+    if busy:
+        tkinter.messagebox.showerror("Factory reset", "Another meter command is still in progress.")
+        return
+    window.Reset_btn.configure(state="disabled")
+    print("Sending part 1 of 2 commands for Factory Reset")
+    if not Send_Mtr_Cmds().send_meter_cmd("193", "", True, owner):
+        finish_factory_reset(window, owner, "Could not queue the factory reset request.")
+        return
+    window._root().after(100, poll_factory_reset, window, owner, "start", time.monotonic() + 5.0, 0)
 
 
 class Table_Cfg_Mtr(tk.Frame):
@@ -2748,15 +2968,7 @@ class Table_Cfg_Mtr(tk.Frame):
         self.Update_table_cfg_Decoder()
 
     def Factory_Reset(self):      
-        m_cmd = Send_Mtr_Cmds()
-        print("Sending part 1 of 2 commands for Factory Reset")
-        m_cmd.send_meter_cmd("193","", True)
-        while (cmd_flag == 0):            
-            time.sleep(0.1)        
-        m_cmd.send_meter_cmd("194","", True)
-        while (cmd_flag == 1):
-            time.sleep(0.1)                    
-        self.Reset_btn.configure(font=('Helvetica', 12, 'bold'), bg="grey94")                                
+        factory_reset(self)
 
 #
 #
@@ -3285,15 +3497,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.Update_cfg_Decoder()
 
     def Factory_Reset(self):      
-        m_cmd = Send_Mtr_Cmds()
-        print("Sending part 1 of 2 commands for Factory Reset")
-        m_cmd.send_meter_cmd("193","", True)
-        while (cmd_flag == 0):            
-            time.sleep(0.1)        
-        m_cmd.send_meter_cmd("194","", True)
-        while (cmd_flag == 1):
-            time.sleep(0.1)                    
-        self.Reset_btn.configure(font=('Helvetica', 12, 'bold'), bg="grey94")                                
+        factory_reset(self)
 
 def main(): 
     global hide_titlebar 
@@ -3345,11 +3549,30 @@ def main():
     configmenu.add_separator()
     configmenu.add_command(label="Capture Pre-3.0 Meter Settings (Partial)...",
                            command=app.backup_legacy_meter)
+    configmenu.add_command(label="Review Pre-3.0 Meter Settings (Offline)...",
+                           command=lambda: eeprom_backup_gui.review_legacy_meter(root))
     configmenu.add_command(label="Backup Meter EEPROM...",
                            command=lambda: meter_backup_gui.backup_meter(
                                root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
     configmenu.add_command(label="Inspect/Compare Meter Backups...",
                            command=lambda: meter_backup_gui.inspect_meter_backup(root))
+    configmenu.add_command(label="Backup Meter Configuration File (Experimental)...",
+                           command=lambda: meter_backup_gui.backup_meter_file(
+                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    configmenu.add_command(label="Inspect/Compare Meter Configuration Files (Experimental)...",
+                           command=lambda: meter_backup_gui.inspect_meter_file_backup(root))
+    configmenu.add_command(label="Migrate Meter Legacy EEPROM to File (Experimental)...",
+                           command=lambda: meter_backup_gui.migrate_meter_file(
+                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    configmenu.add_command(label="Restore Meter Configuration File (Experimental)...",
+                           command=lambda: meter_backup_gui.restore_meter_file(
+                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    configmenu.add_command(label="Rollback Meter File History (Experimental)...",
+                           command=lambda: meter_backup_gui.rollback_meter_file(
+                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    configmenu.add_command(label="Recover Meter File Configuration (Experimental)...",
+                           command=lambda: meter_backup_gui.manual_recovery_meter(
+                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
     configmenu.add_command(label="Check Meter Restore Backup (Read-only)...",
                            command=lambda: eeprom_backup_gui.preflight(
                                root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO, "meter"))
@@ -3359,6 +3582,21 @@ def main():
                                root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
     configmenu.add_command(label="Inspect/Compare Rotor Backups...",
                            command=lambda: rotator_backup_gui.inspect_rotator_backup(root))
+    configmenu.add_command(label="Check Rotor File Migration (Read-only)...",
+                           command=lambda: rotator_backup_gui.prepare_file_migration(
+                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+    configmenu.add_command(label="Migrate Rotor Settings to File (Experimental)...",
+                           command=lambda: rotator_backup_gui.prepare_file_migration(
+                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO, migrate=True))
+    configmenu.add_command(label="Restore Rotor File Settings (Experimental)...",
+                           command=lambda: rotator_backup_gui.restore_file(
+                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+    configmenu.add_command(label="Rollback Rotor File History (Experimental)...",
+                           command=lambda: rotator_backup_gui.rollback_file(
+                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+    configmenu.add_command(label="Recover Rotor File Configuration (Experimental)...",
+                           command=lambda: rotator_backup_gui.manual_recovery(
+                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
     configmenu.add_command(label="Check Rotor Restore Backup (Read-only)...",
                            command=lambda: eeprom_backup_gui.preflight(
                                root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO, "rotator"))

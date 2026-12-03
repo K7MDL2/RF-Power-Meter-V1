@@ -10,14 +10,17 @@
 #endif
 
 extern unsigned long _flashimagelen;
+extern unsigned long _rfpm_recovery_flash_limit;
 extern "C" void eepromemu_flash_write(void *addr, const void *data, uint32_t len);
+extern "C" void eepromemu_flash_erase_sector(void *addr);
 extern "C" void eepromemu_flash_erase_64K_block(void *addr);
 
-class RFPM_RecoveryStorage {
+template <uintptr_t RegionOffset, uint32_t BlockSize = 65536, uint32_t BlockCount = 4>
+class RFPM_RecoveryStorageArea {
 public:
     enum class MountResult { Mounted, Blank, Unavailable };
 
-    RFPM_RecoveryStorage() : filesystem_(), config_(), mounted_(false) {
+    RFPM_RecoveryStorageArea() : filesystem_(), config_(), mounted_(false) {
         config_.context = this;
         config_.read = read_block;
         config_.prog = program_block;
@@ -33,8 +36,8 @@ public:
         config_.name_max = LFS_NAME_MAX;
     }
 
-    RFPM_RecoveryStorage(const RFPM_RecoveryStorage &) = delete;
-    RFPM_RecoveryStorage &operator=(const RFPM_RecoveryStorage &) = delete;
+    RFPM_RecoveryStorageArea(const RFPM_RecoveryStorageArea &) = delete;
+    RFPM_RecoveryStorageArea &operator=(const RFPM_RecoveryStorageArea &) = delete;
 
     MountResult mount() {
         if (mounted_) return MountResult::Mounted;
@@ -49,8 +52,9 @@ public:
         return MountResult::Unavailable;
     }
 
-    // Formatting and journal updates write flash with interrupts disabled.
-    // Call only with outputs inhibited and the connected equipment isolated.
+    // Teensy flash primitives unconditionally re-enable interrupts on return.
+    // Call writes only from serialized main-loop code with interrupts enabled,
+    // outputs inhibited, and connected equipment isolated.
     bool initialize_blank() {
         if (mount() != MountResult::Blank || !region_is_blank()) return false;
         if (lfs_format(&filesystem_, &config_) < 0) return false;
@@ -63,14 +67,23 @@ public:
 
 private:
     static constexpr uintptr_t flash_start = 0x60000000u;
+    static constexpr uintptr_t reserved_start = 0x740000u;
     static constexpr uintptr_t program_flash_size = 0x7C0000u;
-    static constexpr uint32_t block_size = 65536;
-    static constexpr uint32_t block_count = 4;
-    static constexpr uintptr_t region_offset =
-        program_flash_size - block_size * block_count;
+    static constexpr uint32_t block_size = BlockSize;
+    static constexpr uint32_t block_count = BlockCount;
+    static constexpr uintptr_t region_offset = RegionOffset;
+    static_assert(block_size == 4096 || block_size == 65536, "Unsupported flash erase size");
+    static_assert(block_count > 0 && block_count <= program_flash_size / block_size,
+                  "Invalid recovery storage size");
+    static_assert(region_offset >= reserved_start,
+                  "Recovery storage must not overlap program flash");
+    static_assert(region_offset % block_size == 0 &&
+                  region_offset <= program_flash_size - block_size * block_count,
+                  "Recovery storage must fit in program flash");
 
     static bool region_available() {
-        return reinterpret_cast<uintptr_t>(&_flashimagelen) <= region_offset;
+        return reinterpret_cast<uintptr_t>(&_rfpm_recovery_flash_limit) == reserved_start &&
+               reinterpret_cast<uintptr_t>(&_flashimagelen) <= reserved_start;
     }
 
     static bool region_is_blank() {
@@ -108,7 +121,10 @@ private:
     static int erase_block(const lfs_config *, lfs_block_t block) {
         if (!valid_range(block, 0, block_size)) return LFS_ERR_IO;
         void *destination = reinterpret_cast<void *>(address(block, 0));
-        eepromemu_flash_erase_64K_block(destination);
+        if (block_size == 4096)
+            eepromemu_flash_erase_sector(destination);
+        else
+            eepromemu_flash_erase_64K_block(destination);
         const volatile uint8_t *bytes = static_cast<const volatile uint8_t *>(destination);
         for (uint32_t i = 0; i < block_size; ++i) {
             if (bytes[i] != 0xFF) return LFS_ERR_IO;
@@ -122,3 +138,9 @@ private:
     lfs_config config_;
     bool mounted_;
 };
+
+using RFPM_RecoveryStorage = RFPM_RecoveryStorageArea<0x780000u>;
+using RFPM_RecoveryImageStorage = RFPM_RecoveryStorageArea<0x740000u>;
+// This uses the same flash region as RFPM_RecoveryImageStorage, with a different
+// filesystem geometry. Never mount or format both on the same device.
+using RFPM_ConfigStorage = RFPM_RecoveryStorageArea<0x740000u, 4096, 64>;

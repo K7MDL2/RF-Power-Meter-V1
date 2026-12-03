@@ -63,9 +63,14 @@ struct FakeEEPROM {
     size_t length() { return sizeof bytes; }
 } EEPROM;
 struct FakeSerial {
+    std::string input, log;
+    size_t position = 0;
+    int available() { return static_cast<int>(input.size() - position); }
+    int read() { return position < input.size() ? static_cast<uint8_t>(input[position++]) : -1; }
     template <typename T> void print(T) {}
     template <typename T> void println(T) {}
-} DBG_Serial, Serial;
+    void println(const char *text) { log += text; log += '\n'; }
+} DBG_Serial, Serial, RFWM_Serial;
 const int ENET_ENABLE = 1000, Serial_USB_BUFFER_SIZE = 128, BUFFER_SIZE = 512, _NULL = 0;
 uint8_t enet_ready = 1, DBG = 0;
 uint8_t rx_buffer[BUFFER_SIZE], rx_count = 0, sdata[BUFFER_SIZE];
@@ -132,6 +137,33 @@ int main() {
     packet(b, 50002, "RFPM_KEEPALIVE");
     assert(enet_read() == 0 && enet_write(message, 8));
     assert(Udp.destination == a && Udp.destination_port == 50001);
+    RFWM_Serial.input = "101,120,";
+    assert(serial_usb_read() == 0);
+    packet(b, 50002, "101,120,");
+    assert(enet_read() == 0 && pSdata1 == sdata && pSdata2 == sdata);
+    assert(enet_caller_ip == a && enet_caller_port == 50001);
+    packet(a, 50001, "51,,\n101,120,60,,\n");
+    assert(enet_read() == 0 && pSdata1 == sdata && pSdata2 == sdata);
+    packet(b, 50002, "ignored");
+    Udp.packet = std::string("101,120,\0" "51,,\n", 14);
+    assert(enet_read() == 0 && pSdata1 == sdata && pSdata2 == sdata);
+    packet(b, 50002, "ignored");
+    Udp.packet = std::string("RFPM_SUBSCRIBE\0x", 16);
+    assert(enet_read() == 0 && pSdata1 == sdata && pSdata2 == sdata);
+    assert(enet_caller_ip == a && enet_caller_port == 50001);
+    assert(DBG_Serial.log.find("ENET") != std::string::npos);
+    RFWM_Serial.input += "51,,\n";
+    assert(serial_usb_read() > 0);
+    assert(std::strcmp(reinterpret_cast<char *>(sdata), "101,120,51,,\n") == 0);
+    packet(b, 50002, "100,120,1,\n");
+    assert(enet_read() == 0 && pSdata1 == sdata && pSdata2 != sdata);
+    assert(std::strcmp(reinterpret_cast<char *>(sdata), "101,120,51,,\n") == 0);
+    assert(enet_caller_ip == a && enet_caller_port == 50001);
+    pSdata1 = pSdata2 = sdata;
+    packet(b, 50002, "100,120,1,\r\n");
+    assert(enet_read() > 0);
+    assert(std::strcmp(reinterpret_cast<char *>(sdata), "100,120,1,\r\n") == 0);
+    pSdata1 = pSdata2 = sdata;
     packet(b, 50002, "100,120,1,\n");
     assert(enet_read() > 0 && enet_write(message, 8));
     assert(Udp.destination == b && Udp.destination_port == 50002);
@@ -209,6 +241,7 @@ unsigned long enet_caller_last_seen = 0;
 #include "RFPM_EEPROMCapture.h"
 #include "MeterSnapshot.h"
 #define PROG_VERSION "3.0.0"
+FakeEEPROM &meter_config = EEPROM;
 using MeterEEPROMCapture = RFPM_EEPROMCapture<904, 1>;
 MeterEEPROMCapture meter_eeprom_capture;
 MeterSnapshot::Session<MeterEEPROMCapture, IPAddress> meter_snapshot(meter_eeprom_capture);
@@ -227,12 +260,14 @@ bool meter_output_allowed() { return meter_allowed; }
         ):
             with self.subTest(source=source_path.name), tempfile.TemporaryDirectory() as directory:
                 source = source_path.read_text(encoding="utf-8")
+                functions = ("enet_read", "enet_write", "serial_usb_read") if source_path == SKETCH else (
+                    "enet_read", "enet_write")
                 harness = common + extra + "\n".join(
-                    firmware_function(source, name) for name in ("enet_read", "enet_write")) + main
+                    firmware_function(source, name) for name in functions) + main
                 path = Path(directory)
                 (path / "routing.cpp").write_text(harness, encoding="utf-8")
                 executable = path / "routing.exe"
-                subprocess.run(["g++", "-std=c++11",
+                subprocess.run(["g++", "-std=c++11", "-static-libstdc++", "-static-libgcc",
                                 "-I", str(ROOT / "RFPM_Recovery" / "src"),
                                 "-I", str(SKETCH.parent),
                                 str(path / "routing.cpp"), "-o", str(executable)], check=True)

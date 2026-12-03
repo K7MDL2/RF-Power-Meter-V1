@@ -153,6 +153,147 @@ class CalibrationCases:
 class Calibration190Tests(CalibrationCases, unittest.TestCase):
     app_path = Path(__file__).with_name("pyRFPowerMeter.py")
 
+    def test_reset_progress_records_explicit_error_and_legacy_end(self):
+        self.namespace.update({"myRig_meter_ID": "101", "cmd_flag": 0,
+                               "cmd_progress_response": (0, "")})
+        reader = self.namespace["Power_Data"]()
+        reader.get_power_data("101,163,144MHz,0,0,0,0\r\n")
+        self.assertEqual(self.namespace["cmd_flag"], 1)
+        reader.get_power_data("101,162,144MHz,0,0,0,0,EEPROM_WRITE_BLOCKED\r\n")
+        self.assertEqual(self.namespace["cmd_flag"], 0)
+        self.assertEqual(self.namespace["cmd_progress_response"], (1, "EEPROM_WRITE_BLOCKED"))
+        reader.get_power_data("101,162,144MHz,0,0,0,0\r\n")
+        self.assertEqual(self.namespace["cmd_progress_response"], (2, ""))
+        reader.get_power_data("102,162,144MHz,0,0,0,0,EEPROM_WRITE_BLOCKED\r\n")
+        self.assertEqual(self.namespace["cmd_progress_response"], (2, ""))
+
+    def test_factory_reset_reports_error_and_times_out(self):
+        namespace = self.namespace
+        load_functions(self.app_path, {
+            "claim_meter_command", "discard_meter_command", "finish_meter_command",
+            "cancel_factory_reset", "finish_factory_reset", "poll_factory_reset", "factory_reset"
+        }, namespace)
+        tree = ast.parse(self.app_path.read_text(encoding="utf-8"))
+        sender = next(node for node in tree.body
+                      if isinstance(node, ast.ClassDef) and node.name == "Send_Mtr_Cmds")
+        exec(compile(ast.Module(body=[sender], type_ignores=[]), "<meter sender>", "exec"), namespace)
+        messages = []
+        namespace["tkinter"] = types.SimpleNamespace(messagebox=types.SimpleNamespace(
+            showerror=lambda *args: messages.append(args)))
+        clock = [0.0]
+        namespace.update({"cmd_flag": 0, "cmd_progress_response": (0, ""),
+                          "myRig_meter_ID": "101", "meter_command_lock": threading.Lock(),
+                          "meter_command_owner": None, "meter_reset_owner": None,
+                          "meter_reset_claim_sequence": None,
+                          "meter_command_inflight": False, "send_meter_cmd_flag": False,
+                          "cmd": "", "cmd_data": "", "meter_protocol_monitor": mock.Mock(),
+                          "time": types.SimpleNamespace(monotonic=lambda: clock[0])})
+        namespace["meter_protocol_monitor"].is_capturing.return_value = False
+        root = mock.Mock()
+        button = mock.Mock()
+        button.winfo_exists.return_value = True
+        widget = types.SimpleNamespace(Reset_btn=button, _root=lambda: root)
+        reader = namespace["Power_Data"]()
+
+        def poll():
+            arguments = root.after.call_args.args
+            root.after.reset_mock()
+            arguments[1](*arguments[2:])
+
+        def transmit(expected):
+            command = namespace["claim_meter_command"]()
+            self.assertIsNotNone(command)
+            self.assertEqual(command[0], expected)
+            namespace["finish_meter_command"](command)
+
+        namespace["factory_reset"](widget)
+        self.assertTrue(root.after.called)
+        with mock.patch("builtins.print") as log:
+            self.assertFalse(namespace["Send_Mtr_Cmds"]().send_meter_cmd("230", "", True))
+        self.assertIn("rejected", str(log.call_args).lower())
+        transmit("193")
+        reader.get_power_data("101,163,144MHz,0,0,0,0\r\n")
+        poll()
+        reader.get_power_data("101,162,144MHz,0,0,0,0\r\n")
+        poll()
+        self.assertIsNotNone(namespace["meter_reset_owner"])
+        transmit("194")
+        poll()
+        self.assertIsNotNone(namespace["meter_reset_owner"])
+        reader.get_power_data("101,162,144MHz,0,0,0,0,EEPROM_WRITE_BLOCKED\r\n")
+        poll()
+        self.assertIn("blocked", messages[-1][1].lower())
+        self.assertIn("outcome is unknown", messages[-1][1].lower())
+        self.assertIsNone(namespace["meter_reset_owner"])
+
+        previous_errors = len(messages)
+        namespace["factory_reset"](widget)
+        transmit("193")
+        reader.get_power_data("101,163,144MHz,0,0,0,0\r\n")
+        poll()
+        transmit("194")
+        reader.get_power_data("101,162,144MHz,0,0,0,0\r\n")
+        poll()
+        self.assertEqual(len(messages), previous_errors)
+
+        namespace["factory_reset"](widget)
+        transmit("193")
+        reader.get_power_data("101,163,144MHz,0,0,0,0\r\n")
+        poll()
+        transmit("194")
+        reader.get_power_data("101,162,144MHz,0,0,0,0,UNRECOGNIZED\r\n")
+        poll()
+        self.assertIn("outcome is unknown", messages[-1][1].lower())
+
+        namespace["factory_reset"](widget)
+        clock[0] += 5.0
+        poll()
+        self.assertIn("timed out", messages[-1][1].lower())
+        self.assertIsNone(namespace["claim_meter_command"]())
+
+        namespace["factory_reset"](widget)
+        transmit("193")
+        reader.get_power_data("101,163,144MHz,0,0,0,0\r\n")
+        poll()
+        clock[0] += 5.0
+        poll()
+        self.assertIn("outcome is unknown", messages[-1][1].lower())
+        self.assertIsNone(namespace["claim_meter_command"]())
+        namespace["factory_reset"](widget)
+        self.assertIn("still in progress", messages[-1][1].lower())
+        namespace["cmd_flag"] = 0
+        namespace["factory_reset"](widget)
+        button.winfo_exists.return_value = False
+        poll()
+        self.assertIsNone(namespace["meter_reset_owner"])
+        self.assertIsNone(namespace["claim_meter_command"]())
+
+        button.winfo_exists.return_value = True
+        namespace["factory_reset"](widget)
+        stale = root.after.call_args.args
+        self.assertTrue(namespace["cancel_factory_reset"]())
+        self.assertIsNone(namespace["claim_meter_command"]())
+        namespace["factory_reset"](widget)
+        current_owner = namespace["meter_reset_owner"]
+        stale[1](*stale[2:])
+        self.assertIs(namespace["meter_reset_owner"], current_owner)
+        self.assertTrue(namespace["cancel_factory_reset"]())
+
+        namespace["factory_reset"](widget)
+        transmit("193")
+        reader.get_power_data("101,163,144MHz,0,0,0,0\r\n")
+        poll()
+        inflight = namespace["claim_meter_command"]()
+        self.assertEqual(inflight[0], "194")
+        clock[0] += 5.0
+        poll()
+        self.assertIn("outcome is unknown", messages[-1][1].lower())
+        self.assertTrue(namespace["meter_command_inflight"])
+        self.assertIsNone(namespace["claim_meter_command"]())
+        namespace["finish_meter_command"](inflight, retry=True)
+        self.assertFalse(namespace["meter_command_inflight"])
+        self.assertIsNone(namespace["claim_meter_command"]())
+
     def test_unrecognized_meter_message_clears_previous_readings(self):
         self.namespace["myRig_meter_ID"] = "101"
         self.namespace["meter_data"] = ["101", "170", "144MHz", "10.0"]
@@ -386,6 +527,8 @@ class ProtocolGuiTests(unittest.TestCase):
             "legacy_meter_backup": legacy_meter_backup, "myRig_meter_ID": "101",
             "tkinter": types.SimpleNamespace(messagebox=self.messages),
             "time": time, "comms": True, "send_meter_cmd_flag": False,
+            "meter_command_lock": threading.Lock(), "meter_reset_owner": None,
+            "meter_command_inflight": False,
         }
 
     def test_protocol_mismatch_is_reported_once_and_unknown_is_not_legacy(self):
@@ -427,7 +570,7 @@ class ProtocolGuiTests(unittest.TestCase):
             for index in range(21):
                 self.monitor.feed(f"101,150,Band{index},72.1,-.02,.5,73.2,-.03,.6\r\n")
             self.monitor.feed("101,172,1,2,3,4,5,6,7,8,9,1,0,1,0,1,0\r\n")
-            finish(app, path, time.monotonic() + 1)
+            finish(app, path, time.monotonic() + 1, worker)
             self.assertTrue(Path(path).exists())
             self.messages.showinfo.assert_called_once()
             self.assertFalse(self.monitor.is_capturing())
@@ -441,10 +584,47 @@ class ProtocolGuiTests(unittest.TestCase):
         finish = self.load_method("App", "_poll_legacy_capture", self.namespace)
         with tempfile.TemporaryDirectory() as folder:
             path = str(Path(folder) / "legacy.json")
-            finish(app, path, time.monotonic() - 1)
+            finish(app, path, time.monotonic() - 1, worker)
             self.assertFalse(Path(path).exists())
             self.messages.showerror.assert_called_once()
             self.assertFalse(self.monitor.is_capturing())
+
+    def test_udp_capture_uses_udp_worker_and_saves_report(self):
+        self.namespace.update({"comms": None, "LEGACY_METER_LISTEN_PORT": 7940})
+        self.monitor.feed("101,170,144MHz,0\r\n")
+        worker = mock.Mock()
+        worker.is_alive.return_value = True
+        worker.legacy_sock = mock.Mock()
+        app = types.SimpleNamespace(master=self.master, udp_meter=worker,
+                                    protocol_started_at=time.monotonic() - 10)
+        self.messages.askyesno.return_value = True
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "legacy.json")
+            self.namespace["asksaveasfilename"] = mock.Mock(return_value=path)
+            begin = self.load_method("App", "backup_legacy_meter", self.namespace)
+            finish = self.load_method("App", "_poll_legacy_capture", self.namespace)
+            app._poll_legacy_capture = lambda *args: finish(app, *args)
+            begin(app)
+            worker.request_legacy_capture.assert_called_once_with(self.monitor.capture_token())
+            for index in range(21):
+                self.monitor.feed(f"101,150,Band{index},72.1,-.02,.5,73.2,-.03,.6\r\n")
+            self.monitor.feed("101,172,1,2,3,4,5,6,7,8,9,1,0,1,0,1,0\r\n")
+            finish(app, path, time.monotonic() + 1, worker)
+            self.assertTrue(Path(path).exists())
+            self.messages.showinfo.assert_called_once()
+            self.messages.showerror.assert_not_called()
+
+    def test_udp_capture_reports_unavailable_fixed_port(self):
+        self.namespace.update({"comms": None, "LEGACY_METER_LISTEN_PORT": 7940})
+        worker = mock.Mock()
+        worker.is_alive.return_value = True
+        worker.legacy_sock = None
+        worker.legacy_socket_error = "port in use"
+        app = types.SimpleNamespace(master=self.master, udp_meter=worker)
+        self.load_method("App", "backup_legacy_meter", self.namespace)(app)
+        self.assertIn("7940", self.messages.showerror.call_args.args[1])
+        self.assertIn("port in use", self.messages.showerror.call_args.args[1])
+        worker.request_legacy_capture.assert_not_called()
 
 
 class ConnectionOwnershipTests(unittest.TestCase):
@@ -453,7 +633,8 @@ class ConnectionOwnershipTests(unittest.TestCase):
         source = Calibration190Tests.app_path.read_text(encoding="utf-8")
         tree = ast.parse(source)
         nodes = [node for node in tree.body
-                 if (isinstance(node, ast.FunctionDef) and node.name == "open_udp_socket")
+                 if (isinstance(node, ast.FunctionDef) and node.name in
+                     ("open_udp_socket", "claim_meter_command", "discard_meter_command", "finish_meter_command"))
                  or (isinstance(node, ast.ClassDef)
                      and node.name in ("UDP_Meter", "UDP_Rotor", "Serial_RxTx"))]
         self.parser = mock.Mock()
@@ -463,7 +644,10 @@ class ConnectionOwnershipTests(unittest.TestCase):
             "myRig_meter_ID": "101",
             "Power_Data": lambda: self.parser, "comms": None, "ROTOR_ENABLE": 1,
             "IPADDR_OF_METER": "127.0.0.1", "IPADDR_OF_ROTOR": "127.0.0.1",
+            "LEGACY_METER_LISTEN_PORT": 0,
             "send_meter_cmd_flag": False, "send_rotor_cmd_flag": False,
+            "meter_command_lock": threading.Lock(), "meter_command_owner": None,
+            "meter_reset_owner": None, "meter_command_inflight": False,
             "rotor_busy": False, "rotor_data": [""] * 11, "rotor_action": ["", ""],
         }
         exec(compile(ast.Module(body=nodes, type_ignores=[]), "<connection workers>", "exec"),
@@ -542,6 +726,107 @@ class ConnectionOwnershipTests(unittest.TestCase):
         self.assertTrue(port.is_open)
         retry.stop()
         self.assertFalse(port.is_open)
+
+    def test_serial_failure_retries_only_unowned_command_without_replacing_newer_work(self):
+        serial = self.namespace["serial"]
+        port = mock.Mock()
+        port.is_open = True
+        self.namespace.update({"port_name": "mock", "comms": True, "cmd": "60",
+                               "cmd_data": "", "send_meter_cmd_flag": True})
+        worker = self.namespace["Serial_RxTx"](port)
+        port.write.side_effect = serial.SerialException("disconnected")
+        worker.ser_meter_cmd()
+        self.assertTrue(self.namespace["send_meter_cmd_flag"])
+        self.assertFalse(self.namespace["meter_command_inflight"])
+
+        def enqueue_newer(_request):
+            self.namespace.update({"cmd": "61", "send_meter_cmd_flag": True})
+            raise serial.SerialException("disconnected")
+
+        port.write.side_effect = enqueue_newer
+        worker.ser_meter_cmd()
+        self.assertEqual(self.namespace["cmd"], "61")
+        self.assertTrue(self.namespace["send_meter_cmd_flag"])
+
+        self.namespace.update({"cmd": "194", "meter_command_owner": object()})
+        port.write.side_effect = serial.SerialException("disconnected")
+        worker.ser_meter_cmd()
+        self.assertFalse(self.namespace["send_meter_cmd_flag"])
+        self.assertFalse(self.namespace["meter_command_inflight"])
+
+    def test_short_serial_write_is_reported_without_retry(self):
+        port = mock.Mock()
+        port.is_open = True
+        port.write.return_value = 1
+        self.namespace.update({"port_name": "mock", "comms": True, "cmd": "60",
+                               "cmd_data": "", "send_meter_cmd_flag": True})
+        worker = self.namespace["Serial_RxTx"](port)
+        with mock.patch("builtins.print") as log:
+            worker.ser_meter_cmd()
+        self.assertIn("short serial write", str(log.call_args_list).lower())
+        self.assertFalse(self.namespace["send_meter_cmd_flag"])
+        self.assertFalse(self.namespace["meter_command_inflight"])
+
+    def test_udp_failure_releases_claim(self):
+        self.namespace.update({"cmd": "194", "cmd_data": "", "send_meter_cmd_flag": True,
+                               "meter_command_owner": object(), "PORTNUM_OF_METER_SENDTO": 7941})
+        sock = mock.Mock()
+        sock.sendto.side_effect = OSError("network unavailable")
+        worker = self.namespace["UDP_Meter"].__new__(self.namespace["UDP_Meter"])
+        worker.sock = sock
+        worker.maintenance_commands = queue.Queue()
+        worker.UDP_Tx()
+        self.assertFalse(self.namespace["send_meter_cmd_flag"])
+        self.assertFalse(self.namespace["meter_command_inflight"])
+
+    def test_udp_capture_receives_legacy_fixed_port_reports(self):
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(2)
+        self.addCleanup(server.close)
+        self.namespace["PORTNUM_OF_METER_SENDTO"] = server.getsockname()[1]
+        monitor = self.namespace["meter_protocol_monitor"]
+        monitor.reset("101")
+        worker = self.namespace["UDP_Meter"]()
+        self.addCleanup(worker.sock.close)
+        self.addCleanup(worker.legacy_sock.close)
+        destination = ("127.0.0.1", worker.legacy_sock.getsockname()[1])
+        server.sendto(b"101,170,144MHz,0\r\n", destination)
+        worker.UDP_Rx_legacy()
+        self.assertTrue(monitor.begin_capture())
+        worker.request_legacy_capture(monitor.capture_token())
+        worker.UDP_Tx()
+        self.assertEqual(server.recvfrom(1024)[0], b"101,120,252,,\n")
+        for index in range(21):
+            server.sendto(f"101,150,Band{index},72.1,-.02,.5,73.2,-.03,.6\r\n".encode(), destination)
+        worker.UDP_Rx_legacy()
+        worker.UDP_Tx()
+        self.assertEqual(server.recvfrom(1024)[0], b"101,120,60,,\n")
+        server.sendto(b"101,172,1,2,3,4,5,6,7,8,9,1,0,1,0,1,0\r\n", destination)
+        worker.UDP_Rx_legacy()
+        report = monitor.capture_result()
+        self.assertEqual(len(report["calibration_rows"]), 21)
+        self.assertEqual(len(report["decoder_report"]), 15)
+
+    def test_udp_capture_send_failure_and_stale_commands_do_not_retry(self):
+        monitor = self.namespace["meter_protocol_monitor"]
+        monitor.reset("101")
+        monitor.feed("101,170,144MHz,0\r\n")
+        self.assertTrue(monitor.begin_capture())
+        worker = self.namespace["UDP_Meter"]()
+        self.addCleanup(worker.sock.close)
+        self.addCleanup(worker.legacy_sock.close)
+        worker.request_legacy_capture(monitor.capture_token())
+        worker.sock.close()
+        self.namespace["PORTNUM_OF_METER_SENDTO"] = 7941
+        worker.UDP_Tx()
+        worker.UDP_Tx()
+        with self.assertRaisesRegex(ValueError, "UDP command failed"):
+            monitor.capture_result()
+        monitor.end_capture()
+        self.assertTrue(monitor.begin_capture())
+        worker.UDP_Tx()
+        self.assertIsNone(monitor.capture_result())
 
     def test_capture_commands_are_not_replayed_after_failure_or_new_capture(self):
         serial = self.namespace["serial"]
@@ -800,7 +1085,8 @@ class WindowPositionTests(unittest.TestCase):
                                      quit=lambda: events.append("quit"))
         instance = types.SimpleNamespace(master=root, last_window_position=[0, 0],
                                          serial_rx=None, udp_meter=None, udp_rotor=None)
-        namespace = {"save_window_position": lambda *_: events.append("save")}
+        namespace = {"save_window_position": lambda *_: events.append("save"),
+                     "cancel_factory_reset": lambda: False}
         exec(compile(ast.Module(body=[close], type_ignores=[]), "<app close>", "exec"), namespace)
         namespace["exit_protocol"](instance)
         self.assertEqual(events, ["save", "destroy", "quit"])

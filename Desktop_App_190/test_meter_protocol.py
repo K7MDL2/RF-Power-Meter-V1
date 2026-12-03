@@ -77,6 +77,13 @@ class MeterProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "buffer"):
             self.monitor.capture_result()
 
+    def test_device_calibration_error_fails_capture(self):
+        self.monitor.feed("101,170,144MHz,0\r\n")
+        self.assertTrue(self.monitor.begin_capture())
+        self.monitor.feed("101,150,ERROR,12\r\n")
+        with self.assertRaisesRegex(ValueError, "rejected calibration table row 12"):
+            self.monitor.capture_result()
+
 
 if __name__ == "__main__":
     unittest.main()

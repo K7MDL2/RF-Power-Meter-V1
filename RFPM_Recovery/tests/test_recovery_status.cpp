@@ -10,9 +10,9 @@ int main() {
     const char request[] = "RFPM_RECOVERY_V1,0123456789abcdef";
     char output[128];
     const State states[] = {State::Unavailable, State::Blank, State::Unprovisioned, State::Pending,
-                            State::Error, State::InvalidImage, State::Ready};
+                            State::Error, State::InvalidImage, State::Ready, State::RecoveryRequired};
     const char *names[] = {"UNAVAILABLE", "BLANK", "UNPROVISIONED", "PENDING",
-                           "ERROR", "INVALID_IMAGE", "READY"};
+                           "ERROR", "INVALID_IMAGE", "READY", "RECOVERY_REQUIRED"};
     for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
         assert(response(request, sizeof(request) - 1, "meter-v1", mac, states[i],
                         output, sizeof output));

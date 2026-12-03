@@ -5,11 +5,24 @@
 #include <stdio.h>
 #include <string.h>
 
+template <typename Inhibit>
+class MeterFileSnapshot;
+
 namespace MeterSnapshot {
 constexpr char prefix[] = "RFPM_METER_V1,";
 constexpr size_t nonce_size = 16;
 constexpr size_t chunk_size = 64;
 constexpr uint32_t timeout_ms = 15000;
+
+template <typename Capture>
+struct Layout {
+    static const char *name() { return "meter-v1"; }
+};
+
+template <typename Inhibit>
+struct Layout<MeterFileSnapshot<Inhibit>> {
+    static const char *name() { return "meter-file-v1"; }
+};
 
 inline uint32_t crc32(const char *data, size_t length) {
     uint32_t crc = 0xffffffffu;
@@ -24,7 +37,9 @@ inline uint32_t crc32(const char *data, size_t length) {
 template <typename Capture, typename Address>
 class Session {
 public:
-    explicit Session(Capture &capture) : capture_(capture), active_(false), port_(0), last_ms_(0) {
+    explicit Session(Capture &capture, const char *session_prefix = prefix)
+        : capture_(capture), prefix_(session_prefix ? session_prefix : prefix),
+          prefix_size_(strlen(prefix_)), active_(false), port_(0), last_ms_(0) {
         nonce_[0] = '\0';
     }
 
@@ -36,22 +51,21 @@ public:
     bool handle(const char *request, size_t length, const Address &address, uint16_t port,
                 uint32_t now, size_t eeprom_size, const uint8_t mac[6], const char *firmware,
                 char *output, size_t capacity) {
-        const size_t prefix_size = sizeof(prefix) - 1;
-        if (length < prefix_size || memcmp(request, prefix, prefix_size) != 0) return false;
+        if (length < prefix_size_ || memcmp(request, prefix_, prefix_size_) != 0) return false;
         output[0] = '\0';
         if (active_ && static_cast<uint32_t>(now - last_ms_) >= timeout_ms) {
             capture_.cancel();
             active_ = false;
         }
         if (strlen(request) != length) {
-            reply(output, capacity, "RFPM_METER_V1,ERROR");
+            format_error(output, capacity);
             return true;
         }
 
-        const char *command = request + prefix_size;
+        const char *command = request + prefix_size_;
         const char *separator = strchr(command, ',');
         if (!separator || !valid_nonce(separator + 1)) {
-            reply(output, capacity, "RFPM_METER_V1,ERROR");
+            format_error(output, capacity);
             return true;
         }
         const char *nonce = separator + 1;
@@ -61,7 +75,7 @@ public:
         const bool get = command_size == 3 && memcmp(command, "GET", 3) == 0;
         const bool close = command_size == 5 && memcmp(command, "CLOSE", 5) == 0;
         if ((!start && !get && !close) || ((start || close) && *argument != '\0')) {
-            reply(output, capacity, "RFPM_METER_V1,ERROR");
+            format_error(output, capacity);
             return true;
         }
 
@@ -143,19 +157,25 @@ private:
         if (suffix != 9 || static_cast<size_t>(suffix) >= capacity - count) output[0] = '\0';
     }
 
-    static void format_status(char *output, size_t capacity, const char *nonce, const char *status) {
+    void format_error(char *output, size_t capacity) const {
         char message[64];
-        snprintf(message, sizeof(message), "RFPM_METER_V1,%.*s,%s",
-                 static_cast<int>(nonce_size), nonce, status);
+        snprintf(message, sizeof(message), "%sERROR", prefix_);
+        reply(output, capacity, message);
+    }
+
+    void format_status(char *output, size_t capacity, const char *nonce, const char *status) const {
+        char message[80];
+        snprintf(message, sizeof(message), "%s%.*s,%s",
+                 prefix_, static_cast<int>(nonce_size), nonce, status);
         reply(output, capacity, message);
     }
 
     void format_chunk(char *output, size_t capacity, const char *nonce, size_t offset,
-                      const uint8_t mac[6], const char *firmware) {
-        char message[240];
+                      const uint8_t mac[6], const char *firmware) const {
+        char message[256];
         const int count = snprintf(message, sizeof(message),
-            "RFPM_METER_V1,%.*s,DATA,meter-v1,%s,%02x%02x%02x%02x%02x%02x,%lu,%lu,",
-            static_cast<int>(nonce_size), nonce, firmware,
+            "%s%.*s,DATA,%s,%s,%02x%02x%02x%02x%02x%02x,%lu,%lu,",
+            prefix_, static_cast<int>(nonce_size), nonce, Layout<Capture>::name(), firmware,
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
             static_cast<unsigned long>(capture_.size()), static_cast<unsigned long>(offset));
         if (count < 0 || static_cast<size_t>(count) >= sizeof(message)) {
@@ -179,6 +199,8 @@ private:
     }
 
     Capture &capture_;
+    const char *prefix_;
+    size_t prefix_size_;
     bool active_;
     Address address_;
     uint16_t port_;

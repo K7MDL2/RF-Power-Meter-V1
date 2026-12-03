@@ -10,18 +10,48 @@
 #include "RF_Wattmeter_Teensy41_PCB_V1.h"
 #include "Watchdog_t4.h"  // https://github.com/tonton81/WDT_T4 for internal watchdog
 #include <RFPM_EEPROMCapture.h>
+#if defined(RFPM_METER_FILE_CONFIG) && defined(RFPM_METER_RECOVERY_INTERLOCK)
+#error "Choose either file configuration or the experimental EEPROM interlock"
+#endif
+#if defined(RFPM_METER_UDP_MIGRATION) && !defined(RFPM_METER_FILE_CONFIG)
+#error "UDP migration requires experimental file configuration"
+#endif
+#if defined(RFPM_METER_UDP_RESTORE) && !defined(RFPM_METER_FILE_CONFIG)
+#error "UDP restore requires experimental file configuration"
+#endif
+#if (defined(RFPM_METER_UDP_MIGRATION) || defined(RFPM_METER_UDP_RESTORE)) && !defined(ENET)
+#error "UDP maintenance requires Ethernet support"
+#endif
 #ifdef RFPM_METER_RECOVERY_INTERLOCK
 #include <LittleFS.h>
 #include <RFPM_Recovery.h>
 #include <RFPM_RecoveryStorage.h>
 #include <RFPM_RestoreValidation.h>
 #include <RFPM_RecoveryStatus.h>
+#include <util/atomic.h>
+#endif
+#ifdef RFPM_METER_FILE_CONFIG
+#include <LittleFS.h>
+#include <new>
+#include <RFPM_ConfigStore.h>
+#include <RFPM_ConfigMigration.h>
+#include <RFPM_MeterFileConfig.h>
+#include <RFPM_MeterRuntimeConfig.h>
+#include <RFPM_RecoveryStorage.h>
+#include <RFPM_RestoreValidation.h>
+#include <RFPM_RecoveryStatus.h>
+#include <RFPM_MaintenanceReboot.h>
+#include <util/atomic.h>
+#ifdef ENET
+#include "MeterFileSnapshot.h"
+#include "MeterMaintenance.h"
+#endif
 #endif
 #ifdef ENET
 #include "MeterSnapshot.h"
 #endif
 
-#if defined(ENET) || defined(RFPM_METER_RECOVERY_INTERLOCK)
+#if defined(ENET) || defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
 static constexpr bool meter_snapshot_layout_supported =
     CAL_TBL_ARR_OFFSET == 64 && NUM_SETS == 21 && sizeof(Band_Cal) == 40 &&
     sizeof(float) == 4 && sizeof(Band_Cal_Table[0].BandName) == 12 &&
@@ -34,10 +64,13 @@ static constexpr bool meter_snapshot_layout_supported =
     offsetof(Band_Cal, band_C_output_pattern) == 39;
 #endif
 
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
-static RFPM_RecoveryStorage meter_recovery_storage;
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
+#ifdef RFPM_METER_FILE_CONFIG
+static volatile bool meter_config_ready = false;
+#else
 // Future restore code must clear this atomically and inhibit outputs before journal writes.
 static volatile bool meter_recovery_ready = false;
+#endif
 static RFPM_RecoveryStatus::State meter_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
 
 void meter_force_outputs_off()
@@ -66,6 +99,146 @@ void meter_force_outputs_off()
     digitalWriteFast(BAND_DEC_C_0, HIGH);
     digitalWriteFast(BAND_DEC_C_1, HIGH);
     digitalWriteFast(BAND_DEC_C_2, HIGH);
+}
+
+void meter_inhibit_outputs()
+{
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+#ifdef RFPM_METER_FILE_CONFIG
+        meter_config_ready = false;
+#else
+        meter_recovery_ready = false;
+#endif
+        ptt_seq_timer.end();
+        ptt_seq_phase = 0;
+        ptt_followup_pending = 0;
+        meter_force_outputs_off();
+    }
+}
+#endif
+
+#ifdef RFPM_METER_FILE_CONFIG
+static RFPM_ConfigStorage meter_config_storage;
+alignas(RFPM_MeterFileConfig) static uint8_t meter_file_config_storage[sizeof(RFPM_MeterFileConfig)];
+static RFPM_MeterFileConfig *meter_file_config = nullptr;
+static RFPM_MeterRuntimeConfig meter_config;
+
+void meter_reboot()
+{
+    meter_inhibit_outputs();
+    delay(20);
+    SCB_AIRCR = 0x05FA0004;
+    while (1) {}
+}
+
+bool meter_file_image_valid(const uint8_t *image, size_t size)
+{
+    return meter_snapshot_layout_supported &&
+           RFPM_RestoreValidation::meter_v1(image, size).issue ==
+               RFPM_RestoreValidation::Issue::None;
+}
+
+bool meter_refresh_runtime_config()
+{
+    if (!meter_file_config ||
+        meter_config.load_from(*meter_file_config, EEPROM) !=
+            RFPM_MeterFileConfig::RuntimeImageResult::Ready) {
+        meter_inhibit_outputs();
+        meter_config.clear();
+        meter_recovery_status = RFPM_RecoveryStatus::State::Error;
+        DBG_Serial.println(">ERROR - Failed to load EEPROM operating state; outputs inhibited");
+        return false;
+    }
+    return true;
+}
+
+template <typename Encode>
+bool meter_file_save_encoded(Encode encode)
+{
+    if (!meter_file_config || !meter_config_ready) return false;
+    const auto result = meter_file_config->save_encoded(
+        encode, []() {
+            meter_inhibit_outputs();
+            return true;
+        });
+    switch (result) {
+        case RFPM_MeterFileConfig::SaveResult::Unchanged:
+            return true;
+        case RFPM_MeterFileConfig::SaveResult::SavedNeedsReboot:
+            meter_recovery_status = RFPM_RecoveryStatus::State::Pending;
+            DBG_Serial.println(">Configuration saved to file; rebooting");
+            meter_reboot();
+            return true;
+        case RFPM_MeterFileConfig::SaveResult::InvalidCandidate:
+        case RFPM_MeterFileConfig::SaveResult::SerializationFailed:
+            DBG_Serial.println(">ERROR - Configuration save rejected; file unchanged");
+            return false;
+        default:
+            meter_inhibit_outputs();
+            meter_config.clear();
+            meter_recovery_status = RFPM_RecoveryStatus::State::Error;
+            DBG_Serial.println(">ERROR - Configuration save failed; outputs inhibited until reboot");
+            return false;
+    }
+}
+
+void meter_initialize_file_config()
+{
+    meter_inhibit_outputs();
+    meter_config.clear();
+    meter_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
+    if (!meter_snapshot_layout_supported) {
+        meter_recovery_status = RFPM_RecoveryStatus::State::Error;
+        DBG_Serial.println(">ERROR - Unsupported meter configuration layout; outputs inhibited");
+        return;
+    }
+    const auto mount = meter_config_storage.mount();
+    if (mount == RFPM_ConfigStorage::MountResult::Blank) {
+        meter_recovery_status = RFPM_RecoveryStatus::State::Blank;
+    } else if (mount == RFPM_ConfigStorage::MountResult::Mounted &&
+               meter_config_storage.filesystem()) {
+        if (!meter_file_config)
+            meter_file_config = new (meter_file_config_storage)
+                RFPM_MeterFileConfig(*meter_config_storage.filesystem());
+        switch (meter_file_config->load()) {
+            case RFPM_MeterFileConfig::LoadStatus::Ready:
+                if (meter_config.load_from(*meter_file_config, EEPROM) ==
+                    RFPM_MeterFileConfig::RuntimeImageResult::Ready) {
+                    meter_config_ready = true;
+                    meter_recovery_status = RFPM_RecoveryStatus::State::Ready;
+                } else {
+                    meter_recovery_status = RFPM_RecoveryStatus::State::InvalidImage;
+                }
+                break;
+            case RFPM_MeterFileConfig::LoadStatus::Missing:
+                meter_recovery_status = RFPM_RecoveryStatus::State::Unprovisioned;
+                break;
+            case RFPM_MeterFileConfig::LoadStatus::Interrupted:
+                meter_recovery_status = RFPM_RecoveryStatus::State::RecoveryRequired;
+                break;
+            case RFPM_MeterFileConfig::LoadStatus::Invalid:
+                meter_recovery_status = RFPM_RecoveryStatus::State::InvalidImage;
+                break;
+            case RFPM_MeterFileConfig::LoadStatus::StorageError:
+                meter_recovery_status = RFPM_RecoveryStatus::State::Error;
+                break;
+        }
+    }
+    if (meter_config_ready)
+        DBG_Serial.println(">File configuration loaded");
+    else
+        DBG_Serial.println(">ERROR - File configuration unavailable; outputs inhibited and recovery Ethernet enabled");
+}
+#endif
+
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+static RFPM_RecoveryStorage meter_recovery_storage;
+
+void meter_eeprom_write_rejected()
+{
+    meter_inhibit_outputs();
+    meter_recovery_status = RFPM_RecoveryStatus::State::Error;
+    DBG_Serial.println(">ERROR - EEPROM write blocked by recovery; outputs inhibited");
 }
 
 bool meter_recovery_image_valid()
@@ -98,11 +271,18 @@ void meter_initialize_recovery()
             case RFPM_Recovery::State::Error:
                 meter_recovery_status = RFPM_RecoveryStatus::State::Error;
                 break;
-            case RFPM_Recovery::State::Ready:
+            case RFPM_Recovery::State::Ready: {
+                const auto binding = journal.ready_binding();
+                if (binding != RFPM_Recovery::ReadyBinding::Absent) {
+                    meter_recovery_status = binding == RFPM_Recovery::ReadyBinding::Present ?
+                        RFPM_RecoveryStatus::State::RecoveryRequired : RFPM_RecoveryStatus::State::Error;
+                    break;
+                }
                 meter_recovery_ready = meter_recovery_image_valid();
                 meter_recovery_status = meter_recovery_ready ? RFPM_RecoveryStatus::State::Ready :
                                                                RFPM_RecoveryStatus::State::InvalidImage;
                 break;
+            }
         }
     }
     if (!meter_recovery_ready)
@@ -112,10 +292,25 @@ void meter_initialize_recovery()
 
 bool meter_output_allowed()
 {
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_FILE_CONFIG)
+    return meter_config_ready;
+#elif defined(RFPM_METER_RECOVERY_INTERLOCK)
     return meter_recovery_ready;
 #else
     return true;
+#endif
+}
+
+#ifndef RFPM_METER_FILE_CONFIG
+static EEPROMClass &meter_config = EEPROM;
+#endif
+
+bool meter_enet_enabled()
+{
+#ifdef RFPM_METER_FILE_CONFIG
+    return !meter_output_allowed() || meter_config.read(ENET_ENABLE) != 0;
+#else
+    return meter_config.read(ENET_ENABLE) != 0;
 #endif
 }
 
@@ -124,10 +319,92 @@ static_assert(E2END + 1 >= METER_EEPROM_IMAGE_SIZE, "Wattmeter snapshot exceeds 
 using MeterEEPROMCapture = RFPM_EEPROMCapture<METER_EEPROM_IMAGE_SIZE, 1>;
 static MeterEEPROMCapture meter_eeprom_capture;
 // All EEPROM writes must use this wrapper so an in-progress capture is invalidated.
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+static_assert(E2END + 1 == 4284, "Full recovery capture requires Teensy 4.1 EEPROM");
+using MeterFullEEPROMCapture = RFPM_FullEEPROMCapture<4284, 128>;
+static MeterFullEEPROMCapture meter_full_capture;
+static RFPM_EEPROMWriteRevision meter_eeprom_revision;
+static RFPM_EEPROMWriteGate meter_eeprom_gate;
+using MeterFullEEPROMObservers = RFPM_EEPROMWriteObservers<MeterFullEEPROMCapture, RFPM_EEPROMWriteRevision>;
+static MeterFullEEPROMObservers meter_full_observers(meter_full_capture, meter_eeprom_revision);
+using MeterEEPROMObservers = RFPM_EEPROMWriteObservers<MeterEEPROMCapture, MeterFullEEPROMObservers>;
+static MeterEEPROMObservers meter_eeprom_observers(meter_eeprom_capture, meter_full_observers);
+static RFPM_TrackedEEPROM<EEPROMClass, MeterEEPROMObservers>
+    meter_eeprom(EEPROM, meter_eeprom_observers);
+#else
 static RFPM_TrackedEEPROM<EEPROMClass, MeterEEPROMCapture>
     meter_eeprom(EEPROM, meter_eeprom_capture);
+#endif
+
+bool meter_update_setting(int address, uint8_t value)
+{
+#if defined(RFPM_METER_FILE_CONFIG)
+    return meter_file_save_encoded([address, value](RFPM_MeterImageWriter &writer) {
+        writer.update(address, value);
+        return true;
+    });
+#elif defined(RFPM_METER_RECOVERY_INTERLOCK)
+    if (!meter_eeprom_gate.write([address, value]() {
+        meter_eeprom.update(address, value);
+        return true;
+    })) {
+        meter_eeprom_write_rejected();
+        return false;
+    }
+    return meter_output_allowed();
+#else
+    meter_eeprom.update(address, value);
+    return true;
+#endif
+}
+
 #ifdef ENET
+#ifdef RFPM_METER_FILE_CONFIG
+static bool meter_file_snapshot_inhibit()
+{
+    meter_inhibit_outputs();
+    meter_config.clear();
+    meter_recovery_status = RFPM_RecoveryStatus::State::Error;
+    return true;
+}
+using MeterFileSnapshotAdapter = MeterFileSnapshot<bool (*)()>;
+alignas(MeterFileSnapshotAdapter) static uint8_t meter_file_snapshot_storage[sizeof(MeterFileSnapshotAdapter)];
+static MeterFileSnapshotAdapter *meter_file_snapshot = nullptr;
+alignas(MeterSnapshot::Session<MeterFileSnapshotAdapter, IPAddress>)
+    static uint8_t meter_snapshot_storage[sizeof(MeterSnapshot::Session<MeterFileSnapshotAdapter, IPAddress>)];
+static MeterSnapshot::Session<MeterFileSnapshotAdapter, IPAddress> *meter_snapshot = nullptr;
+static MeterSnapshot::Session<MeterEEPROMCapture, IPAddress>
+    meter_legacy_snapshot(meter_eeprom_capture, "RFPM_METER_LEGACY_V1,");
+#if defined(RFPM_METER_UDP_MIGRATION) || defined(RFPM_METER_UDP_RESTORE)
+static RFPM_MaintenanceReboot meter_maintenance_reboot;
+static IPAddress meter_maintenance_peer;
+static uint16_t meter_maintenance_port = 0;
+
+void enet_service_maintenance_reboot()
+{
+    if (meter_maintenance_reboot.due(millis())) meter_reboot();
+}
+
+void enet_schedule_maintenance_reboot(IPAddress peer, uint16_t port,
+                                      const char *request, size_t length)
+{
+    meter_maintenance_peer = peer;
+    meter_maintenance_port = port;
+    if (!meter_maintenance_reboot.begin(request, length, millis())) {
+        DBG_Serial.println(">ERROR - Invalid maintenance reboot nonce");
+        meter_reboot();
+    }
+}
+#endif
+#ifdef RFPM_METER_UDP_RESTORE
+static MeterHistory::Session<IPAddress> meter_history_session;
+static MeterFileRestore::Session<IPAddress> meter_restore_session;
+#endif
+static uint32_t enet_start_time = 0;
+static bool enet_recovery_static_tried = false;
+#else
 static MeterSnapshot::Session<MeterEEPROMCapture, IPAddress> meter_snapshot(meter_eeprom_capture);
+#endif
 static uint8_t meter_snapshot_mac[6];
 #endif
 /*
@@ -257,8 +534,8 @@ static uint8_t meter_snapshot_mac[6];
 void(* resetFunc) (void) = 0; //declare reset function @ address 0
 
 #define RESET_EEPROM 0    // Set this to 1 to force a EEPROM reset on program startup - erases stored calibration
-#if defined(RFPM_METER_RECOVERY_INTERLOCK) && RESET_EEPROM
-#error "Automatic EEPROM reset is incompatible with the recovery interlock"
+#if (defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)) && RESET_EEPROM
+#error "Automatic EEPROM reset is incompatible with the recovery interlock or file configuration"
 #endif
 
 // #define SerialUSB1 SerialUSB1  // assign as needed for your CPU type. 
@@ -268,7 +545,7 @@ WDT_T4<WDT1> wdt;   // internal watchdog functionality.
 
 void setup(void) 
 { 
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
   // Preload Teensy output latches before changing the optocoupler pins to OUTPUT.
   meter_force_outputs_off();
 #endif
@@ -379,7 +656,17 @@ void setup(void)
 #endif
   RFWM_Serial.begin(115200); // For debug or data output
   RFWM_Serial.println(" ");   // Clear our output text from CPU init text
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#ifdef RFPM_METER_FILE_CONFIG
+  meter_initialize_file_config();
+#ifdef ENET
+  if (meter_file_config && !meter_file_snapshot) {
+      meter_file_snapshot = new (meter_file_snapshot_storage)
+          MeterFileSnapshotAdapter(*meter_file_config, meter_file_snapshot_inhibit);
+      meter_snapshot = new (meter_snapshot_storage)
+          MeterSnapshot::Session<MeterFileSnapshotAdapter, IPAddress>(*meter_file_snapshot);
+  }
+#endif
+#elif defined(RFPM_METER_RECOVERY_INTERLOCK)
   meter_initialize_recovery();
 #endif
 
@@ -538,7 +825,7 @@ void setup(void)
 #endif
 
 #ifdef ENET
-  if (EEPROM.read(ENET_ENABLE))
+  if (meter_enet_enabled())
   { 
       enet_start();   // non-blocking: DHCP completes in the background, detected by the main loop poll
       DBG_Serial.println(">Ethernet System Startup");
@@ -565,22 +852,23 @@ void setup(void)
   
   write_Cal_Table_from_Default();  // Copy default values into memory in case EEPROM not yet initialized
       /*   initialize EEPROM storage if not done before - will overwrite default memory table values from EEPROM if EEPROM was written to before */    
-  if (meter_output_allowed() && EEPROM.read(0) == 'G')
+  if (meter_output_allowed() && meter_config.read(0) == 'G')
   {
     DBG_Serial.println(">EEPROM Data is Valid");
     EEPROM_Init_Read();
     //get_config_EEPROM();  // set last used values for CouplerSetNum (Band) and op_mode if there is data in the EEPROM
   }
  
-  if (meter_output_allowed() && (EEPROM.read(0) != 'G' || RESET_EEPROM == 1))
+  if (meter_output_allowed() && (meter_config.read(0) != 'G' || RESET_EEPROM == 1))
   {    // Test if EEPROM has been initialized with table data yet
     DBG_Serial.println(">Write EEPROM");
     write_Cal_Table_from_Default();  // Copy default values into memory
-    EEPROM_Init_Write(); // Copy memory into EEPROM if EEPROM is not initialized yet. Byte 0 will get marked with a 'G'
-    EE_Save_State();   // use default values to populate state storage area in EEPROM (first 16 bytes reserved for state variables)
-    toggle_ser_data_output(1);   // force set data output on
-    // Read EEPROM
-    EEPROM_Init_Read();  // read stored state cal data from EEPROM into memory
+    if (EEPROM_Init_Write() && EE_Save_State())
+    {
+        toggle_ser_data_output(1);   // force set data output on
+        if (meter_output_allowed())
+            EEPROM_Init_Read();  // read stored state cal data from EEPROM into memory
+    }
   }  // end initilization write calls  
 
   Cal_Table();   // Load current Band values from Table
@@ -688,7 +976,7 @@ void loop()
         ret1 = OTRSP_Process();  
         if (ret1)   // True if we got a valid AUX or BAND command
         { 
-            if (!EEPROM.read(DIS_OTRSP_BAND_CHANGE))
+            if (!meter_config.read(DIS_OTRSP_BAND_CHANGE))
             {
                 // If 1 then Disable is active.   Default is 0, change bands with AUX1 changes.
                 Button_B = YES;  // Process any N1MM Aux port commands on UART                  
@@ -703,7 +991,10 @@ void loop()
     #endif // OTRSP   
 
 #ifdef ENET     // remove this code if no ethernet usage intended
-    if (EEPROM.read(ENET_ENABLE))   // only process enet if enabled.
+#if defined(RFPM_METER_FILE_CONFIG) && (defined(RFPM_METER_UDP_MIGRATION) || defined(RFPM_METER_UDP_RESTORE))
+    enet_service_maintenance_reboot();
+#endif
+    if (meter_enet_enabled())   // only process enet if enabled (or recovery mode requires it).
     {
         if (!enet_ready)
             if ((millis() - enet_poll_time) > 1000)
@@ -725,13 +1016,38 @@ void loop()
                           else
                               DBG_Serial.println(">Ethernet UDP listen failed; will retry.");
                       }
+#ifdef RFPM_METER_FILE_CONFIG
+                      else if (!meter_output_allowed() && !enet_recovery_static_tried &&
+                               Ethernet.linkStatus() == LinkON &&
+                               (uint32_t)(millis() - enet_start_time) >= 10000)
+                      {
+                          enet_recovery_static_tried = true;
+                          IPAddress fallback_ip(DEF_NET_IP_ADR1, DEF_NET_IP_ADR2, DEF_SUBNET_IP_ADR1, DEF_MY_IP_ADR0);
+                          Ethernet.begin(meter_snapshot_mac, fallback_ip);
+                          char dbg_buf[64];
+                          snprintf(dbg_buf, sizeof(dbg_buf), ">Ethernet recovery fallback address = %u.%u.%u.%u",
+                                   fallback_ip[0], fallback_ip[1], fallback_ip[2], fallback_ip[3]);
+                          DBG_Serial.println(dbg_buf);
+                          if (Udp.begin(localPort))
+                              enet_ready = 1;
+                          else
+                              DBG_Serial.println(">Ethernet recovery UDP listen failed; will retry.");
+                      }
+#endif
                   }
                 }
         enet_read();
         if (rx_count!=0)
           get_remote_cmd();       // scan buffer for command strings
+#ifdef RFPM_METER_FILE_CONFIG
+        if (!meter_output_allowed() &&
+            (meter_recovery_status == RFPM_RecoveryStatus::State::Blank ||
+             meter_recovery_status == RFPM_RecoveryStatus::State::Unprovisioned))
+            meter_legacy_snapshot.step([](size_t address) { return EEPROM.read(address); });
+#else
         if (meter_output_allowed())
             meter_snapshot.step([](size_t address) { return EEPROM.read(address); });
+#endif
     }
 #endif
     
@@ -1163,7 +1479,7 @@ void PTT_IN_handler(uint8_t pin_state)   // Normally called from ISR or OTRSP PT
     uint8_t polarity ;
     uint8_t PTT_IN_state_prev = PTT_IN_state;   // used below to timestamp real TX/RX transitions for the SWR edge-glitch guard
 
-    polarity = EEPROM.read(PTT_IN_POLARITY);
+    polarity = meter_config.read(PTT_IN_POLARITY);
     DBG_Serial.print(">Input PTT Polarity is ");
     if (polarity)
         DBG_Serial.println("HIGH");
@@ -1326,8 +1642,8 @@ void PTT_reevaluate(void)   // loop context: refresh polarity caches and apply t
 #ifdef RFPM_METER_RECOVERY_INTERLOCK
     if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
 #endif
-    uint8_t in_pol = EEPROM.read(PTT_IN_POLARITY) ? 1 : 0;     // normalize so the ISR can compare with a 0/1 pin level
-    uint8_t out_pol = EEPROM.read(PTT_OUT_POLARITY) ? 1 : 0;
+    uint8_t in_pol = meter_config.read(PTT_IN_POLARITY) ? 1 : 0;     // normalize so the ISR can compare with a 0/1 pin level
+    uint8_t out_pol = meter_config.read(PTT_OUT_POLARITY) ? 1 : 0;
     noInterrupts();
     ptt_in_polarity_cached = in_pol;
     ptt_out_polarity_cached = out_pol;
@@ -1631,11 +1947,13 @@ void FactoryRst1_pop_Callback(void *ptr)
 
 void FactoryRst2_pop_Callback(void *ptr)
 {
-    if (Reset_Flag == 1) 
-        reset_EEPROM();
-        delay(1000);
-        toConfig_pop_Callback(0);
-        update_Nextion(1);
+    if (Reset_Flag == 1 && !reset_EEPROM()) {
+        Reset_Flag = 0;
+        return;
+    }
+    delay(1000);
+    toConfig_pop_Callback(0);
+    update_Nextion(1);
     Reset_Flag = 0;
 }
 
@@ -2280,34 +2598,53 @@ void OLED(void)
 *******************************************************************************/
 uint16_t serial_usb_read(void)
 {
-     rx_count = 0;
-     int count = 0;
-     int i=0;  
-     /* Check for input data from host. */
-     count = RFWM_Serial.available();
-     rx_buffer[0] = _NULL;
-     if (count > 0)
-     {
-          while (i < count)
-          {
-              rx_buffer[i++] = RFWM_Serial.read();
-              rx_buffer[i] = '\0';
-          }
-          rx_count = i;   
-          DBG_Serial.print(">RX Count = ");       
-          DBG_Serial.println(rx_count);
-          DBG_Serial.print(">RX Buffer = ");       
-          DBG_Serial.println((char *) rx_buffer);
-          
-          // initially p1 = p2.  parser will move p1 up to p2 and when they are equal, buffer is empty, parser will reset p1 and p2 back to start of sData         
-          memcpy(pSdata2, rx_buffer, rx_count+1);   // append the new buffer data to current end marked by pointer 2        
-          pSdata2 += rx_count;                      // Update the end pointer position. The function processing chars will update the p1 and p2 pointer             
-          rx_count = pSdata2 - pSdata1;             // update count for total unread chars. 
-          DBG_Serial.print(">RX Count after adding to buffer ring = "); 
-          //DBG_Serial.println(rx_count);  
-     }
-     rx_buffer[0] = '\0';
-     return rx_count;
+    static uint8_t command[Serial_USB_BUFFER_SIZE];
+    static size_t length = 0;
+    static bool discarding = false, ready = false, waiting_logged = false;
+    rx_count = 0;
+
+    int available = RFWM_Serial.available();
+    for (size_t read_count = 0; !ready && available > 0 &&
+                                read_count < Serial_USB_BUFFER_SIZE; ++read_count, --available)
+    {
+        const int value = RFWM_Serial.read();
+        if (value < 0) {
+            DBG_Serial.println(">USB command read failed; discarding through newline");
+            length = 0;
+            discarding = true;
+            break;
+        }
+        const uint8_t byte = static_cast<uint8_t>(value);
+        if (discarding) {
+            if (byte == '\n') discarding = false;
+            continue;
+        }
+        if ((byte < 0x20 && byte != '\r' && byte != '\n') || byte > 0x7e ||
+            length == sizeof(command) - 1) {
+            DBG_Serial.println(">USB command invalid or too long; discarded");
+            length = 0;
+            discarding = byte != '\n';
+            continue;
+        }
+        command[length++] = byte;
+        if (byte == '\n') ready = true;
+    }
+
+    if (ready && pSdata1 != pSdata2) {
+        if (!waiting_logged) DBG_Serial.println(">USB command waiting for network command buffer");
+        waiting_logged = true;
+        return 0;
+    }
+    if (ready) {
+        pSdata1 = pSdata2 = sdata;
+        memcpy(sdata, command, length);
+        pSdata2 += length;
+        *pSdata2 = '\0';
+        rx_count = static_cast<uint8_t>(length);
+        length = 0;
+        ready = waiting_logged = false;
+    }
+    return rx_count;
 }
 
 /*
@@ -2644,14 +2981,17 @@ void get_remote_cmd()
                             print_Cmd_Progress(1);   // Use when there is a start and stop with delay the remote needs to know about
                         }
                         if (cmd1 == 194) {     // Set Reset EEPROM flag.  Will repopulate after CPU reset
-                            if (Reset_Flag == 1) 
-                                reset_EEPROM();
+                            if (Reset_Flag == 1 && !reset_EEPROM()) {
+                                Reset_Flag = 0;
+                                print_Cmd_Progress(0, true);
+                                return;
+                            }
                             Reset_Flag = 0;   
                             print_Cmd_Progress(0);
                         }
                         if (cmd1 == 195) {    // Save to EEPROM - Usually following cal changes from Remote meter app that are not committed yet                          
                             Cal_Table_write();
-                            EEPROM_Init_Write();    // save to eeprom on changes.  
+                            if (!EEPROM_Init_Write()) return;    // save to eeprom on changes
                             EEPROM_Init_Read();     // load the values into memory to check them
                             Cal_Table();  // read back to be sure it save correctly                          
                            // Probably use a sw wd to do a software remote reset for PSoC5.
@@ -2662,7 +3002,7 @@ void get_remote_cmd()
                             int index;
                             index = cmd1 - 100;
                             Band_Cal_Table[index].Cpl_Fwd = cmd2;       // cmd2 is second byte in 2 byte payload.                              
-                            EEPROM_Init_Write();    // save to eeprom
+                            if (!EEPROM_Init_Write()) return;    // save to eeprom
                             EEPROM_Init_Read();     // load the values into memory
                             Cal_Table();
                         }
@@ -2670,7 +3010,7 @@ void get_remote_cmd()
                             int index;
                             index = cmd1 - 120;
                             Band_Cal_Table[index].Cpl_Ref = cmd2;       // cmd2 is second byte in 2 byte payload.                              
-                            EEPROM_Init_Write();    // save to eeprom on changes.  
+                            if (!EEPROM_Init_Write()) return;    // save to eeprom on changes
                             EEPROM_Init_Read();     // load the values into memory
                             Cal_Table();
                         }  
@@ -2678,7 +3018,7 @@ void get_remote_cmd()
                             int index;
                             index = cmd1 - 140;
                             Band_Cal_Table[index].Cpl_Ref = Band_Cal_Table[index].Cpl_Ref + cmd2;       // cmd2 is second byte in 2 byte payload.                              
-                            EEPROM_Init_Write();    // save to eeprom on changes.  
+                            if (!EEPROM_Init_Write()) return;    // save to eeprom on changes
                             EEPROM_Init_Read();     // load the values into memory
                             Cal_Table();
                         }                                                                                                  
@@ -2686,7 +3026,7 @@ void get_remote_cmd()
                             int index;
                             index = cmd1 - 160;
                             Band_Cal_Table[index].Cpl_Ref = Band_Cal_Table[index].Cpl_Ref - cmd2;       // cmd2 is second byte in 2 byte payload.                              
-                            EEPROM_Init_Write();    // save to eeprom on changes.  
+                            if (!EEPROM_Init_Write()) return;    // save to eeprom on changes
                             EEPROM_Init_Read();     // load the values into memory
                             Cal_Table();
                         }
@@ -2863,105 +3203,103 @@ void get_remote_cmd()
                         if (cmd1 == 69) // Get Custom Band Decoder Input port pattern from user for current band 
                         {                              
                             Band_Cal_Table[CouplerSetNum].band_input_pattern = cmd2;
-                            EEPROM_Init_Write();    // save to eeprom
+                            if (!EEPROM_Init_Write()) return;    // save to eeprom
                             EEPROM_Init_Read();     // load the values into memory
                             Cal_Table();  // read it back  
                         }  
                         if (cmd1 == 68) // Get Custom Band Decoder Output port pattern from user for current band 
                         {                            
                             Band_Cal_Table[CouplerSetNum].band_A_output_pattern = cmd2;
-                            EEPROM_Init_Write();    // save to eeprom
+                            if (!EEPROM_Init_Write()) return;    // save to eeprom
                             EEPROM_Init_Read();     // load the values into memory
                             Cal_Table();  // read it back  
                         }
                         if (cmd1 == 67) // Get Custom Band Decoder Output port pattern from user for current band 
                         {                              
                             Band_Cal_Table[CouplerSetNum].band_B_output_pattern = cmd2;
-                            EEPROM_Init_Write();    // save to eeprom
+                            if (!EEPROM_Init_Write()) return;    // save to eeprom
                             EEPROM_Init_Read();     // load the values into memory
                             Cal_Table();  // read it back  
                         }
                         if (cmd1 == 66) // Get Custom Band Decoder Output port pattern from user for current band 
                         {                              
                             Band_Cal_Table[CouplerSetNum].band_C_output_pattern = cmd2;
-                            EEPROM_Init_Write();    // save to eeprom
+                            if (!EEPROM_Init_Write()) return;    // save to eeprom
                             EEPROM_Init_Read();     // load the values into memory
                             Cal_Table();  // read it back  
                         }
                         if (cmd1 == 65)  // Set or Clear Band Decoder Output translate options
                         {                          
-                            meter_eeprom.update(TRANS_INPUT,cmd2);
+                            if (!meter_update_setting(TRANS_INPUT,cmd2)) return;
                         }
                         if (cmd1 == 64)  // Set or Clear Band Decoder Input translate mode
                         {                          
-                            meter_eeprom.update(TRANS_A,cmd2);
+                            if (!meter_update_setting(TRANS_A,cmd2)) return;
                         }
                         if (cmd1 == 63)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            meter_eeprom.update(TRANS_B,cmd2);
+                            if (!meter_update_setting(TRANS_B,cmd2)) return;
                         }
                         if (cmd1 == 62)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            meter_eeprom.update(TRANS_C,cmd2);
+                            if (!meter_update_setting(TRANS_C,cmd2)) return;
                         }
                         if (cmd1 == 61)  // Set Disable Band Change by OTRSP command
                         {              
-                            if (cmd2 == 0)          
-                              meter_eeprom.update(DIS_OTRSP_BAND_CHANGE, 0);    // 0 = Enable (Default)
-                            if (cmd2 == 1)
-                              meter_eeprom.update(DIS_OTRSP_BAND_CHANGE, 1);    // 1 = Disable
+                            if (cmd2 == 0 && !meter_update_setting(DIS_OTRSP_BAND_CHANGE, 0)) return;
+                            if (cmd2 == 1 && !meter_update_setting(DIS_OTRSP_BAND_CHANGE, 1)) return;
                         }
                         if (cmd1 == 60)  // Set or Clear Band Decoder Output translate mode
                         {                          
                             sprintf((char *) tx_buffer,"%d,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\r\n%c", METERID, "172", \
-                                EEPROM.read(DIS_OTRSP_BAND_CHANGE), \
-                                EEPROM.read(TRANS_INPUT), \
-                                EEPROM.read(TRANS_A), \
-                                EEPROM.read(TRANS_B), \
-                                EEPROM.read(TRANS_C), \
+                                meter_config.read(DIS_OTRSP_BAND_CHANGE), \
+                                meter_config.read(TRANS_INPUT), \
+                                meter_config.read(TRANS_A), \
+                                meter_config.read(TRANS_B), \
+                                meter_config.read(TRANS_C), \
                                 Band_Cal_Table[CouplerSetNum].band_input_pattern, \
                                 Band_Cal_Table[CouplerSetNum].band_A_output_pattern,  \
                                 Band_Cal_Table[CouplerSetNum].band_B_output_pattern, \
                                 Band_Cal_Table[CouplerSetNum].band_C_output_pattern, \
-                                EEPROM.read(PTT_IN_POLARITY), \
-                                EEPROM.read(PTT_OUT_POLARITY), \
-                                EEPROM.read(CW_KEY_OUT_POLARITY), \
-                                EEPROM.read(PORTA_IS_PTT), \
-                                EEPROM.read(PORTB_IS_PTT), \
-                                EEPROM.read(PORTC_IS_PTT), \
+                                meter_config.read(PTT_IN_POLARITY), \
+                                meter_config.read(PTT_OUT_POLARITY), \
+                                meter_config.read(CW_KEY_OUT_POLARITY), \
+                                meter_config.read(PORTA_IS_PTT), \
+                                meter_config.read(PORTB_IS_PTT), \
+                                meter_config.read(PORTC_IS_PTT), \
                                 '\0');       
                             serial_usb_write();  
                         }
                         if (cmd1 == 59)  // Set PTT Input polarity
                         {                          
-                            meter_eeprom.update(PTT_IN_POLARITY,cmd2);
+                            if (!meter_update_setting(PTT_IN_POLARITY,cmd2)) return;
                             PTT_reevaluate();   // refresh ISR polarity caches and reapply outputs
                         }
                         if (cmd1 == 58)  // Set PTT Output polarity
                         {                          
-                            meter_eeprom.update(PTT_OUT_POLARITY,cmd2);
+                            if (!meter_update_setting(PTT_OUT_POLARITY,cmd2)) return;
                             PTT_reevaluate();   // refresh ISR polarity caches and reapply outputs
                         }
                         if (cmd1 == 57)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            meter_eeprom.update(CW_KEY_OUT_POLARITY,cmd2);
+                            if (!meter_update_setting(CW_KEY_OUT_POLARITY,cmd2)) return;
                         }
                         if (cmd1 == 56)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            meter_eeprom.update(PORTA_IS_PTT,cmd2);
+                            if (!meter_update_setting(PORTA_IS_PTT,cmd2)) return;
                         }
                         if (cmd1 == 55)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            meter_eeprom.update(PORTB_IS_PTT,cmd2);
+                            if (!meter_update_setting(PORTB_IS_PTT,cmd2)) return;
                         }
                         if (cmd1 == 54)  // Set or Clear Band Decoder Output translate mode
                         {                          
-                            meter_eeprom.update(PORTC_IS_PTT,cmd2);
+                            if (!meter_update_setting(PORTC_IS_PTT,cmd2)) return;
                         }
                         if (cmd1 == 53)  // 1 is enable enet, 0 is disable
                         {   
                           #ifdef ENET                       
-                            meter_eeprom.update(ENET_ENABLE,cmd2);
+                            if (!meter_update_setting(ENET_ENABLE,cmd2)) return;
                             if (cmd2)
                                 enet_start();   // start up ethernet system
                           #endif
@@ -3003,16 +3341,36 @@ void Cal_Table_write(void)
 
 void print_cal_table()
 {
-    uint8_t   i;
-
-    // example output format : "101,150,TEXT,55.4,35.4,3.3,2.2"
-    // #150 for msg_type field to signal this is data dump, not power levels or other type messages.
-    // meterid with msg_type = 150 to signal different data set than the normal output. 120 inbound cmd, 170, power out
-    for (i=0; i < NUM_SETS; i++) {        
-        sprintf((char *) tx_buffer, "%d,%s,%s,%.1f,%.5f,%.5f,%.1f,%.5f,%.5f\r\n", METERID, "150", Band_Cal_Table[i].BandName, Band_Cal_Table[i].Cpl_Fwd, Band_Cal_Table[i].Slope_F, Band_Cal_Table[i].Offset_F, Band_Cal_Table[i].Cpl_Ref, Band_Cal_Table[i].Slope_R, Band_Cal_Table[i].Offset_R);
-        tx_count = strlen((char *) tx_buffer);   
-        DBG_Serial.println((char  *) tx_buffer);
-        serial_usb_write();   // Output table text to serial port              
+    for (uint8_t i = 0; i < NUM_SETS; ++i) {
+        const Band_Cal &row = Band_Cal_Table[i];
+        size_t name_length = 0;
+        while (name_length < sizeof(row.BandName) && row.BandName[name_length]) {
+            const unsigned char c = static_cast<unsigned char>(row.BandName[name_length]);
+            if (c < 0x20 || c > 0x7e || c == ',') break;
+            ++name_length;
+        }
+        bool valid = name_length > 0 && name_length < sizeof(row.BandName) &&
+                     row.BandName[name_length] == '\0' &&
+                     isfinite(row.Cpl_Fwd) && isfinite(row.Slope_F) && isfinite(row.Offset_F) &&
+                     isfinite(row.Cpl_Ref) && isfinite(row.Slope_R) && isfinite(row.Offset_R);
+        int written = -1;
+        if (valid)
+            written = snprintf((char *)tx_buffer, sizeof(tx_buffer),
+                               "%d,150,%.11s,%.1f,%.5f,%.5f,%.1f,%.5f,%.5f\r\n",
+                               METERID, row.BandName, row.Cpl_Fwd, row.Slope_F, row.Offset_F,
+                               row.Cpl_Ref, row.Slope_R, row.Offset_R);
+        if (written < 0 || (size_t)written >= sizeof(tx_buffer)) {
+            DBG_Serial.println(">ERROR - Invalid or oversized calibration table row");
+            written = snprintf((char *)tx_buffer, sizeof(tx_buffer), "%d,150,ERROR,%u\r\n",
+                               METERID, (unsigned)i);
+            if (written < 0 || (size_t)written >= sizeof(tx_buffer)) return;
+            tx_count = written;
+            serial_usb_write();
+            return;
+        }
+        tx_count = written;
+        DBG_Serial.println((char *)tx_buffer);
+        serial_usb_write();
     }
 }
 
@@ -3035,14 +3393,22 @@ void print_Cal_Table_progress(uint8_t flag, uint8_t command)
 Start or end of cal message output to serial port.  1 is start, 0 is end.  Message type is 161 and 160.
  used to adjust dBm levels to match watts target using existing slope and offset.
 */
-void print_Cmd_Progress(uint8_t flag)
+void print_Cmd_Progress(uint8_t flag, bool failed)
 {   // uses current Offset and slope
     flag +=162;   // translate to start or end of cal procedure message type.   163 start, 162 end
     // example output format : "101,162,TEXT"
     // #163/162 for msg_type field to signal this is data dump, not power levels or other type messages.
     // Send out raw ADC voltage readings
-    sprintf((char *) tx_buffer, "%d,%d,%s,%.5f,%.5f,%.5f,%.5f\r\n", METERID, flag, Band_Cal_Table[CouplerSetNum].BandName, FwdVal_hi, FwdVal_lo, RefVal_hi, RefVal_lo);        
-    tx_count = strlen((char *) tx_buffer);
+    int written = snprintf((char *) tx_buffer, sizeof(tx_buffer),
+                           "%d,%d,%s,%.5f,%.5f,%.5f,%.5f%s\r\n",
+                           METERID, flag, Band_Cal_Table[CouplerSetNum].BandName,
+                           FwdVal_hi, FwdVal_lo, RefVal_hi, RefVal_lo,
+                           failed ? ",EEPROM_WRITE_BLOCKED" : "");
+    if (written < 0 || (size_t)written >= sizeof(tx_buffer)) {
+        DBG_Serial.println(">ERROR - Command progress response too long");
+        return;
+    }
+    tx_count = written;
     serial_usb_write();   // Output table text to serial port                  
 }
 
@@ -3060,7 +3426,7 @@ void read_Arduino_EEPROM()
 
     for(j=0; j<EEADDR; j++)
         {              
-             EEPROM.get(j, eepromArray[j]);             //  address relative to 0x0000
+             meter_config.get(j, eepromArray[j]);             //  address relative to 0x0000
         }  
         // Now extract into each variable
                                                                                 // byte 1 of 0-15 is reserved guard space
@@ -3114,20 +3480,20 @@ void read_Arduino_EEPROM()
         // Other variables are read and written directly from EEPROM only so do not appear here.
         //Translate options using first 5 bytes of row 3 - read and write directly to EEPROM, no variable used.
         // They are initialized in write_Cal_Table_from_Default() function.
-        enet_data_out = EEPROM.read(ENET_DATA_OUT_OFFSET);    // this one we want a regular variable to read
+        enet_data_out = meter_config.read(ENET_DATA_OUT_OFFSET);    // this one we want a regular variable to read
       #ifdef ENET  
-        ip_adr1      = EEPROM.read(IP_ADR1);        // byte 3D - shared subnet byte ex: (192, 168, IP_ADR1, MY_IP_ADR0)
-        my_ip_adr0   = EEPROM.read(MY_IP_ADR0);     // byte 3E - My ip address - static IP address byte (192, 168, IP_ADR1, MY_IP_ADR0)
-        dest_ip_adr0 = EEPROM.read(DEST_IP_ADR0);   // byte 3F - Destination IP Address - static IP (192, 168, IP_ADR1, DEST_IP_ADR0)
+        ip_adr1      = meter_config.read(IP_ADR1);        // byte 3D - shared subnet byte ex: (192, 168, IP_ADR1, MY_IP_ADR0)
+        my_ip_adr0   = meter_config.read(MY_IP_ADR0);     // byte 3E - My ip address - static IP address byte (192, 168, IP_ADR1, MY_IP_ADR0)
+        dest_ip_adr0 = meter_config.read(DEST_IP_ADR0);   // byte 3F - Destination IP Address - static IP (192, 168, IP_ADR1, DEST_IP_ADR0)
       #endif
 
   // Now get the band table struct data   
    for (i=0; i<NUM_SETS; i++) 
    {
-      if (i < EEPROM.length())
+      if (i < meter_config.length())
       {
          len_ee = EEADDR+(sizeof(Band_Cal)*i);
-         EEPROM.get(len_ee, Band_Cal_Table[i]);  
+         meter_config.get(len_ee, Band_Cal_Table[i]);
          //DBG_Serial.print(EEPROM.length());       
          //DBG_Serial.println(">EEPROM Read");
          DBG_Serial.println(Band_Cal_Table[i].BandName);
@@ -3136,17 +3502,17 @@ void read_Arduino_EEPROM()
          delay(1); 
       }
    }
-   if (len_ee > EEPROM.length())  //EEPROM_SIZE)
+   if (len_ee > meter_config.length())  //EEPROM_SIZE)
    {       
      DBG_Serial.print(">ERROR! - Exceed EEPROM Storage limit - Bytes used = ");
      DBG_Serial.println(len_ee);
    }   
    DBG_Serial.print(">EEPROM Max Size is : ");
-   DBG_Serial.print(EEPROM.length());    //EEPROM_SIZE);
+   DBG_Serial.print(meter_config.length());    //EEPROM_SIZE);
    DBG_Serial.print(">  - EEPROM Bytes used : ");
    DBG_Serial.print(len_ee);
    DBG_Serial.print(">  - EEPROM Bytes remaining = ");
-   DBG_Serial.println(EEPROM.length() - len_ee);    //EEPROM_SIZE - len_ee);
+   DBG_Serial.println(meter_config.length() - len_ee);    //EEPROM_SIZE - len_ee);
    DBG_Serial.print(">Number of table rows = ");
    DBG_Serial.print(NUM_SETS);
    DBG_Serial.print(">  - Size of each Cal_Table row = ");
@@ -3154,8 +3520,8 @@ void read_Arduino_EEPROM()
    DBG_Serial.println(">read_Cal_Table_from_EEPROM - End");
 }
 
-// Copy cal data in memory to EEPROM to preserve user changes (save state is another function)
-void write_Arduino_EEPROM()
+template <typename ConfigWriter>
+bool meter_serialize_configuration(ConfigWriter &writer)
 {
     uint16_t    i;
     uint16_t    len_ee;
@@ -3165,7 +3531,56 @@ void write_Arduino_EEPROM()
     //uint8_t   eepromArray[NUM_SETS * (sizeof Band_Cal_Table)];  // 396 bytes
     //uint16_t    Arr_Size;
     //uint8_t   result;
-    char   setpoint_buf[SETPOINT_LEN+1];
+    const float values[] = {
+        set_hv_max, set_v14_max, set_curr_max,
+        (hv_cal_factor == 0 ? 1.0f : hv_cal_factor) * 100,
+        (v14_cal_factor == 0 ? 1.0f : v14_cal_factor) * 100,
+        (curr_cal_factor == 0 ? 1.0f : curr_cal_factor) * 100,
+        (temp_cal_factor == 0 ? 1.0f : temp_cal_factor) * 1000,
+        curr_zero_offset
+    };
+    const int widths[] = {SETPOINT_LEN, SETPOINT_LEN, 2, 1, 2, 2, 2, 2};
+    const int precisions[] = {1, 1, 1, 2, 2, 2, 2, 2};
+    const int offsets[] = {HV_MAX_OFFSET, V14_MAX_OFFSET, CURR_MAX_OFFSET, HV_CAL_OFFSET,
+                           V14_CAL_OFFSET, CURR_CAL_OFFSET, TEMP_CAL_OFFSET, CURR_0_OFFSET};
+    char fields[8][SETPOINT_LEN];
+    char setpoint_buf[SETPOINT_LEN + 1] = {};
+    bool truncated[8] = {};
+    for (size_t field = 0; field < 8; ++field) {
+        if (!isfinite(values[field])) {
+            DBG_Serial.print(">ERROR - Invalid numeric setting at offset ");
+            DBG_Serial.println(offsets[field]);
+            return false;
+        }
+        char formatted[64];
+        const char *format = field < 2 ? "%*.*f" : "%0*.*f";
+        const int length = snprintf(formatted, sizeof formatted, format,
+                                    widths[field], precisions[field], values[field]);
+        if (length < 0 || static_cast<size_t>(length) >= sizeof formatted) {
+            DBG_Serial.print(">ERROR - Cannot format numeric setting at offset ");
+            DBG_Serial.println(offsets[field]);
+            return false;
+        }
+        const size_t copied = static_cast<size_t>(length) < SETPOINT_LEN ?
+                              static_cast<size_t>(length) + 1 : SETPOINT_LEN;
+        memcpy(setpoint_buf, formatted, copied);
+        setpoint_buf[SETPOINT_LEN] = '\0';
+        char *end;
+        const double stored = strtod(setpoint_buf, &end);
+        if (end == setpoint_buf || *end != '\0' || !isfinite(stored)) {
+            DBG_Serial.print(">ERROR - Invalid encoded setting at offset ");
+            DBG_Serial.println(offsets[field]);
+            return false;
+        }
+        truncated[field] = length > SETPOINT_LEN && stored != strtod(formatted, nullptr);
+        memcpy(fields[field], setpoint_buf, SETPOINT_LEN);
+    }
+    for (size_t field = 0; field < 8; ++field) {
+        if (truncated[field]) {
+            DBG_Serial.print(">WARNING - Numeric setting truncated at offset ");
+            DBG_Serial.println(offsets[field]);
+        }
+    }
 
     DBG_Serial.println("> Write Cal Table to EEPROM - Start " );
     c1_array[0] = 'S';   /* what we just wrote, will overwrite as a block of 16 bytes) */
@@ -3174,10 +3589,8 @@ void write_Arduino_EEPROM()
     c1_array[COUPLERSETNUM_OFFSET] = CouplerSetNum;
     c1_array[SER_DATA_OUT_OFFSET] = ser_data_out;                     
     // Need to test effect of leading 0s or not
-    sprintf(setpoint_buf, "%*.1f", SETPOINT_LEN, set_hv_max);                            // convert float to 4 byte ascii
-    memcpy(&c1_array[HV_MAX_OFFSET],setpoint_buf, SETPOINT_LEN);
-    sprintf(setpoint_buf, "%*.1f",SETPOINT_LEN, set_v14_max);                           // convert float to 4 byte ascii
-    memcpy(&c1_array[V14_MAX_OFFSET],setpoint_buf, SETPOINT_LEN);                                                   
+    memcpy(&c1_array[HV_MAX_OFFSET], fields[0], SETPOINT_LEN);
+    memcpy(&c1_array[V14_MAX_OFFSET], fields[1], SETPOINT_LEN);
     c1_array[TEMP_MAX_OFFSET] = set_temp_max;                              // byte 13 of 0-15
     c1_array[METERID_OFFSET] = METERID;                                     // byte 14 of 15
     c1_array[SPARE0_OFFSET] = '\0';                                        // byte 15 of 15  
@@ -3186,7 +3599,7 @@ void write_Arduino_EEPROM()
     ee_row = 0;
     for(j=0; j<16; j++)
     {              
-         meter_eeprom.put(j+(ee_row*16), c1_array[j]);
+         writer.put(j+(ee_row*16), c1_array[j]);
     }
 
     /*
@@ -3201,20 +3614,18 @@ void write_Arduino_EEPROM()
     */
     memcpy(c1_array,Callsign, CALLSIGN_LEN);   /*  7 bytes */     
  
-    sprintf(setpoint_buf, "%02.1f", set_curr_max);                           // convert float to 4 byte ascii
-    memcpy(&c1_array[CURR_MAX_OFFSET-0x0010],setpoint_buf, SETPOINT_LEN);
+    memcpy(&c1_array[CURR_MAX_OFFSET-0x0010], fields[2], SETPOINT_LEN);
     
     if (hv_cal_factor == 0) 
         hv_cal_factor = 1.0;  
-    sprintf(setpoint_buf, "%01.2f", hv_cal_factor*100);                           // convert float to 4 byte ascii
-    memcpy(&c1_array[HV_CAL_OFFSET-0x0010],setpoint_buf, SETPOINT_LEN);
+    memcpy(&c1_array[HV_CAL_OFFSET-0x0010], fields[3], SETPOINT_LEN);
     
     // bytes 15 of 0-15 is spare        
     // Now copy row 1 to EEPROM
     ee_row = 1;
     for(j=0; j<16; j++)
     {              
-         meter_eeprom.put(j+(ee_row*16), c1_array[j]);
+         writer.put(j+(ee_row*16), c1_array[j]);
     }
 /*
     // Read it back to display for test
@@ -3229,27 +3640,23 @@ void write_Arduino_EEPROM()
     // Prep and write Row 2 (0x0020 to 2F)
     if (v14_cal_factor == 0) 
         v14_cal_factor = 1.0;
-    sprintf(setpoint_buf, "%02.2f", v14_cal_factor*100);                           // convert float to 4 byte ascii
-    memcpy(&c1_array[V14_CAL_OFFSET-0x0020],setpoint_buf, SETPOINT_LEN);
+    memcpy(&c1_array[V14_CAL_OFFSET-0x0020], fields[4], SETPOINT_LEN);
     
     if (curr_cal_factor == 0) 
         curr_cal_factor = 1.0;
-    sprintf(setpoint_buf, "%02.2f", curr_cal_factor*100);                           // convert float to 4 byte ascii
-    memcpy(&c1_array[CURR_CAL_OFFSET-0x0020],setpoint_buf, SETPOINT_LEN); 
+    memcpy(&c1_array[CURR_CAL_OFFSET-0x0020], fields[5], SETPOINT_LEN);
          
     if (temp_cal_factor == 0) 
         temp_cal_factor = 1.0;
-    sprintf(setpoint_buf, "%02.2f", temp_cal_factor*1000);                           // convert float to 4 byte ascii
-    memcpy(&c1_array[TEMP_CAL_OFFSET-0x0020],setpoint_buf, SETPOINT_LEN);      
+    memcpy(&c1_array[TEMP_CAL_OFFSET-0x0020], fields[6], SETPOINT_LEN);
       
-    sprintf(setpoint_buf, "%02.2f", curr_zero_offset);   
-    memcpy(&c1_array[CURR_0_OFFSET-0x0020],setpoint_buf, SETPOINT_LEN); 
+    memcpy(&c1_array[CURR_0_OFFSET-0x0020], fields[7], SETPOINT_LEN);
     
     // Now copy row 2 to EEPROM
     ee_row = 2;
     for(j=0; j<16; j++)
     {              
-         meter_eeprom.put(j+(ee_row*16), c1_array[j]);
+         writer.put(j+(ee_row*16), c1_array[j]);
     }
 /*
     // Read it back to display for test
@@ -3262,11 +3669,11 @@ void write_Arduino_EEPROM()
 */  
     // Byte in Row 3 are reserved for Translate and other lesser used options and initialized in write_Cal_Table_from_Default() function
     // They are read and written direct to EEPROM so nothing to do here for these values, same for some other EEPROM only vars
-    meter_eeprom.update(ENET_DATA_OUT_OFFSET, enet_data_out);    // this one we want a regular variable or
+    writer.update(ENET_DATA_OUT_OFFSET, enet_data_out);    // this one we want a regular variable or
     #ifdef ENET
-        meter_eeprom.update(IP_ADR1, ip_adr1);             // byte 3D - shared subnet byte ex: (192, 168, IP_ADR1, MY_IP_ADR0)
-        meter_eeprom.update(MY_IP_ADR0, my_ip_adr0);       // byte 3E - My ip address -  static IP address byte (192, 168, IP_ADR1, MY_IP_ADR0)
-        meter_eeprom.update(DEST_IP_ADR0, dest_ip_adr0);   // byte 3F - Destination IP Address - static IP (192, 168, IP_ADR1, DEST_IP_ADR0)
+        writer.update(IP_ADR1, ip_adr1);             // byte 3D - shared subnet byte ex: (192, 168, IP_ADR1, MY_IP_ADR0)
+        writer.update(MY_IP_ADR0, my_ip_adr0);       // byte 3E - My ip address -  static IP address byte (192, 168, IP_ADR1, MY_IP_ADR0)
+        writer.update(DEST_IP_ADR0, dest_ip_adr0);   // byte 3F - Destination IP Address - static IP (192, 168, IP_ADR1, DEST_IP_ADR0)
     #endif
 
    // Now write the Cal Table array 
@@ -3275,13 +3682,13 @@ void write_Arduino_EEPROM()
          len_ee = EEADDR+(sizeof(Band_Cal)*i);
          DBG_Serial.print(">len_ee = ");
          DBG_Serial.println(len_ee);
-         meter_eeprom.put(len_ee, Band_Cal_Table[i]);
+         writer.put(len_ee, Band_Cal_Table[i]);
          DBG_Serial.println(">EEPROM Written");
          DBG_Serial.println(Band_Cal_Table[i].BandName);
          DBG_Serial.println(Band_Cal_Table[i].Cpl_Fwd);
          DBG_Serial.println(Band_Cal_Table[i].Cpl_Ref);        
          delay(1);
-         meter_eeprom.update(0,'G');
+         writer.update(0,'G');
       }
       if (len_ee > EEPROM.length())    // EEPROM_SIZE)
       {       
@@ -3296,6 +3703,30 @@ void write_Arduino_EEPROM()
    DBG_Serial.print("  -  EEPROM Bytes remaining = ");
    DBG_Serial.println(EEPROM.length() - len_ee);     //(EEPROM_SIZE - len_ee);
    DBG_Serial.println(">Write Cal Table to EEPROM - End " );
+   return true;
+}
+
+// Copy cal data in memory to EEPROM to preserve user changes (save state is another function)
+uint8_t write_Arduino_EEPROM()
+{
+#if defined(RFPM_METER_FILE_CONFIG)
+    return meter_file_save_encoded([](RFPM_MeterImageWriter &writer) {
+        return meter_serialize_configuration(writer);
+    }) ? 1 : 0;
+#elif defined(RFPM_METER_RECOVERY_INTERLOCK)
+    bool serialized = false;
+    if (!meter_eeprom_gate.write([&serialized]() {
+        serialized = meter_serialize_configuration(meter_eeprom);
+        return true;
+    })) {
+        meter_eeprom_write_rejected();
+        return 0;
+    }
+    if (!serialized) return 0;
+    return meter_output_allowed() ? 1 : 0;
+#else
+    return meter_serialize_configuration(meter_eeprom) ? 1 : 0;
+#endif
 }
 
 // Copy hard coded al data to memory
@@ -3357,10 +3788,10 @@ void write_Cal_Table_from_Default()
 // Read state in EEPROM
 void get_config_EEPROM()
 {
-    CouplerSetNum = EEPROM.read(COUPLERSETNUM_OFFSET);
+    CouplerSetNum = meter_config.read(COUPLERSETNUM_OFFSET);
     //DBG_Serial.print(">CouplerSetNum Read = ");
     //DBG_Serial.println(CouplerSetNum);
-    op_mode = EEPROM.read(OP_MODE_OFFSET);
+    op_mode = meter_config.read(OP_MODE_OFFSET);
     //DBG_Serial.print(">op_mode Read = ");
     //DBG_Serial.println(op_mode);
     //EEPROM.commit();
@@ -3369,9 +3800,19 @@ void get_config_EEPROM()
 // Save state in EEPROM
 uint8_t EE_Save_State()
 {
+#ifdef RFPM_METER_FILE_CONFIG
+    if (!meter_output_allowed()) return 0;
+#endif
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+    if (!meter_eeprom_gate.write([]() {
+#endif
     //char buf[3];
     DBG_Serial.println(">EE_Save_State");
+#ifdef RFPM_METER_FILE_CONFIG
+    CouplerSetNum = constrain(CouplerSetNum, 0, NUM_SETS - 1);
+#else
     CouplerSetNum = constrain(CouplerSetNum,0,NUM_SETS);
+#endif
     meter_eeprom.update(COUPLERSETNUM_OFFSET, CouplerSetNum);
     DBG_Serial.print(">CouplerSetNum Write =");
     DBG_Serial.println(CouplerSetNum);
@@ -3389,15 +3830,84 @@ uint8_t EE_Save_State()
     DBG_Serial.println(enet_data_out);
     Cal_Table();
     DBG_Serial.println(">EE_Save_State - End");
+#if defined(RFPM_METER_FILE_CONFIG)
+    return meter_refresh_runtime_config() ? 1 : 0;
+#elif defined(RFPM_METER_RECOVERY_INTERLOCK)
+        return true;
+    })) {
+        meter_eeprom_write_rejected();
+        return 0;
+    }
+    return meter_output_allowed() ? 1 : 0;
+#else
     return 1;
+#endif
 }
 
 // Mark EEPROM for overwrite
-void reset_EEPROM() 
+uint8_t reset_EEPROM()
 {
     // Mark EEPROM for overwrite
     if (Reset_Flag ==1 || RESET_EEPROM == 1) 
     {
+#ifdef RFPM_METER_FILE_CONFIG
+        if (!meter_output_allowed() || !meter_file_config) return 0;
+        write_Cal_Table_from_Default();
+        const auto result = meter_file_config->save_encoded(
+            [](RFPM_MeterImageWriter &writer) {
+                if (!meter_serialize_configuration(writer)) return false;
+                writer.update(TRANS_INPUT, 0);
+                writer.update(TRANS_A, 0);
+                writer.update(TRANS_B, 0);
+                writer.update(TRANS_C, 0);
+                writer.update(DIS_OTRSP_BAND_CHANGE, 0);
+                writer.update(PTT_IN_POLARITY, 0);
+                writer.update(PTT_OUT_POLARITY, 0);
+                writer.update(CW_KEY_OUT_POLARITY, 0);
+                writer.update(PORTA_IS_PTT, 0);
+                writer.update(PORTB_IS_PTT, 0);
+                writer.update(PORTC_IS_PTT, 0);
+                writer.update(ENET_ENABLE, 1);
+#ifdef ENET
+                writer.update(IP_ADR1, DEF_SUBNET_IP_ADR1);
+                writer.update(MY_IP_ADR0, DEF_MY_IP_ADR0);
+                writer.update(DEST_IP_ADR0, DEF_DEST_IP_ADR0);
+#endif
+                return true;
+            },
+            []() {
+                meter_inhibit_outputs();
+                return true;
+            });
+        if (result == RFPM_MeterFileConfig::SaveResult::Unchanged ||
+            result == RFPM_MeterFileConfig::SaveResult::SavedNeedsReboot) {
+            meter_eeprom.update(OP_MODE_OFFSET, PWR);
+            meter_eeprom.update(COUPLERSETNUM_OFFSET, 0);
+            meter_eeprom.update(SER_DATA_OUT_OFFSET, 1);
+            meter_eeprom.update(ENET_DATA_OUT_OFFSET, 1);
+            if (result == RFPM_MeterFileConfig::SaveResult::SavedNeedsReboot) {
+                meter_recovery_status = RFPM_RecoveryStatus::State::Pending;
+                DBG_Serial.println(">Factory reset saved to file and EEPROM state; rebooting");
+                meter_reboot();
+                return 1;
+            }
+            if (!meter_refresh_runtime_config()) return 0;
+            EEPROM_Init_Read();
+            Cal_Table();
+            PTT_reevaluate();
+            return meter_output_allowed() ? 1 : 0;
+        }
+        if (result != RFPM_MeterFileConfig::SaveResult::InvalidCandidate &&
+            result != RFPM_MeterFileConfig::SaveResult::SerializationFailed) {
+            meter_inhibit_outputs();
+            meter_config.clear();
+            meter_recovery_status = RFPM_RecoveryStatus::State::Error;
+        }
+        return 0;
+#else
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+        if (!meter_eeprom_gate.write([]() {
+#endif
         // erase byte 0 to force init process for testing.  Can also use to "factory" reset data     
         set_hv_max = HV_MAX;
         set_v14_max = V14_MAX;
@@ -3414,7 +3924,7 @@ void reset_EEPROM()
         // Initialize the mode of translation for each port    
         meter_eeprom.update(TRANS_INPUT,0); // used to change bands from radio
         meter_eeprom.update(TRANS_A, 0);    // Used for pass through to 5 band transverter
-        meter_eeprom.update(TRANS_B, 0);    // Used to select antennas or amps
+        meter_eeprom.update(TRANS_B, 0);    // Used for select antennas or amps
         meter_eeprom.update(TRANS_C, 0);    // Used to select antennas or amps
         meter_eeprom.update(DIS_OTRSP_BAND_CHANGE, 0);    // 1 = Disable, 0 = Enable (Default)
         meter_eeprom.update(PTT_IN_POLARITY, 0);
@@ -3432,18 +3942,40 @@ void reset_EEPROM()
             meter_eeprom.update(DEST_IP_ADR0, DEF_DEST_IP_ADR0);   // byte 3F - Desination IP Address static IP (192, 168, IP_ADR1, DEST_IP_ADR0)
         #endif
 
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+        if (!meter_output_allowed()) return true;
+#endif
         //EEPROM_Init(EE_SAVE_YES);
         printf("Erased Byte 0");
         EEPROM_Init_Read();     // load the values into m
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+        if (!meter_output_allowed()) return true;
+#endif
         Cal_Table();
         PTT_reevaluate();       // apply the reset PTT polarities to the ISR caches and outputs
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+            return true;
+        })) {
+            meter_eeprom_write_rejected();
+            return 0;
+        }
+        return meter_output_allowed() ? 1 : 0;
+#endif
+#endif
     }
+    return 1;
 }
 
 #ifdef ENET                       
 // Toggle UDP output data
 void toggle_enet_data_out(uint8_t mode)
 {
+#ifdef RFPM_METER_FILE_CONFIG
+      if (!meter_output_allowed()) return;
+#endif
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+      if (!meter_eeprom_gate.write([mode]() {
+#endif
       if (mode == 1)
         enet_data_out = 1;
       if (mode ==0)
@@ -3456,18 +3988,39 @@ void toggle_enet_data_out(uint8_t mode)
       }
       if (enet_data_out == 1){
           meter_eeprom.update(ENET_DATA_OUT_OFFSET, 1);
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+          if (!meter_output_allowed()) return true;
+#endif
           DBG_Serial.println(">Enabled UDP Data Output");
       }
       else {
           meter_eeprom.update(ENET_DATA_OUT_OFFSET, 0);
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+          if (!meter_output_allowed()) return true;
+#endif
           DBG_Serial.println(">Disabled UDP Data Output");
       }
+#ifdef RFPM_METER_FILE_CONFIG
+      meter_refresh_runtime_config();
+#endif
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+          return true;
+      })) {
+          meter_eeprom_write_rejected();
+      }
+#endif
 }
 #endif
 
 // Toggle USB serial output data
 void toggle_ser_data_output(uint8_t mode)
 {
+#ifdef RFPM_METER_FILE_CONFIG
+      if (!meter_output_allowed()) return;
+#endif
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+      if (!meter_eeprom_gate.write([mode]() {
+#endif
        if (mode == 1)
         ser_data_out = 1;
      if (mode ==0)
@@ -3480,18 +4033,32 @@ void toggle_ser_data_output(uint8_t mode)
       }
       if (ser_data_out == 1){
           meter_eeprom.update(SER_DATA_OUT_OFFSET, 1);
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+          if (!meter_output_allowed()) return true;
+#endif
           DBG_Serial.println(">Enabled Serial Data Output");
       }
       else {
           meter_eeprom.update(SER_DATA_OUT_OFFSET, 0);
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+          if (!meter_output_allowed()) return true;
+#endif
           DBG_Serial.println(">Disabled Serial Data Output");
       }
+#ifdef RFPM_METER_FILE_CONFIG
+      meter_refresh_runtime_config();
+#endif
+#ifdef RFPM_METER_RECOVERY_INTERLOCK
+          return true;
+      })) {
+          meter_eeprom_write_rejected();
+      }
+#endif
 }
 
 uint8_t EEPROM_Init_Write(void)
 {
-    write_Arduino_EEPROM();
-    return 1;
+    return write_Arduino_EEPROM();
 }
 
 uint8_t EEPROM_Init_Read(void)
@@ -3680,7 +4247,7 @@ uint8_t Band_Decoder(void)   // return 1 for new band detected, 0 for none.
     if (PTT_IN_state == TX)
         return 0;
     
-    trans_in = EEPROM.read(TRANS_INPUT);
+    trans_in = meter_config.read(TRANS_INPUT);
 
     Band_Decoder_Get_Input();   // Read the state of all input pins and store into variable Band_Dec_In_Byte  
 
@@ -3855,7 +4422,7 @@ void Band_Decode_A_Output(uint8_t pattern)
 #endif
     uint8_t trans_a;
     
-    trans_a = EEPROM.read(TRANS_A);
+    trans_a = meter_config.read(TRANS_A);
     
     if (block_PTT)
         pattern = 255;
@@ -3878,18 +4445,18 @@ void Band_Decode_A_Output(uint8_t pattern)
     // Toggle Toggle the state of the pins to follow PTT RX and TX.  High pins in variable 'pattern' are raise high or low depending on Mode setting
     // If PortX is set to Active HIGH then high pins in pattern var are toggled to follow PTT.  In RX all pins will be LOW.  (aka high side drive, +V to operate)
     // If PortX is set to Active LOW then high pins in pattern var are toggled to follow PTT and are set to LOW.  In RX all pins or HIGH (aka low side drive, Ground to operate)
-    if (EEPROM.read(PORTA_IS_PTT) > 0)   // Look to see if this port is operating as PTT. 
+    if (meter_config.read(PORTA_IS_PTT) > 0)   // Look to see if this port is operating as PTT.
     {                                    // Each port has it's own polarity.  Mode 1 is TX = ACTIVE LOW, Mode 2 is TX = ACTIVE HIGH. Mode 0 is Ignore (not in PTT mode)
         DBG_Serial.print("> Port_A pattern var before PTT Mode conversion = ");
         DBG_Serial.println(pattern, BIN);
-        if (EEPROM.read(PORTA_IS_PTT) == 1) // All pins at 1 in RX, high pins in pattern go LOW in TX only
+        if (meter_config.read(PORTA_IS_PTT) == 1) // All pins at 1 in RX, high pins in pattern go LOW in TX only
         {            
             if (PTT_IN_state == RX)    // PTT_IN_state is RX or TX virtual state set by the Band Decode PTT Input pins or OTRSP
                 pattern = 0xFF;    // Mode 1 is all pins high in RX.  For TX lower the high pins marked in variable pattern
             else 
                 pattern = ~pattern & 0xFF;
         }
-        else if (EEPROM.read(PORTA_IS_PTT) == 2)   // All pins at 0 in RX, high pins in pattern go HIGH in TX only
+        else if (meter_config.read(PORTA_IS_PTT) == 2)   // All pins at 0 in RX, high pins in pattern go HIGH in TX only
         {
             if (PTT_IN_state == RX)
                 pattern = 0;          // PTT_IN_state is the state of RX or TX.                
@@ -3930,7 +4497,7 @@ void Band_Decode_B_Output(uint8_t pattern)
 #endif
     uint8_t trans_b;
     
-    trans_b = EEPROM.read(TRANS_B);
+    trans_b = meter_config.read(TRANS_B);
 
     if (block_PTT)
         pattern = 255;
@@ -3954,18 +4521,18 @@ void Band_Decode_B_Output(uint8_t pattern)
     // Toggle Toggle the state of the pins to follow PTT RX and TX.  High pins in variable 'pattern' are raise high or low depending on Mode setting
     // If PortX is set to Active HIGH then high pins in pattern var are toggled to follow PTT.  In RX all pins will be LOW.  (aka high side drive, +V to operate)
     // If PortX is set to Active LOW then high pins in pattern var are toggled to follow PTT and are set to LOW.  In RX all pins or HIGH (aka low side drive, Ground to operate)
-    if (EEPROM.read(PORTB_IS_PTT) > 0)   // Look to see if this port is operating as PTT. 
+    if (meter_config.read(PORTB_IS_PTT) > 0)   // Look to see if this port is operating as PTT.
     {                                    // Each port has it's own polarity.  Mode 1 is TX = ACTIVE LOW, Mode 2 is TX = ACTIVE HIGH. Mode 0 is Ignore (not in PTT mode)
         DBG_Serial.print("> Port_B pattern var before PTT Mode conversion = ");
         DBG_Serial.println(pattern, BIN);
-        if (EEPROM.read(PORTB_IS_PTT) == 1) // All pins at 1 in RX, high pins in pattern go LOW in TX only
+        if (meter_config.read(PORTB_IS_PTT) == 1) // All pins at 1 in RX, high pins in pattern go LOW in TX only
         {            
             if (PTT_IN_state == RX)    // PTT_IN_state is RX or TX virtual state set by the Band Decode PTT Input pins or OTRSP
                 pattern = 0xFF;    // Mode 1 is all pins high in RX.  For TX lower the high pins marked in variable pattern
             else 
                 pattern = ~pattern & 0xFF;
         }
-        else if (EEPROM.read(PORTB_IS_PTT) == 2)   // All pins at 0 in RX, high pins in pattern go HIGH in TX only
+        else if (meter_config.read(PORTB_IS_PTT) == 2)   // All pins at 0 in RX, high pins in pattern go HIGH in TX only
         {
             if (PTT_IN_state == RX)
                 pattern = 0;          // PTT_IN_state is the state of RX or TX.                
@@ -3994,7 +4561,7 @@ void Band_Decode_C_Output(uint8_t pattern)
 #endif
     uint8_t trans_c;
 
-    trans_c = EEPROM.read(TRANS_C);
+    trans_c = meter_config.read(TRANS_C);
 
     if (block_PTT)
         pattern = 255;
@@ -4018,18 +4585,18 @@ void Band_Decode_C_Output(uint8_t pattern)
     // Toggle Toggle the state of the pins to follow PTT RX and TX.  High pins in variable 'pattern' are raise high or low depending on Mode setting
     // If PortX is set to Active HIGH then high pins in pattern var are toggled to follow PTT.  In RX all pins will be LOW.  (aka high side drive, +V to operate)
     // If PortX is set to Active LOW then high pins in pattern var are toggled to follow PTT and are set to LOW.  In RX all pins or HIGH (aka low side drive, Ground to operate)
-    if (EEPROM.read(PORTC_IS_PTT) > 0 && trans_c < 3)   // Look to see if this port is operating as PTT. 
+    if (meter_config.read(PORTC_IS_PTT) > 0 && trans_c < 3)   // Look to see if this port is operating as PTT.
     {                                    // Each port has it's own polarity.  Mode 1 is TX = ACTIVE LOW, Mode 2 is TX = ACTIVE HIGH. Mode 0 is Ignore (not in PTT mode)
         DBG_Serial.print("> Port C pattern var before PTT Mode conversion = ");
         DBG_Serial.println(pattern, BIN);
-        if (EEPROM.read(PORTC_IS_PTT) == 1) // All pins at 1 in RX, high pins in pattern go LOW in TX only
+        if (meter_config.read(PORTC_IS_PTT) == 1) // All pins at 1 in RX, high pins in pattern go LOW in TX only
         {            
             if (PTT_IN_state == RX)    // PTT_IN_state is RX or TX virtual state set by the Band Decode PTT Input pin or OTRSP
                 pattern = 0xFF;    // Mode 1 is all pins high in RX.  For TX lower the high pins marked in variable pattern
             else 
                 pattern = ~pattern & 0xFF;
         }
-        else if (EEPROM.read(PORTC_IS_PTT) == 2)   // All pins at 0 in RX, high pins in pattern go HIGH in TX only
+        else if (meter_config.read(PORTC_IS_PTT) == 2)   // All pins at 0 in RX, high pins in pattern go HIGH in TX only
         {
             if (PTT_IN_state == RX)
                 pattern = 0;          // PTT_IN_state is the state of RX or TX.                
@@ -4139,7 +4706,22 @@ uint8_t enet_read(void)
           rx_buffer[count] = '\0';
           IPAddress sender_ip = Udp.remoteIP();
           uint16_t sender_port = Udp.remotePort();
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_FILE_CONFIG) && (defined(RFPM_METER_UDP_MIGRATION) || defined(RFPM_METER_UDP_RESTORE))
+          if (strncmp((char *)rx_buffer, "RFPM_MAINT_ACK_V1,", 18) == 0) {
+              if (meter_maintenance_reboot.pending() && sender_ip == meter_maintenance_peer &&
+                  sender_port == meter_maintenance_port &&
+                  meter_maintenance_reboot.acknowledge((char *)rx_buffer, count, millis())) {
+                  char response[48];
+                  const int length = snprintf(response, sizeof response, "%s,ACCEPTED", (char *)rx_buffer);
+                  if (length <= 0 || (size_t)length >= sizeof response ||
+                      !Udp.beginPacket(sender_ip, sender_port) ||
+                      Udp.write((const uint8_t *)response, length) != (size_t)length || !Udp.endPacket())
+                      DBG_Serial.println("ENET maintenance acknowledgement confirmation failed");
+              }
+              return 0;
+          }
+#endif
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
           char recovery_response[128];
           if (RFPM_RecoveryStatus::response((char *)rx_buffer, count, "meter-v1",
                                             meter_snapshot_mac, meter_recovery_status,
@@ -4152,14 +4734,201 @@ uint8_t enet_read(void)
               return 0;
           }
 #endif
+#if defined(RFPM_METER_FILE_CONFIG) && (defined(RFPM_METER_UDP_MIGRATION) || defined(RFPM_METER_UDP_RESTORE))
+          if (meter_maintenance_reboot.pending()) return 0;
+#endif
+#ifdef RFPM_METER_FILE_CONFIG
+          if (count > 1 && rx_buffer[count - 1] == '\n' &&
+              (strncmp((char *)rx_buffer, "RFPM_CONFIG_RECOVERY_V1", 23) == 0 ||
+               strncmp((char *)rx_buffer, "RFPM_METER_HISTORY_V1", 21) == 0 ||
+               strncmp((char *)rx_buffer, "RFPM_METER_RESTORE_V1", 21) == 0 ||
+               strncmp((char *)rx_buffer, "RFPM_METER_MIGRATE_V1", 21) == 0 ||
+               strncmp((char *)rx_buffer, "RFPM_METER_LEGACY_V1", 20) == 0))
+              rx_buffer[--count] = '\0';
+#ifdef RFPM_METER_UDP_RESTORE
+          char config_recovery_response[160];
+          bool recovery_reboot = false;
+          if (MeterConfigRecovery::response(
+                  (char *)rx_buffer, count, meter_snapshot_mac, meter_recovery_status,
+                  []() {
+                      meter_inhibit_outputs();
+                      meter_config.clear();
+                  },
+                  [](bool keep_new) {
+                      lfs_t *filesystem = meter_config_storage.filesystem();
+                      if (!filesystem) return MeterConfigRecovery::Outcome::Unknown;
+                      RFPM_ConfigStore<METER_EEPROM_IMAGE_SIZE> store(*filesystem, 1);
+                      if (!store.resolve_interrupted(keep_new, meter_file_image_valid))
+                          return MeterConfigRecovery::Outcome::Unknown;
+                      return MeterConfigRecovery::Outcome::Resolved;
+                  },
+                  [](size_t version) {
+                      lfs_t *filesystem = meter_config_storage.filesystem();
+                      if (!filesystem) return MeterConfigRecovery::Outcome::Unknown;
+                      RFPM_ConfigStore<METER_EEPROM_IMAGE_SIZE> store(*filesystem, 1);
+                      if (!store.recover_invalid_active(version, meter_file_image_valid))
+                          return MeterConfigRecovery::Outcome::RecoveryRequired;
+                      return MeterConfigRecovery::Outcome::Recovered;
+                  },
+                  config_recovery_response, sizeof config_recovery_response, recovery_reboot))
+          {
+              const size_t length = strlen(config_recovery_response);
+              bool sent = false;
+              if (length && Udp.beginPacket(sender_ip, sender_port)) {
+                  const size_t written = Udp.write((const uint8_t *)config_recovery_response, length);
+                  sent = Udp.endPacket() && written == length;
+              }
+              if (!sent) DBG_Serial.println("ENET config recovery response failed");
+              if (recovery_reboot)
+                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count);
+              return 0;
+          }
+          char history_response[256];
+          if (meter_history_session.handle(
+                  (char *)rx_buffer, count, sender_ip, sender_port, millis(),
+                  (meter_output_allowed() && meter_recovery_status == RFPM_RecoveryStatus::State::Ready) ||
+                      meter_recovery_status == RFPM_RecoveryStatus::State::InvalidImage,
+                  meter_snapshot_mac, PROG_VERSION "-file-dev1",
+                  [](size_t version, uint8_t *image, size_t size) {
+                      lfs_t *filesystem = meter_config_storage.filesystem();
+                      if (!filesystem || size != METER_EEPROM_IMAGE_SIZE) return false;
+                      RFPM_ConfigStore<METER_EEPROM_IMAGE_SIZE> store(*filesystem, 1);
+                      return store.load_version(version, image, meter_file_image_valid) ==
+                             RFPM_ConfigStore<METER_EEPROM_IMAGE_SIZE>::Status::Ready;
+                  },
+                  history_response, sizeof history_response))
+          {
+              const size_t length = strlen(history_response);
+              if (!length || !Udp.beginPacket(sender_ip, sender_port) ||
+                  Udp.write((const uint8_t *)history_response, length) != length || !Udp.endPacket())
+                  DBG_Serial.println("ENET history response failed");
+              return 0;
+          }
+          char restore_response[160];
+          bool restore_reboot = false;
+          if (meter_restore_session.handle(
+                  (char *)rx_buffer, count, sender_ip, sender_port, millis(),
+                  meter_snapshot_mac, meter_output_allowed(), meter_recovery_status,
+                  meter_file_image_valid,
+                  [](uint32_t &crc_out) {
+                      if (!meter_file_config || !meter_file_config->image()) return false;
+                      crc_out = RFPM_CRC32::compute(meter_file_config->image(), METER_EEPROM_IMAGE_SIZE);
+                      return true;
+                  },
+                  [](uint32_t expected_before_crc, const uint8_t *candidate, size_t size) {
+                      lfs_t *filesystem = meter_config_storage.filesystem();
+                      if (!filesystem || !meter_file_config || size != METER_EEPROM_IMAGE_SIZE)
+                          return MeterFileRestore::Outcome::Unknown;
+                      RFPM_ConfigStore<METER_EEPROM_IMAGE_SIZE> store(*filesystem, 1);
+                      uint8_t verified[METER_EEPROM_IMAGE_SIZE];
+                      if (store.load_active(verified, meter_file_image_valid) !=
+                              RFPM_ConfigStore<METER_EEPROM_IMAGE_SIZE>::Status::Ready ||
+                          RFPM_CRC32::compute(verified, sizeof verified) != expected_before_crc)
+                          return MeterFileRestore::Outcome::Unknown;
+                      if (memcmp(verified, candidate, sizeof verified) == 0)
+                          return MeterFileRestore::Outcome::Unchanged;
+                      meter_inhibit_outputs();
+                      meter_config.clear();
+                      if (!store.stage(candidate, RFPM_CRC32::compute(candidate, size), meter_file_image_valid) ||
+                          !store.commit(meter_file_image_valid) ||
+                          store.load_active(verified, meter_file_image_valid) !=
+                              RFPM_ConfigStore<METER_EEPROM_IMAGE_SIZE>::Status::Ready ||
+                          memcmp(verified, candidate, sizeof verified) != 0)
+                          return MeterFileRestore::Outcome::Unknown;
+                      return MeterFileRestore::Outcome::Restored;
+                  },
+                  restore_response, sizeof restore_response, restore_reboot))
+          {
+              const size_t length = strlen(restore_response);
+              bool sent = false;
+              if (length && Udp.beginPacket(sender_ip, sender_port)) {
+                  const size_t written = Udp.write((const uint8_t *)restore_response, length);
+                  sent = Udp.endPacket() && written == length;
+              }
+              if (!sent) DBG_Serial.println("ENET file restore response failed");
+              if (restore_reboot)
+                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count);
+              return 0;
+          }
+#endif
+#ifdef RFPM_METER_UDP_MIGRATION
+          char migration_response[160];
+          bool migration_reboot = false;
+          if (MeterMigration::response(
+                  (char *)rx_buffer, count, meter_snapshot_mac, meter_output_allowed(),
+                  meter_recovery_status,
+                  []() {
+                      meter_inhibit_outputs();
+                      meter_config.clear();
+                  },
+                  [](uint32_t expected_crc) {
+                      const auto result = RFPM_ConfigMigration::import_legacy<METER_EEPROM_IMAGE_SIZE>(
+                          meter_config_storage, EEPROM, 1, true, meter_file_image_valid,
+                          [expected_crc](const uint8_t *image, size_t length) {
+                              return length == METER_EEPROM_IMAGE_SIZE &&
+                                     RFPM_CRC32::compute(image, length) == expected_crc;
+                          });
+                      using Result = RFPM_ConfigMigration::Result;
+                      switch (result) {
+                          case Result::ImportedNeedsReboot: return MeterMigration::Outcome::Imported;
+                          case Result::AlreadyConfigured: return MeterMigration::Outcome::AlreadyConfigured;
+                          case Result::UnsupportedLegacy:
+                          case Result::InvalidLegacy: return MeterMigration::Outcome::Invalid;
+                          case Result::BackupFailed: return MeterMigration::Outcome::Mismatch;
+                          case Result::StorageUnavailable:
+                          case Result::RecoveryRequired:
+                          case Result::ConfirmationRequired: return MeterMigration::Outcome::Unavailable;
+                          case Result::WriteOutcomeUnknown: return MeterMigration::Outcome::Unknown;
+                      }
+                      return MeterMigration::Outcome::Unknown;
+                  },
+                  migration_response, sizeof migration_response, migration_reboot))
+          {
+              const size_t length = strlen(migration_response);
+              bool sent = false;
+              if (length && Udp.beginPacket(sender_ip, sender_port)) {
+                  const size_t written = Udp.write((const uint8_t *)migration_response, length);
+                  sent = Udp.endPacket() && written == length;
+              }
+              if (!sent) DBG_Serial.println("ENET migration response failed");
+              if (migration_reboot)
+                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count);
+              return 0;
+          }
+#endif
+          if (count >= 21 && memcmp(rx_buffer, "RFPM_METER_LEGACY_V1,", 21) == 0)
+          {
+              char legacy_response[256];
+              if (meter_recovery_status != RFPM_RecoveryStatus::State::Blank &&
+                  meter_recovery_status != RFPM_RecoveryStatus::State::Unprovisioned) {
+                  const char message[] = "RFPM_METER_LEGACY_V1,INTERLOCK";
+                  snprintf(legacy_response, sizeof legacy_response, "%s,%08lx", message,
+                           static_cast<unsigned long>(MeterSnapshot::crc32(message, sizeof(message) - 1)));
+              } else {
+                  meter_legacy_snapshot.handle((char *)rx_buffer, count, sender_ip, sender_port, millis(),
+                                               meter_snapshot_layout_supported ? EEPROM.length() : 0,
+                                               meter_snapshot_mac, PROG_VERSION "-file-dev1",
+                                               legacy_response, sizeof legacy_response);
+              }
+              const size_t length = strlen(legacy_response);
+              if (!length || !Udp.beginPacket(sender_ip, sender_port) ||
+                  Udp.write((const uint8_t *)legacy_response, length) != length || !Udp.endPacket())
+                  DBG_Serial.println("ENET legacy snapshot response failed");
+              return 0;
+          }
+#endif
           if (count > (int)(sizeof(MeterSnapshot::prefix) - 1) &&
               memcmp(rx_buffer, MeterSnapshot::prefix, sizeof(MeterSnapshot::prefix) - 1) == 0 &&
               rx_buffer[count - 1] == '\n')
               rx_buffer[--count] = '\0';
           char snapshot_response[256];
           bool snapshot_handled;
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
-          if (!meter_output_allowed() && count >= (int)(sizeof(MeterSnapshot::prefix) - 1) &&
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
+          if ((!meter_output_allowed()
+#ifdef RFPM_METER_FILE_CONFIG
+               || !meter_snapshot
+#endif
+               ) && count >= (int)(sizeof(MeterSnapshot::prefix) - 1) &&
               memcmp(rx_buffer, MeterSnapshot::prefix, sizeof(MeterSnapshot::prefix) - 1) == 0) {
               const char message[] = "RFPM_METER_V1,INTERLOCK";
               snprintf(snapshot_response, sizeof(snapshot_response), "%s,%08lx", message,
@@ -4167,10 +4936,18 @@ uint8_t enet_read(void)
               snapshot_handled = true;
           } else
 #endif
+#ifdef RFPM_METER_FILE_CONFIG
+          snapshot_handled = meter_snapshot && meter_snapshot->handle(
+                                    (char *)rx_buffer, count, sender_ip, sender_port, millis(),
+                                    meter_snapshot_layout_supported ? METER_EEPROM_IMAGE_SIZE : 0,
+                                    meter_snapshot_mac, PROG_VERSION "-file-dev1",
+                                    snapshot_response, sizeof(snapshot_response));
+#else
           snapshot_handled = meter_snapshot.handle((char *)rx_buffer, count, sender_ip, sender_port, millis(),
                                     meter_snapshot_layout_supported ? EEPROM.length() : 0,
                                     meter_snapshot_mac, PROG_VERSION "-recovery-dev1",
                                     snapshot_response, sizeof(snapshot_response));
+#endif
           if (snapshot_handled)
           {
               const size_t length = strlen(snapshot_response);
@@ -4179,29 +4956,46 @@ uint8_t enet_read(void)
                   DBG_Serial.println("ENET snapshot response failed");
               return 0;
           }
-          if (count >= (int)(sizeof(sdata) - (pSdata2 - sdata)))
+          const char keepalive_message[] = "RFPM_KEEPALIVE";
+          const char subscribe_message[] = "RFPM_SUBSCRIBE";
+          const bool keepalive = count == (int)(sizeof(keepalive_message) - 1) &&
+                                 memcmp(rx_buffer, keepalive_message, sizeof(keepalive_message) - 1) == 0;
+          const bool subscribe = count == (int)(sizeof(subscribe_message) - 1) &&
+                                 memcmp(rx_buffer, subscribe_message, sizeof(subscribe_message) - 1) == 0;
+          if (keepalive || subscribe)
           {
-              DBG_Serial.println("ENET packet too large for command buffer");
+              if (!keepalive || !enet_caller_known) {
+                  enet_caller_ip = sender_ip;
+                  enet_caller_port = sender_port;
+                  enet_caller_known = true;
+              }
               return 0;
           }
-          bool keepalive = strcmp((char *)rx_buffer, "RFPM_KEEPALIVE") == 0;
-          if (!keepalive || !enet_caller_known)
-          {
-              enet_caller_ip = sender_ip;
-              enet_caller_port = sender_port;
-              enet_caller_known = true;
-          }
-          if (keepalive || strcmp((char *)rx_buffer, "RFPM_SUBSCRIBE") == 0)
+          if (count < 2 || rx_buffer[count - 1] != '\n') {
+              DBG_Serial.println("ENET command must be a complete line");
               return 0;
-          rx_count = count;          
+          }
+          for (int i = 0; i < count - 1; ++i) {
+              const uint8_t byte = rx_buffer[i];
+              if ((byte < 0x20 && !(byte == '\r' && i == count - 2)) || byte > 0x7e) {
+                  DBG_Serial.println("ENET command contains invalid framing");
+                  return 0;
+              }
+          }
+          if (pSdata1 != pSdata2 || count >= (int)sizeof(sdata)) {
+              DBG_Serial.println("ENET command buffer busy or too small");
+              return 0;
+          }
+          enet_caller_ip = sender_ip;
+          enet_caller_port = sender_port;
+          enet_caller_known = true;
+          rx_count = count;
           DBG_Serial.println(rx_count);
           DBG_Serial.println((char *) rx_buffer);
-          
-          // initially p1 = p2.  parser will move p1 up to p2 and when they are equal, buffer is empty, parser will reset p1 and p2 back to start of sData         
-          memcpy(pSdata2, rx_buffer, rx_count+1);   // append the new buffer data to current end marked by pointer 2        
-          pSdata2 += rx_count;                      // Update the end pointer position. The function processing chars will update the p1 and p2 pointer             
-          rx_count = pSdata2 - pSdata1;             // update count for total unread chars. 
-          //DBG_Serial.println(rx_count);  
+
+          pSdata1 = pSdata2 = sdata;
+          memcpy(sdata, rx_buffer, rx_count + 1);
+          pSdata2 += rx_count;
      }
      rx_buffer[0] = '\0';
      return rx_count;
@@ -4209,7 +5003,7 @@ uint8_t enet_read(void)
 
 uint8_t enet_write(uint8_t *tx_buffer, uint8_t tx_count)
 {   
-    if (enet_ready && enet_caller_known && EEPROM.read(ENET_ENABLE))
+    if (enet_ready && enet_caller_known && meter_config.read(ENET_ENABLE))
     {
         //DBG_Serial.print("ENET Write: ");
         //DBG_Serial.println((char *) tx_buffer);
@@ -4240,6 +5034,10 @@ void enet_start(void)
     // GPIO control (PTT, band decoding) is never delayed by networking.
     Ethernet.begin(mac, 0, 1000);
     enet_stack_started = 1;
+#ifdef RFPM_METER_FILE_CONFIG
+    enet_start_time = millis();
+    enet_recovery_static_tried = false;
+#endif
 }
 
 /*  Mod required for NativeEthernet.cpp file in Ethernet.begin class.  
@@ -4591,7 +5389,7 @@ uint8_t Nex_enet_write(uint8_t *tx_buffer)
 {  
     IPAddress remote_ip(192, 168, ip_adr1, dest_ip_adr0); // use EEPROM stored values
 
-    if (enet_ready & EEPROM.read(ENET_ENABLE))   // skip if no enet connection
+    if (enet_ready & meter_config.read(ENET_ENABLE))   // skip if no enet connection
     {
         DBG_Serial.print("Data to Remote Nextion Display via UDP: ");
         DBG_Serial.println((char *) tx_buffer);

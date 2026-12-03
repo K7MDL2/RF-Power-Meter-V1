@@ -82,6 +82,25 @@ def prepare_restore(device, host, port, candidate_path, pre_restore_path):
     return candidate_snapshot, current_snapshot
 
 
+def prepare_rotator_file_migration(host, port, original_path, current_path):
+    """Compare legacy EEPROM with a pre-upload backup; never write the device."""
+    original = rotator_backup.validate_backup(rotator_backup.read_backup(original_path))
+    validate_candidate_image("rotator", bytes.fromhex(original["eeprom_hex"]))
+    current = rotator_backup.read_legacy_rotator(host, port)
+    if original["hardware_id"] != current["hardware_id"]:
+        raise ValueError("Backup hardware ID does not match the target device")
+    if original["eeprom_hex"] != current["eeprom_hex"]:
+        raise ValueError("Legacy EEPROM bytes do not match the pre-upload backup")
+    rotator_backup.write_backup(current_path, current)
+    return original, current
+
+
+def read_validated_rotator_backup(path):
+    snapshot = rotator_backup.validate_backup(rotator_backup.read_backup(path))
+    validate_candidate_image("rotator", bytes.fromhex(snapshot["eeprom_hex"]))
+    return snapshot
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Read-only restore preflight; does not write device EEPROM.")

@@ -68,6 +68,10 @@ class MeterProtocol:
         if self.capture is None or self.capture_error is not None:
             return
         if message == "150":
+            if (len(fields) == 4 and fields[2] == "ERROR" and
+                    re.fullmatch(r"[0-9]{1,2}", fields[3]) and int(fields[3]) < LEGACY_ROWS):
+                self.capture_error = f"Meter rejected calibration table row {fields[3]}"
+                return
             if len(fields) != 9 or not fields[2]:
                 self.capture_error = "Malformed calibration table row"
                 return

@@ -1,0 +1,286 @@
+# Changelog & Development Notes
+
+This file contains detailed development notes, experimental build flags, bench
+test results, and historical release logs moved from [README.md](./README.md).
+For user-facing upgrade instructions, see
+[MIGRATION_GUIDE_3_1.md](./MIGRATION_GUIDE_3_1.md).
+
+---
+
+## Unreleased v3.1.0 — Experimental Backups & Versioned LittleFS Configuration
+
+### Architecture & Storage Direction
+
+- Archived the older standalone EEPROM restore and USB-write prototypes.
+- Adopted versioned LittleFS configuration (`RFPM_ConfigStore`): stage and
+  verify a candidate file, retain the previous five configurations (files `1`–`5`,
+  with file `0` active), and reboot to load the active file.
+- An interrupted directory exchange or corrupt active file leaves outputs
+  inhibited until the operator explicitly runs manual recovery (`KEEP_NEW`,
+  `KEEP_OLD`, or `REPAIR_V1`–`REPAIR_V5`). No automatic fallback is performed.
+- `RFPM_ConfigMigration::import_legacy` checks legacy meter or rotator EEPROM
+  bytes, requires explicit confirmation and a verified-backup match, leaves
+  EEPROM untouched, and never silently imports over an existing or damaged file.
+- Flash layout uses `RFPM_ConfigStorage` (64 × 4 KiB sectors at flash offset
+  `0x740000`). This overlaps the older experimental recovery-image filesystem
+  geometry; the two cannot be used together.
+- `RFPM_RecoveryStorageArea` enforces compile-time bounds rejecting regions
+  below `0x740000` or extending into the Teensy 4.1 EEPROM-emulation region
+  (`0x7C0000`). This does not verify the physical device or prevent an uploader
+  from erasing reserved flash.
+- Teensy 4.1 core flash primitives (`eepromemu_flash_write` / erase)
+  unconditionally re-enable interrupts on return; all flash writes must be
+  serialized in main-loop context with interrupts enabled and outputs inhibited.
+
+### Build Requirements & Flash Guards
+
+- Development wattmeter and rotator firmware require the in-repository
+  `RFPM_Recovery` Arduino library (`--library RFPM_Recovery` with Arduino CLI,
+  or install the folder in Arduino IDE).
+- Guarded experimental builds require the supplemental linker script
+  `RFPM_Recovery\rfpm_teensy41_flash_guard.ld` appended to the Teensy 4.1 linker
+  script:
+
+```powershell
+--build-property 'build.flags.ld=-Wl,--gc-sections,--relax,--no-warn-rwx-segments "-T{build.core.path}\imxrt1062_t41.ld" "-TC:\path\to\RFPM_Recovery\rfpm_teensy41_flash_guard.ld"'
+```
+
+- Offline HEX address verification:
+
+```powershell
+python Desktop_App_190\firmware_hex_guard.py <firmware.hex>
+```
+
+  Neither the linker guard nor the HEX check prevents an upload or proves
+  uploader erase behavior. Do not upload firmware while a recovery is pending.
+
+### Wattmeter File-Backed Configuration & Snapshots
+
+- **Read-only EEPROM snapshot (`RFPM_METER_V1`)**: Captures bytes `0`–`903`
+  (`meter-v1` layout) incrementally over UDP without changing the telemetry
+  recipient; writes invalidate an in-progress capture. Command-line client:
+  `python Desktop_App_190\meter_backup.py 192.168.2.190 meter-backup.json`.
+- **Opt-in file-backed mode (`RFPM_METER_FILE_CONFIG`)**: Disabled by default;
+  mutually exclusive with `RFPM_METER_RECOVERY_INTERLOCK` and `RESET_EEPROM`.
+  - Loads active configuration from LittleFS file `0` into an in-memory 904-byte
+    runtime view (`RFPM_MeterRuntimeConfig`) with the four automatic
+    operating-state bytes (`OP_MODE_OFFSET`, `COUPLERSETNUM_OFFSET`,
+    `SER_DATA_OUT_OFFSET`, `ENET_DATA_OUT_OFFSET`) overlaid from EEPROM so band
+    changes and streaming toggles do not rotate configuration history.
+  - Configuration writes (`write_Arduino_EEPROM`, `meter_update_setting`) batch
+    into a validated candidate image (`RFPM_MeterImageWriter` +
+    `RFPM_MeterFileConfig::save_encoded`). Unchanged saves are no-ops without
+    history rotation or reboot; changed saves inhibit outputs atomically, stage,
+    commit, verify readback, and reboot.
+  - Numeric settings are formatted with bounds checks before writing; non-finite
+    values reject the save. The legacy 4-byte ASCII format still truncates values
+    that do not fit, emitting a debug warning when truncation changes the stored
+    numeric value.
+  - Factory reset (`reset_EEPROM`) resets both file `0` and the four separate
+    EEPROM operating-state bytes.
+  - When file configuration is unavailable, outputs are atomically inhibited
+    (`meter_inhibit_outputs`) and recovery Ethernet is enabled using
+    non-blocking DHCP with a link-checked fallback to the compiled default IP
+    (`192.168.2.190`), even if `ENET_ENABLE` was `0`.
+  - Active file snapshots use layout `meter-file-v1` (distinct from EEPROM
+    `meter-v1`); legacy EEPROM snapshots (`RFPM_METER_LEGACY_V1`) are available
+    only when storage is `BLANK` or `UNPROVISIONED`.
+- **Optional UDP maintenance flags (`RFPM_METER_UDP_MIGRATION`,
+  `RFPM_METER_UDP_RESTORE`)**: Add unauthenticated legacy EEPROM migration
+  (`RFPM_METER_MIGRATE_V1`), chunked 32-byte RAM-staged file restore
+  (`RFPM_METER_RESTORE_V1`), chunked history read (`RFPM_METER_HISTORY_V1`,
+  versions `1`–`5`), and manual recovery (`RFPM_CONFIG_RECOVERY_V1`: `KEEP_NEW`,
+  `KEEP_OLD`, `REPAIR_V1`–`REPAIR_V5`), all with `RFPM_MAINT_ACK_V1` reboot
+  acknowledgement and a 5-second fallback timer. All requests fit within the
+  128-byte `rx_buffer`.
+- **Meter bench test results (isolated hardware `04e9e50d632c`, no external
+  devices connected)**:
+  - Verified pre-upload EEPROM backup (`CRC32 8ff11b92`), guarded firmware
+    upload (`HEX 0x60000000–0x6006efff`), `BLANK` boot state and `INTERLOCK` on
+    active snapshot, post-upload legacy snapshot match (`0.11s`), migration to
+    file `0` + reboot + active verification (`12.14s`), active `meter-file-v1`
+    backup (`1.61s`), legacy snapshot rejection while `READY`, unchanged chunked
+    restore (`7.70s`, no reboot/history rotation), changed chunked restore
+    (`METERID 101 -> 102`, `18.12s`, history v1 verified `CRC32 8ff11b92`), and
+    history rollback from v1 back to original calibration data (`23.22s`, final
+    state `READY`, `CRC32 8ff11b92`).
+  - Not yet hardware-tested on the meter: power-loss interruption recovery,
+    factory reset, and physical RF keying / relay load safety.
+
+### Rotator File-Backed Configuration & Snapshots
+
+- **Read-only EEPROM snapshot (`RFPM_SNAPSHOT_V1`)**: Captures bytes `0`–`17`
+  (`rotator-v1` layout; presets are not in EEPROM) without acquiring or changing
+  the rotator control lease. Command-line client:
+  `python Desktop_App_190\rotator_backup.py 192.168.2.189 rotator-backup.json`
+  (add `--legacy` for unprovisioned file-config builds).
+- **Opt-in file-backed mode (`RFPM_ROTATOR_FILE_CONFIG`)**: Disabled by default;
+  mutually exclusive with `RFPM_ROTATOR_RECOVERY_INTERLOCK`. Loads settings from
+  file `0`, stops motion before flash writes, and inhibits motion on missing,
+  damaged, or interrupted configuration.
+- **Optional UDP maintenance flags (`RFPM_ROTATOR_UDP_MIGRATION`,
+  `RFPM_ROTATOR_UDP_RESTORE`)**: Add unauthenticated legacy import, file restore,
+  history rollback (versions `1`–`5`), and manual recovery (`KEEP_NEW`,
+  `KEEP_OLD`, `REPAIR_V1`–`REPAIR_V5`) with `RFPM_MAINT_ACK_V1` reboot
+  acknowledgement and a 5-second fallback timer.
+- **Rotator bench test results (isolated hardware `04e9e50bad22`, motor power
+  disconnected)**:
+  - Verified migration, changed and unchanged restores, acknowledgment
+    confirmations, simulated lost-reply and lost-confirmation unknown-outcome
+    diagnostics with read-only verification, history rotation, and persistence
+    across firmware upload.
+  - Not yet hardware-tested on the rotator: physical motor/relay safety,
+    interrupted-write recovery, and general uploader preservation.
+
+### Experimental Interlocks, Boot Status & Input Hardening
+
+- **Compile-time EEPROM interlocks** (`RFPM_METER_RECOVERY_INTERLOCK`,
+  `RFPM_ROTATOR_RECOVERY_INTERLOCK`): Disabled in normal builds; require a ready
+  journal with no retained restore binding and structural validation before
+  enabling outputs. Not a complete restore safeguard.
+- **Boot-status query (`RFPM_RECOVERY_V1`)**: Read-only UDP query via
+  `python Desktop_App_190\recovery_status.py <meter|rotator> <ip>`. Reports
+  `READY`, `PENDING`, `RECOVERY_REQUIRED`, `UNPROVISIONED`, `BLANK`,
+  `UNAVAILABLE`, `ERROR`, or `INVALID_IMAGE`.
+- **Meter input & calibration output hardening**:
+  - Normal USB input assembles one bounded line at a time separately from
+    Ethernet and discards invalid/oversized lines through newline.
+  - Meter UDP commands require one complete newline-terminated line per
+    datagram; malformed or multi-command datagrams are rejected without
+    redirecting telemetry.
+  - Calibration-table output (`print_cal_table`) rejects invalid/oversized rows
+    with `150,ERROR,<row-index>` instead of emitting truncated records.
+  - Pre-3.0 protocol identification uses command `51`; partial pre-3.0 capture
+    and offline review (`legacy_meter_migration.py`) assist upgrades from
+    pre-3.0 firmware.
+- **Unintegrated host-only prototypes**: Retained full-EEPROM (4,284-byte)
+  before-image helper (`eeprom_backup.py`), USB line-framing and epoch-bound
+  read-only status prototypes (`RFPM_USBRecovery*.h`), and read-only restore
+  preflight (`eeprom_restore.py`).
+- **Desktop UX & window persistence**:
+  - Main window, startup dialog, config/table/rotator editors, debug log, and
+    backup/inspection windows remember positions independently in JSON files
+    beside the script/executable.
+  - Windows consoleless launch via `Desktop_App_190\pyRFPowerMeter.pyw` with
+    portable **File → Show Debug Log** viewer.
+  - Asynchronous meter reset with 5-second timeout (not transaction-bound).
+
+---
+
+## 12/1/2026 — v3.0.0 — Networking, PTT and Startup Configuration
+
+1. Teensy wattmeter and rotator obtain addresses via DHCP; use DHCP
+   reservations per MAC (printed on the serial console at startup). EEPROM
+   layout and calibration are unchanged.
+2. All networking is non-blocking: DHCP runs in the background and local GPIO
+   control (PTT, band decoding, rotor movement, stall detection) never waits on
+   networking. Recovers automatically from cable pulls.
+3. UDP replies and telemetry go to the latest caller's source IP/port; desktop
+   apps use one auto-assigned local port with subscribe/keepalive messages. The
+   rotator grants exclusive control to the first caller (10-second lease,
+   released on exit); other callers get `RTR1-BUSY`.
+4. Wattmeter PTT input is interrupt-driven: outputs switch ~5 ms after input
+   settles (3 ms debounce + 2 ms amp/transverter sequencing) independent of loop
+   activity. Release to RX always unkeys, even on an invalid band input. Nextion
+   shows TX (red) / RX (green) from the hardware PTT path.
+5. Desktop startup dialog adds an optional meter IP address entry and saves
+   selections (port, meter ID, meter IP) to a JSON config file with Browse
+   support.
+6. Fixed a rotator `teensyMAC()` buffer overflow that could corrupt memory and
+   hang startup.
+7. **Breaking change**: This UDP protocol is not compatible with pre-3.0
+   firmware or desktop apps; update firmware and desktop apps together. No
+   wattmeter telemetry is sent until a client contacts it.
+
+---
+
+## 11/24/2026 — v2.8.2
+
+1. Improvements around RF power measurement speed and accuracy.
+2. Improved forward and reflected power calibration and synchronized both
+   desktop apps.
+3. Improved SSB peak sampling, power display response, and TX display update
+   rates (PEP-style measurement and display).
+4. Lowered Forward Power display threshold from 10 W to 1 W (`< 1 W` displays 0
+   to block noise).
+5. Faster desktop and Nextion updates during TX, slower in RX to reduce CPU and
+   network/USB traffic when idle.
+
+---
+
+## 7/27/2026 — v2.8.1
+
+1. Cleaned up debug/output messages.
+2. Improved UDP and serial busy/spin timeouts to reduce CPU usage.
+
+---
+
+## 6/28/2026 — v2.8 — Band Decoder Connections and Serial Port Selection
+
+1. Decoder responds to the last IP address it receives a remote command from
+   instead of a hard-coded desktop IP.
+2. Desktop app restricts Windows serial port selection to valid USB serial ports
+   and accepts Linux `/dev/ttyXXX` ports.
+
+---
+
+## 5/13/2026 — Headless Band Decoder Branch
+
+- Added `#ifdef` guards (`ADS1115_ADC`, `ENET`, `NEXTION`, `SSD1306_OLED`) for
+  headless Teensy 4.0/4.1 band-decoder-only builds with off-the-shelf opto
+  modules while retaining USB remote configuration.
+
+---
+
+## 5/8/2024 — 160M through 10GHz Band Support & Table Editor
+
+- Expanded firmware to 20 predefined ham bands (160M–10GHz) plus `HF` (commands
+  230–250).
+- Added **Edit Meter Table** window in `Desktop_App_190` with scrolling 20-band
+  list and moved global Temp/HV/12V/Current calibration fields there.
+
+---
+
+## 4/28/2024 — Multi-Instance Desktop App & Linux Support
+
+- Added `Desktop_App_190` as a second independent desktop instance (Meter ID
+  101) with configurable `HIDE_POWER_INFO` modes (`0`, `1`, `2`).
+- Verified Python desktop app on Linux Mint.
+
+---
+
+## 2022–2023 — PCB V1 Hardware, Configurable IP & Field Testing
+
+- **7/2/2023**: Tuned telemetry rate to eliminate sluggish PTT and command
+  responses.
+- **10/30/2022**: Added EEPROM-stored IP subnet/host bytes (`IP_ADR1`,
+  `MY_IP_ADR0`, `DEST_IP_ADR0`).
+- **9/8/2022**: Fixed EEPROM read bug for temperature scaling factor.
+- **4/15/2022**: Installed PCB V1 in metal enclosure; invalid band inputs
+  (`0x00`, `0x30`, `0xFF`, `0x3F`) block PTT; fixed Ethernet retry slowdown.
+- **4/11/2022**: Field tested at 500 W on 144 MHz and 222 MHz SSB; PCB Rev 0.04
+  updates (footprint fixes, 12 V on DB15 pin 15, internal watchdog timer).
+- **4/9/2022**: Initial opto-coupled PCB V1 design for high-RFI environments
+  with combo Ethernet/USB2 jack and 2× PTT outputs.
+
+---
+
+## 2020–2021 — Initial Releases (v1.00–v2.5)
+
+- **v2.5 (1/1/2021 – 2/10/2021)**: Added Teensy 4.1 UDP Rotator Controller
+  (stall detection, limits, slowdown, 10 presets), ADS1115 16-bit ADC support
+  (400 kHz I2C, single-shot mode), and initial Ethernet UDP support.
+- **v2.4 (12/12/2020 – 12/29/2020)**: First working port from PSoC5LP to Teensy
+  4.1; added full 3-port Band Decoder (Ports A/B/C, 5 translation modes,
+  Follow-PTT, 2nd sequenced PTT output, OTRSP serial decoding, SSD1306 OLED).
+- **v2.3 (11/6/2020)**: Added LoRa remote Nextion link (PSoC5), SWR TX/RX
+  transient spike suppression, 28 V / 14 V / current / temperature telemetry
+  (message 171) and calibration commands (84–88), and titlebar-hide mode.
+- **v2.2 (7/27/2020)**: Added N1MM+ OTRSP AUX1/AUX2 serial decoding on PSoC5.
+- **v2.0–v2.1 (7/2020)**: Release V2 rollup and 2.4"/3.5" Nextion touchscreen
+  support.
+- **v1.00–v1.02 (5/2020)**: Initial M5Stack/Nano/PSoC5LP RF Power Meter with
+  11 bands and comma-separated string protocol (v1.02+ protocol incompatible with
+  v1.00/1.01).
+
+See also the [GitHub Wiki Revision History](https://github.com/K7MDL2/RF-Power-Meter-V1/wiki/Revision-History).

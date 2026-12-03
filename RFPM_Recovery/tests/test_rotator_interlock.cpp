@@ -7,6 +7,7 @@
 #include <string>
 #include "RFPM_RestoreValidation.h"
 #include "RFPM_RecoveryStatus.h"
+#include "RFPM_EEPROMCapture.h"
 
 #define RFPM_ROTATOR_RECOVERY_INTERLOCK
 #define LED 13
@@ -43,6 +44,14 @@ struct FakeEEPROM {
     void write(int address, uint8_t value) { bytes[address] = value; ++writes; }
     void update(int address, uint8_t value) { bytes[address] = value; ++writes; }
 } EEPROM;
+using RotorFullEEPROMCapture = RFPM_FullEEPROMCapture<4284, 128>;
+RotorFullEEPROMCapture rotor_full_capture;
+RFPM_EEPROMWriteRevision rotor_eeprom_revision;
+RFPM_EEPROMWriteGate rotor_eeprom_gate;
+RFPM_EEPROMWriteObservers<RotorFullEEPROMCapture, RFPM_EEPROMWriteRevision>
+    rotor_eeprom_observers(rotor_full_capture, rotor_eeprom_revision);
+RFPM_TrackedEEPROM<FakeEEPROM, decltype(rotor_eeprom_observers)>
+    rotor_eeprom(EEPROM, rotor_eeprom_observers);
 struct lfs_t {};
 struct RFPM_RecoveryStorage {
     enum class MountResult { Mounted, Blank, Unavailable };
@@ -53,12 +62,16 @@ struct RFPM_RecoveryStorage {
 } rotor_recovery_storage;
 struct RFPM_Recovery {
     enum class State { Unprovisioned, Ready, Pending, Error };
+    enum class ReadyBinding { Absent, Present, Error };
     enum class Device { RotatorV1 };
     static State simulated;
+    static ReadyBinding binding;
     RFPM_Recovery(lfs_t &, Device) {}
     State state() { return simulated; }
+    ReadyBinding ready_binding() { return binding; }
 };
 RFPM_Recovery::State RFPM_Recovery::simulated = RFPM_Recovery::State::Ready;
+RFPM_Recovery::ReadyBinding RFPM_Recovery::binding = RFPM_Recovery::ReadyBinding::Absent;
 bool rotor_recovery_ready = false;
 RFPM_RecoveryStatus::State rotor_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
 uint8_t DBG = 0, MoveRotor = STOP, MovetoPreset = OFF, last_motion_state = 0;
@@ -171,6 +184,17 @@ int main() {
     }
     RFPM_Recovery::simulated = State::Ready;
     EEPROM.bytes[0] = 'G';
+    for (auto binding : {RFPM_Recovery::ReadyBinding::Present, RFPM_Recovery::ReadyBinding::Error}) {
+        RFPM_Recovery::binding = binding;
+        loaded = saved = EEPROM.writes = EEPROM.reads = 0;
+        setup();
+        assert(!rotor_motion_allowed() && EEPROM.reads == 0);
+        assert(loaded == 0 && saved == 0 && EEPROM.writes == 0);
+        assert(rotor_recovery_status == (binding == RFPM_Recovery::ReadyBinding::Present ?
+               RFPM_RecoveryStatus::State::RecoveryRequired : RFPM_RecoveryStatus::State::Error));
+        assert_off();
+    }
+    RFPM_Recovery::binding = RFPM_Recovery::ReadyBinding::Absent;
     EEPROM.bytes[4] = EEPROM.bytes[2];
     EEPROM.bytes[5] = EEPROM.bytes[3];
     loaded = saved = EEPROM.writes = 0;
@@ -246,4 +270,21 @@ int main() {
     assert(latch[ROTOR_AC_POWER_PIN] && !latch[RIGHT_SLOW_PIN]);
     allOff();
     assert_off();
+
+    assert(rotor_full_capture.begin(4284));
+    const uint64_t before_reset = rotor_eeprom_revision.revision();
+    assert(rotor_eeprom_gate.exclusive([&] {
+        command("100,120,139,82,\n");
+        return true;
+    }));
+    assert(status == "RTR1-ERROR - EEPROM write blocked by recovery");
+    assert(!rotor_motion_allowed() && reboots == 0 && EEPROM.bytes[0] == 'G');
+    assert(rotor_recovery_status == RFPM_RecoveryStatus::State::Error);
+    assert(rotor_eeprom_revision.unchanged(before_reset));
+    assert_off();
+    rotor_recovery_ready = true;
+    command("100,120,139,82,\n");
+    assert(rotor_full_capture.state() == RotorFullEEPROMCapture::State::Changed);
+    assert(!rotor_eeprom_revision.unchanged(before_reset));
+    assert(EEPROM.bytes[0] == 'R' && reboots == 1);
 }

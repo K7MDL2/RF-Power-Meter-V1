@@ -389,8 +389,27 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.print(cmd1);                            
                             Serial.print("  Set Rotor_StopBand = ");
                             Serial.println(cmd2);
-                            if (cmd2 == 'R')
-                                EEPROM.write(0, 'R');   // make it not a 'G'.  'G' means EEPROM has been programmed. Anything else forces an overwite.
+                            if (cmd2 == 'R'
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+                                || strcmp(cmd_str, "R") == 0
+#endif
+                            ) {
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+                                if (!rotor_save_file_config(rotor_factory_image)) return;
+#else
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+                                if (!rotor_eeprom_gate.write([] {
+                                    rotor_eeprom.write(0, 'R');
+                                    return true;
+                                })) {
+                                    rotor_eeprom_write_rejected();
+                                    return;
+                                }
+#else
+                                rotor_eeprom.write(0, 'R');   // make it not a 'G'.  'G' means EEPROM has been programmed. Anything else forces an overwite.
+#endif
+#endif
+                            }
                             delay(5);
                             //resetFunc();  // now reset so it can test for the 'G' at startup
                             reboot();
@@ -834,7 +853,7 @@ void set_pins(void)
 {
     pinMode(LED, OUTPUT);
     digitalWrite(LED, OFF);
-#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+#if defined(RFPM_ROTATOR_RECOVERY_INTERLOCK) || defined(RFPM_ROTATOR_FILE_CONFIG)
     // Teensy digitalWrite() on an input changes its pull resistor, not its output latch.
     digitalWriteFast(ROTOR_AC_POWER_PIN, 0);
     digitalWriteFast(LEFT_FAST_PIN, 1);
@@ -865,18 +884,36 @@ void set_pins(void)
 
 void set_EE_Vars(void)
 {
-    EEPROM.put(2, map_pos_low_Counts); // Store high and low bytes into EEPROM
-    EEPROM.put(4, map_pos_high_Counts); // Store high and low bytes into EEPROM                              
-    EEPROM.put(6, manual_limit_CW); // Store high and low bytes into EEPROM                
-    EEPROM.put(8, manual_limit_CCW); // Store high and low bytes into EEPROM                
-    EEPROM.put(10, RotorAZ_StartPos); // Store high and low bytes into EEPROM                
-    EEPROM.put(12, STALL_DETECT_DISTANCE); // Store byte into EEPROM                                            
-    EEPROM.put(13, STALL_TIMEOUT); // Store high and low bytes into EEPROM                
-    EEPROM.put(15, Rotor_StopBand); // Store byte into EEPROM 
-    EEPROM.put(16, RotorAZ_Offset); // Store high and low bytes into EEPROM 
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+    uint8_t candidate[sizeof rotor_config_image];
+    memcpy(candidate, rotor_config_image, sizeof candidate);
+    rotor_encode_config(candidate);
+    rotor_save_file_config(candidate);
+#else
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+    if (!rotor_eeprom_gate.write([] {
+#endif
+    rotor_eeprom.put(2, map_pos_low_Counts); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(4, map_pos_high_Counts); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(6, manual_limit_CW); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(8, manual_limit_CCW); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(10, RotorAZ_StartPos); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(12, STALL_DETECT_DISTANCE); // Store byte into EEPROM
+    rotor_eeprom.put(13, STALL_TIMEOUT); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(15, Rotor_StopBand); // Store byte into EEPROM
+    rotor_eeprom.put(16, RotorAZ_Offset); // Store high and low bytes into EEPROM
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+        return true;
+    }))
+        rotor_eeprom_write_rejected();
+#endif
+#endif
 }
 void get_EE_Vars(void)
 {
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+    rotor_apply_config(rotor_config_image);
+#else
     EEPROM.get(2, map_pos_low_Counts); // Store high and low bytes into EEPROM
     EEPROM.get(4, map_pos_high_Counts); // Store high and low bytes into EEPROM                
     EEPROM.get(6, manual_limit_CW); // Store high and low bytes into EEPROM                
@@ -886,5 +923,6 @@ void get_EE_Vars(void)
     EEPROM.get(13, STALL_TIMEOUT); // Store high and low bytes into EEPROM                
     EEPROM.get(15, Rotor_StopBand); // Store byte into EEPROM 
     EEPROM.get(16, RotorAZ_Offset); // Store high and low bytes into EEPROM 
+#endif
     
 }

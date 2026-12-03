@@ -21,6 +21,7 @@ import eeprom_backup_gui
 import eeprom_restore
 import meter_backup
 import meter_backup_gui
+import meter_file_backup
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -99,6 +100,11 @@ class MeterBackupTests(unittest.TestCase):
                         fields[5] = "04e9e5010204"
                         body = ",".join(fields[:-1])
                         response = f"{body},{zlib.crc32(body.encode('ascii')):08x}"
+                    if mode == "file" and b",GET," in request:
+                        fields = response.split(",")
+                        fields[3] = "meter-file-v1"
+                        body = ",".join(fields[:-1])
+                        response = f"{body},{zlib.crc32(body.encode('ascii')):08x}"
                     if mode == "corrupt" and b",GET," in request:
                         response = response[:-1] + ("0" if response[-1] != "0" else "1")
                     server.sendto(response.encode("ascii"), caller)
@@ -170,6 +176,37 @@ class MeterBackupTests(unittest.TestCase):
             with self.subTest(mode=mode), self.server(mode) as (port, _):
                 with self.assertRaisesRegex(ValueError, message):
                     meter_backup.read_meter("127.0.0.1", port)
+
+    def test_file_configuration_is_not_accepted_as_eeprom(self):
+        with self.server("file") as (port, _):
+            with self.assertRaisesRegex(ValueError, "Unsupported meter EEPROM layout"):
+                meter_backup.read_meter("127.0.0.1", port)
+
+    def test_file_configuration_backup_is_distinct_and_verified(self):
+        with self.server("file") as (port, _):
+            snapshot = meter_file_backup.read_meter_file("127.0.0.1", port)
+        self.assertEqual(snapshot["layout"], "meter-file-v1")
+        self.assertEqual(bytes.fromhex(snapshot["image_hex"]),
+                         b"G" + bytes(i & 255 for i in range(1, 904)))
+        self.assertNotIn("eeprom_hex", snapshot)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            meter_file_backup.write_backup(path, snapshot)
+            backup = meter_file_backup.read_backup(path)
+            self.assertEqual(backup["snapshot"], snapshot)
+            with self.assertRaisesRegex(ValueError, "Unsupported backup format"):
+                meter_backup.read_backup(path)
+            with self.assertRaises(FileExistsError):
+                meter_file_backup.write_backup(path, snapshot)
+            backup["snapshot"]["image_hex"] = "47" + "00" * 903
+            path.write_text(json.dumps(backup), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                meter_file_backup.read_backup(path)
+
+    def test_file_configuration_reader_rejects_eeprom(self):
+        with self.server("normal") as (port, _):
+            with self.assertRaisesRegex(ValueError, "Unsupported meter configuration file layout"):
+                meter_file_backup.read_meter_file("127.0.0.1", port)
 
     def test_interlock_response_is_reported_after_checksum_validation(self):
         body = b"RFPM_METER_V1,INTERLOCK"
@@ -464,6 +501,51 @@ class MeterInspectionTests(unittest.TestCase):
         second["snapshot"]["eeprom_hex"] = first["snapshot"]["eeprom_hex"]
         with self.assertRaisesRegex(ValueError, "checksum mismatch"):
             meter_backup.describe_backups(first, second)
+
+    def test_file_backup_inspection_marks_state_bytes_as_not_current(self):
+        snapshot = {
+            "device": "meter", "layout": "meter-file-v1",
+            "firmware": "test", "hardware_id": "04e9e5010203",
+            "image_hex": valid_meter_image().hex(),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            path1, path2 = Path(folder) / "first.json", Path(folder) / "second.json"
+            meter_file_backup.write_backup(path1, snapshot)
+            image = bytearray.fromhex(snapshot["image_hex"])
+            image[3] = 2
+            image[14] = 102
+            snapshot["image_hex"] = image.hex()
+            meter_file_backup.write_backup(path2, snapshot)
+            first = meter_file_backup.read_backup(path1)
+            second = meter_file_backup.read_backup(path2)
+            report = meter_file_backup.describe_backups(first, second)
+            self.assertIn("current EEPROM operating state", report)
+            self.assertIn("Selected band (file byte, not current state):", report)
+            self.assertIn("Meter ID: 101 (0x65) -> 102 (0x66)", report)
+            self.assertIn("Changed configuration bytes:", report)
+            second["snapshot"]["image_hex"] = first["snapshot"]["image_hex"]
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                meter_file_backup.describe_backups(first, second)
+
+    def test_file_backup_gui_confirms_and_uses_file_format(self):
+        with (mock.patch.object(eeprom_backup_gui.messagebox, "askyesno", return_value=True) as confirm,
+              mock.patch.object(eeprom_backup_gui, "backup") as backup,
+              mock.patch.object(eeprom_backup_gui, "inspect") as inspect):
+            meter_backup_gui.backup_meter_file(None, "192.168.2.190", 7941)
+            self.assertIn("isolated trusted network", confirm.call_args.args[1])
+            self.assertIn("file-backed meter firmware", confirm.call_args.args[1])
+            self.assertIn("Current EEPROM operating state", confirm.call_args.args[1])
+            backup.assert_called_once_with(None, "192.168.2.190", 7941, "Meter",
+                                           meter_file_backup.read_meter_file,
+                                           meter_file_backup.write_backup,
+                                           medium="configuration file")
+            meter_backup_gui.inspect_meter_file_backup(None)
+            inspect.assert_called_once_with(None, "Meter", meter_file_backup.read_backup,
+                                            meter_file_backup.describe_backups,
+                                            medium="configuration file")
+            confirm.return_value = False
+            meter_backup_gui.backup_meter_file(None, "192.168.2.190", 7941)
+            backup.assert_called_once()
 
     def test_gui_confirms_target_saves_and_refuses_overwrite(self):
         class InlineThread:

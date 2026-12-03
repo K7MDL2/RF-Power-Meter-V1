@@ -5,12 +5,13 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import eeprom_restore
+import legacy_meter_migration
 import window_position
 
 
-def backup(parent, host, port, device, read_snapshot, write_backup):
+def backup(parent, host, port, device, read_snapshot, write_backup, *, medium="EEPROM"):
     path = filedialog.asksaveasfilename(
-        parent=parent, title=f"Save {device.lower()} EEPROM backup",
+        parent=parent, title=f"Save {device.lower()} {medium} backup",
         defaultextension=".json", filetypes=[("JSON files", "*.json"), ("All files", "*")],
         confirmoverwrite=False,
     )
@@ -19,7 +20,7 @@ def backup(parent, host, port, device, read_snapshot, write_backup):
 
     progress = tk.Toplevel(parent)
     progress.title(f"{device} backup")
-    tk.Label(progress, text=f"Reading the {device.lower()} EEPROM...").pack(padx=24, pady=20)
+    tk.Label(progress, text=f"Reading the {device.lower()} {medium}...").pack(padx=24, pady=20)
     window_position.track_auxiliary_window(
         progress, f"pyRFPowerMeter_{device.lower()}_backup_window.json", allow_close=False)
     results = queue.Queue()
@@ -57,7 +58,7 @@ def backup(parent, host, port, device, read_snapshot, write_backup):
         else:
             messagebox.showinfo(
                 f"{device} backup",
-                f"Saved EEPROM settings for {snapshot['hardware_id']} to:\n{path}",
+                f"Saved {medium} settings for {snapshot['hardware_id']} to:\n{path}",
                 parent=parent,
             )
 
@@ -65,9 +66,9 @@ def backup(parent, host, port, device, read_snapshot, write_backup):
     progress.after(100, poll)
 
 
-def inspect(parent, device, read_backup, describe_backups):
+def inspect(parent, device, read_backup, describe_backups, *, medium="EEPROM"):
     first_path = filedialog.askopenfilename(
-        parent=parent, title=f"Open {device.lower()} EEPROM backup",
+        parent=parent, title=f"Open {device.lower()} {medium} backup",
         filetypes=[("JSON files", "*.json"), ("All files", "*")],
     )
     if not first_path:
@@ -77,7 +78,7 @@ def inspect(parent, device, read_backup, describe_backups):
         second = None
         if messagebox.askyesno(f"{device} backup", "Compare with a second backup?", parent=parent):
             second_path = filedialog.askopenfilename(
-                parent=parent, title=f"Open second {device.lower()} EEPROM backup",
+                parent=parent, title=f"Open second {device.lower()} {medium} backup",
                 filetypes=[("JSON files", "*.json"), ("All files", "*")],
             )
             if not second_path:
@@ -89,7 +90,7 @@ def inspect(parent, device, read_backup, describe_backups):
         return
 
     window = tk.Toplevel(parent)
-    window.title(f"{device} EEPROM backup inspection")
+    window.title(f"{device} {medium} backup inspection")
     window.geometry("720x580")
     scrollbar = tk.Scrollbar(window)
     scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
@@ -104,6 +105,36 @@ def inspect(parent, device, read_backup, describe_backups):
     text.config(state=tk.DISABLED)
     window_position.track_auxiliary_window(
         window, f"pyRFPowerMeter_{device.lower()}_inspection_window.json")
+
+
+def review_legacy_meter(parent):
+    title = "Legacy meter settings review"
+    legacy_path = filedialog.askopenfilename(
+        parent=parent, title="Select partial legacy meter report",
+        filetypes=[("JSON files", "*.json"), ("All files", "*")])
+    if not legacy_path:
+        return
+    backup_path = filedialog.askopenfilename(
+        parent=parent, title="Select current v3 meter EEPROM backup",
+        filetypes=[("JSON files", "*.json"), ("All files", "*")])
+    if not backup_path:
+        return
+    try:
+        description = legacy_meter_migration.compare(legacy_path, backup_path)
+    except (OSError, ValueError) as error:
+        messagebox.showerror(title, f"Cannot review settings: {error}", parent=parent)
+        return
+    window = tk.Toplevel(parent)
+    window.title(title)
+    window.geometry("720x580")
+    scrollbar = tk.Scrollbar(window)
+    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+    text = tk.Text(window, wrap=tk.WORD, yscrollcommand=scrollbar.set)
+    scrollbar.config(command=text.yview)
+    text.pack(fill=tk.BOTH, expand=True)
+    text.insert("1.0", description)
+    text.config(state=tk.DISABLED)
+    window_position.track_auxiliary_window(window, "pyRFPowerMeter_legacy_review_window.json")
 
 
 def preflight(parent, host, port, device):

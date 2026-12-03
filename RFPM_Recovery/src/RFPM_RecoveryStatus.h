@@ -6,7 +6,8 @@
 #include <string.h>
 
 namespace RFPM_RecoveryStatus {
-enum class State { Unavailable, Blank, Unprovisioned, Pending, Error, InvalidImage, Ready };
+enum class State { Unavailable, Blank, Unprovisioned, Pending, Error, InvalidImage, Ready,
+                   RecoveryRequired };
 
 constexpr char prefix[] = "RFPM_RECOVERY_V1,";
 constexpr size_t nonce_size = 16;
@@ -20,6 +21,7 @@ inline const char *state_name(State state) {
         case State::Error: return "ERROR";
         case State::InvalidImage: return "INVALID_IMAGE";
         case State::Ready: return "READY";
+        case State::RecoveryRequired: return "RECOVERY_REQUIRED";
     }
     return "ERROR";
 }

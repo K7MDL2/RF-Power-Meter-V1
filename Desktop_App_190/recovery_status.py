@@ -2,6 +2,7 @@
 
 import argparse
 import hmac
+import math
 import re
 import secrets
 import socket
@@ -10,7 +11,8 @@ import time
 import zlib
 
 PROTOCOL = "RFPM_RECOVERY_V1"
-STATES = {"UNAVAILABLE", "BLANK", "UNPROVISIONED", "PENDING", "ERROR", "INVALID_IMAGE", "READY"}
+STATES = {"UNAVAILABLE", "BLANK", "UNPROVISIONED", "PENDING", "ERROR", "INVALID_IMAGE", "READY",
+          "RECOVERY_REQUIRED"}
 
 
 def parse_response(packet, nonce, device):
@@ -52,10 +54,65 @@ def read_status(device, host, port):
                     packet = sock.recv(512)
                 except socket.timeout:
                     break
-                result = parse_response(packet, nonce, device)
+                if device == "rotator" and packet == b"RTR1-BUSY":
+                    raise ValueError(
+                        f"Rotator {host}:{port} replied RTR1-BUSY. Another caller may own "
+                        "control, or the firmware may not support recovery status")
+                try:
+                    result = parse_response(packet, nonce, device)
+                except ValueError as error:
+                    raise ValueError(
+                        f"{error} from {host}:{port}; check the target and its "
+                        "experimental recovery firmware") from error
                 if result is not None:
                     return result
     raise TimeoutError("Recovery status unavailable; experimental interlock firmware is required")
+
+
+def read_usb_status(device, port, timeout=2.0):
+    """Query boot status over an already-open, exclusively owned serial port.
+
+    The caller must configure nonblocking reads and a finite write timeout
+    before opening the port. This function never opens it or changes RTS/DTR.
+    The endpoint is experimental, unauthenticated, and not integrated into
+    firmware; use only with independently verified compatible firmware.
+    """
+    if device not in ("meter", "rotator"):
+        raise ValueError("Unsupported recovery status device")
+    if (not isinstance(timeout, (int, float)) or isinstance(timeout, bool)
+            or not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError("Invalid USB recovery status timeout")
+    write_timeout = port.write_timeout
+    if (not port.is_open or port.timeout != 0 or isinstance(write_timeout, bool)
+            or not isinstance(write_timeout, (int, float)) or not math.isfinite(write_timeout)
+            or not 0 < write_timeout <= timeout):
+        raise ValueError("USB recovery status requires an open, exclusive nonblocking serial port "
+                         "with a finite write timeout")
+    nonce = secrets.token_hex(8)
+    request = f"{PROTOCOL},{nonce}\n".encode("ascii")
+    deadline = time.monotonic() + timeout
+    if port.write(request) != len(request):
+        raise OSError("Short USB recovery status request write")
+    line = bytearray()
+    while time.monotonic() < deadline:
+        byte = port.read(1)
+        if time.monotonic() >= deadline:
+            break
+        if byte == b"":
+            time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+            continue
+        if not isinstance(byte, bytes) or len(byte) != 1:
+            raise OSError("Invalid USB serial read")
+        if byte == b"\n":
+            result = parse_response(bytes(line), nonce, device)
+            if result is not None:
+                return result
+            line.clear()
+        else:
+            if not 0x20 <= byte[0] <= 0x7e or len(line) >= 126:
+                raise ValueError("Invalid or oversized USB recovery status response")
+            line.extend(byte)
+    raise TimeoutError("USB recovery status unavailable; experimental firmware is required")
 
 
 def main(argv=None):
@@ -75,6 +132,16 @@ def main(argv=None):
         print(f"Recovery status failed: {error}", file=sys.stderr)
         return 1
     print(f"Device: {result['layout']}  Hardware ID: {result['hardware_id']}  Boot status: {result['state']}")
+    if result["state"] == "RECOVERY_REQUIRED":
+        if args.device == "meter":
+            print("A retained restore binding requires configuration recovery; "
+                  "the recovery interface is not available for this meter build. "
+                  "Keep equipment physically isolated. Do not upload firmware or retry writes blindly.")
+        else:
+            print("A retained restore binding requires configuration recovery. "
+                  "Keep equipment physically isolated. Use only an explicit, "
+                  "independently authorized recovery operation; "
+                  "do not upload firmware or retry writes blindly.")
     print("Read-only boot status; not authentication, proof of physical safety, or authorization to restore.")
     return 0
 

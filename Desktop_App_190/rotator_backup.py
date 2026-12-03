@@ -7,13 +7,17 @@ import secrets
 import socket
 import struct
 import sys
+import time
 import zlib
 
 import eeprom_backup
+import recovery_status
 from eeprom_backup import MAX_BACKUP_CHARS, make_backup
 
 
 PROTOCOL = "RFPM_SNAPSHOT_V1"
+LEGACY_PROTOCOL = "RFPM_LEGACY_V1"
+HISTORY_PROTOCOL = "RFPM_HISTORY_V1"
 LAYOUT = "rotator-v1"
 IMAGE_SIZE = 18
 SETTING_NAMES = (
@@ -22,17 +26,23 @@ SETTING_NAMES = (
 )
 
 
-def parse_response(packet, nonce):
+def parse_response(packet, nonce, protocol=PROTOCOL, version=None):
     try:
         text = packet.decode("ascii")
     except UnicodeDecodeError as error:
         raise ValueError("Rotator snapshot is not ASCII") from error
     fields = text.split(",")
-    if fields == [PROTOCOL, "ERROR"]:
+    if fields == [protocol, "ERROR"]:
         raise ValueError("Rotator rejected the snapshot request or EEPROM is uninitialized")
-    if fields == [PROTOCOL, "INTERLOCK"]:
+    if fields == [protocol, "INTERLOCK"]:
         raise ValueError("Rotator recovery interlock is active; snapshot unavailable")
-    if len(fields) != 7 or fields[0] != PROTOCOL or fields[1] != nonce:
+    if fields == [protocol, "UNAVAILABLE"]:
+        raise ValueError("Rotator history version is missing, invalid, or unavailable")
+    if version is not None:
+        if len(fields) != 8 or fields[0] != protocol or fields[1] != str(version):
+            raise ValueError("Unexpected rotator history version")
+        fields.pop(1)
+    if len(fields) != 7 or fields[0] != protocol or fields[1] != nonce:
         raise ValueError("Unexpected rotator snapshot response")
     _, _, layout, firmware, hardware_id, image_hex, checksum = fields
     if layout != LAYOUT:
@@ -59,8 +69,109 @@ def parse_response(packet, nonce):
 
 
 def read_rotator(host, port=7946):
+    return _read_snapshot(host, port, PROTOCOL)
+
+
+def read_legacy_rotator(host, port=7946):
+    """Read legacy EEPROM only from an unprovisioned file-config controller."""
+    before = recovery_status.read_status("rotator", host, port)
+    if before["state"] not in ("BLANK", "UNPROVISIONED"):
+        raise ValueError(f"Legacy capture requires blank or unprovisioned storage, not {before['state']}")
+    snapshot = _read_snapshot(host, port, LEGACY_PROTOCOL)
+    after = recovery_status.read_status("rotator", host, port)
+    if after != before or snapshot["hardware_id"] != before["hardware_id"]:
+        raise ValueError("Rotator identity or storage state changed during legacy capture")
+    return snapshot
+
+
+def read_ready_rotator(host, port=7946):
+    """Capture a snapshot while recovery status remains ready."""
+    before = recovery_status.read_status("rotator", host, port)
+    if before["state"] != "READY":
+        raise ValueError(f"Rotator configuration is not ready: {before['state']}")
+    snapshot = read_rotator(host, port)
+    after = recovery_status.read_status("rotator", host, port)
+    if after != before or snapshot["hardware_id"] != before["hardware_id"]:
+        raise ValueError("Rotator identity or storage state changed during capture")
+    return snapshot
+
+
+def read_history_rotator(host, port, version):
+    if type(version) is not int or not 1 <= version <= 5:
+        raise ValueError("History version must be between 1 and 5")
+    before = recovery_status.read_status("rotator", host, port)
+    if before["state"] != "READY":
+        raise ValueError(f"Rotator configuration is not ready: {before['state']}")
+    snapshot = _read_snapshot(host, port, HISTORY_PROTOCOL, version)
+    after = recovery_status.read_status("rotator", host, port)
+    if after != before or snapshot["hardware_id"] != before["hardware_id"]:
+        raise ValueError("Rotator identity or storage state changed during history capture")
+    return snapshot
+
+
+def parse_maintenance_response(packet, protocol, nonce, hardware_id, allowed):
+    try:
+        text = packet.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise ValueError("Maintenance response is not ASCII") from error
+    fields = text.split(",")
+    if len(fields) != 5 or fields[0] != protocol or fields[1] != nonce or fields[2] != hardware_id:
+        raise ValueError("Unexpected maintenance response")
+    if not re.fullmatch(r"[0-9a-f]{8}", fields[4]):
+        raise ValueError("Invalid maintenance response checksum")
+    expected = f"{zlib.crc32(text.rsplit(',', 1)[0].encode('ascii')):08x}"
+    if not hmac.compare_digest(fields[4], expected):
+        raise ValueError("Maintenance response checksum mismatch")
+    if fields[3] not in allowed:
+        raise ValueError("Unrecognized maintenance response")
+    return fields[3]
+
+
+def send_maintenance_ack(sock, nonce):
+    acknowledgement = f"RFPM_MAINT_ACK_V1,{nonce}".encode("ascii")
+    if sock.send(acknowledgement) != len(acknowledgement):
+        raise OSError("Short maintenance acknowledgement write")
+    sock.settimeout(2)
+    if sock.recv(512) != acknowledgement + b",ACCEPTED":
+        raise ValueError("Invalid maintenance acknowledgement confirmation")
+
+
+def verify_active_configuration(host, port, expected, timeout=15):
+    deadline = time.monotonic() + timeout
+    last_error = "device did not become ready"
+    while time.monotonic() < deadline:
+        try:
+            status = recovery_status.read_status("rotator", host, port)
+            if status["hardware_id"] != expected["hardware_id"]:
+                raise ValueError("Device identity changed during verification")
+            if status["state"] == "READY":
+                actual = read_rotator(host, port)
+                if (actual["hardware_id"] != expected["hardware_id"] or
+                        actual["eeprom_hex"] != expected["eeprom_hex"]):
+                    raise ValueError("Active configuration does not match the saved backup")
+                return actual
+            if status["state"] not in ("BLANK", "UNPROVISIONED", "PENDING", "UNAVAILABLE"):
+                raise ValueError(f"Device entered {status['state']}")
+            last_error = f"device reports {status['state']}"
+        except OSError as error:
+            last_error = str(error)
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+    raise TimeoutError(last_error)
+
+
+def describe_uncertain_active_configuration(host, port, expected):
+    try:
+        verify_active_configuration(host, port, expected, timeout=30)
+    except (OSError, ValueError) as error:
+        return f"Read-only verification could not confirm the requested image: {error}"
+    return ("Read-only verification found the requested image and matching device READY; "
+            "this does not prove which operation wrote it.")
+
+
+def _read_snapshot(host, port, protocol, version=None):
     nonce = secrets.token_hex(8)
-    request = f"{PROTOCOL},{nonce}".encode("ascii")
+    request = (f"{protocol},{version},{nonce}" if version is not None else
+               f"{protocol},{nonce}").encode("ascii")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.connect((host, port))
         sock.settimeout(0.75)
@@ -70,7 +181,7 @@ def read_rotator(host, port=7946):
                 packet = sock.recv(512)
             except socket.timeout:
                 continue
-            return parse_response(packet, nonce)
+            return parse_response(packet, nonce, protocol, version)
     raise TimeoutError("Rotator did not respond; snapshot-capable firmware is required")
 
 
@@ -131,16 +242,21 @@ def main():
     parser.add_argument("host", help="Rotator IPv4 address")
     parser.add_argument("output", help="New backup JSON file (existing files are not overwritten)")
     parser.add_argument("--port", type=int, default=7946, help="Rotator UDP port (default: 7946)")
+    parser.add_argument("--legacy", action="store_true",
+                        help="Capture legacy EEPROM from blank or unprovisioned file-config firmware")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
+    if args.legacy:
+        print("Use only with experimental file-config firmware; older firmware may change "
+              "rotator ownership. Device identity is not authenticated.", file=sys.stderr)
     try:
-        snapshot = read_rotator(args.host, args.port)
+        snapshot = (read_legacy_rotator if args.legacy else read_rotator)(args.host, args.port)
         write_backup(args.output, snapshot)
     except (OSError, ValueError) as error:
         print(f"Rotator backup failed: {error}", file=sys.stderr)
         return 1
-    print(f"Saved rotator {snapshot['hardware_id']} EEPROM backup to {args.output}")
+    print(f"Saved rotator {snapshot['hardware_id']} {'legacy EEPROM' if args.legacy else 'configuration'} backup to {args.output}")
     return 0
 
 

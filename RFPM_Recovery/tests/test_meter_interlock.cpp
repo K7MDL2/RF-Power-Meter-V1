@@ -44,6 +44,7 @@ struct FakeEEPROM {
     uint8_t read(int offset) { ++reads; return bytes[offset]; }
     size_t length() const { return capacity; }
 } EEPROM;
+FakeEEPROM meter_config;
 bool meter_snapshot_layout_supported = true;
 struct lfs_t {};
 struct RFPM_RecoveryStorage {
@@ -55,26 +56,45 @@ struct RFPM_RecoveryStorage {
 } meter_recovery_storage;
 struct RFPM_Recovery {
     enum class State { Unprovisioned, Ready, Pending, Error };
+    enum class ReadyBinding { Absent, Present, Error };
     enum class Device { MeterV1 };
     static State simulated;
+    static ReadyBinding binding;
     RFPM_Recovery(lfs_t &, Device) {}
     State state() { return simulated; }
+    ReadyBinding ready_binding() { return binding; }
 };
 RFPM_Recovery::State RFPM_Recovery::simulated = RFPM_Recovery::State::Ready;
+RFPM_Recovery::ReadyBinding RFPM_Recovery::binding = RFPM_Recovery::ReadyBinding::Absent;
 volatile bool meter_recovery_ready = false;
 RFPM_RecoveryStatus::State meter_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
 uint8_t pins[64] = {};
+bool interrupts_enabled = true, require_atomic = false;
+struct FakeAtomicBlock {
+    bool previous = interrupts_enabled;
+    bool active = true;
+    FakeAtomicBlock() { interrupts_enabled = false; }
+    ~FakeAtomicBlock() { interrupts_enabled = previous; }
+};
+#define ATOMIC_RESTORESTATE 0
+#define ATOMIC_BLOCK(mode) for (FakeAtomicBlock atomic; atomic.active; atomic.active = false)
 uint8_t digitalReadFast(int pin) { return pins[pin]; }
-void digitalWriteFast(int pin, uint8_t value) { pins[pin] = value; }
+void digitalWriteFast(int pin, uint8_t value) {
+    if (require_atomic) assert(!interrupts_enabled);
+    pins[pin] = value;
+}
 void digitalWrite(int pin, uint8_t value) { pins[pin] = value; }
-void noInterrupts() {}
-void interrupts() {}
+void noInterrupts() { interrupts_enabled = false; }
+void interrupts() { interrupts_enabled = true; }
 uint32_t millis() { return 100; }
 struct FakeTimer {
     bool armed = false;
     void (*handler)() = nullptr;
     void begin(void (*callback)(), uint32_t) { armed = true; handler = callback; }
-    void end() { armed = false; }
+    void end() {
+        if (require_atomic) assert(!interrupts_enabled);
+        armed = false;
+    }
 } ptt_seq_timer;
 uint8_t PTT_IN_state = RX, PTT_OUT_state = 0, block_PTT = 0;
 uint8_t ptt_in_polarity_cached = 0, ptt_out_polarity_cached = 0;
@@ -136,6 +156,15 @@ int main() {
     }
     RFPM_Recovery::simulated = State::Ready;
     EEPROM.bytes[0] = 'G';
+    for (auto binding : {RFPM_Recovery::ReadyBinding::Present, RFPM_Recovery::ReadyBinding::Error}) {
+        RFPM_Recovery::binding = binding;
+        EEPROM.reads = 0;
+        meter_initialize_recovery();
+        assert(!meter_output_allowed() && EEPROM.reads == 0);
+        assert(meter_recovery_status == (binding == RFPM_Recovery::ReadyBinding::Present ?
+               RFPM_RecoveryStatus::State::RecoveryRequired : RFPM_RecoveryStatus::State::Error));
+    }
+    RFPM_Recovery::binding = RFPM_Recovery::ReadyBinding::Absent;
     EEPROM.bytes[3] = 21;
     meter_initialize_recovery();
     assert(!meter_output_allowed());
@@ -159,6 +188,29 @@ int main() {
     meter_snapshot_layout_supported = true;
     meter_initialize_recovery();
     assert(meter_output_allowed());
+    std::memset(pins, 0, sizeof pins);
+    ptt_seq_timer.armed = true;
+    ptt_seq_phase = 2;
+    ptt_followup_pending = 1;
+    require_atomic = true;
+    DBG_Serial.log.clear();
+    meter_eeprom_write_rejected();
+    require_atomic = false;
+    assert(interrupts_enabled && !ptt_seq_timer.armed);
+    assert(ptt_seq_phase == 0 && ptt_followup_pending == 0);
+    assert(!meter_output_allowed());
+    assert(meter_recovery_status == RFPM_RecoveryStatus::State::Error);
+    assert(DBG_Serial.log.find("EEPROM write blocked") != std::string::npos);
+    assert_off();
+    meter_recovery_ready = true;
+    interrupts_enabled = false;
+    ptt_seq_timer.armed = true;
+    require_atomic = true;
+    meter_inhibit_outputs();
+    require_atomic = false;
+    assert(!interrupts_enabled && !ptt_seq_timer.armed && !meter_output_allowed());
+    interrupts_enabled = true;
+    assert_off();
     for (Storage::MountResult result : {Storage::MountResult::Blank, Storage::MountResult::Unavailable}) {
         meter_recovery_storage.result = result;
         meter_recovery_ready = true;
@@ -169,6 +221,7 @@ int main() {
     }
 
     EEPROM.reads = 0;
+    meter_config.reads = 0;
     for (int phase = 1; phase <= 2; ++phase) {
         std::memset(pins, 0, sizeof pins);
         ptt_seq_phase = phase;
@@ -186,7 +239,7 @@ int main() {
     Band_Decode_B_Output(0);
     Band_Decode_C_Output(0);
     assert_off();
-    assert(EEPROM.reads == 0);
+    assert(EEPROM.reads == 0 && meter_config.reads == 0);
 
     meter_recovery_ready = true;
     EEPROM.bytes[TRANS_A] = EEPROM.bytes[TRANS_B] = EEPROM.bytes[TRANS_C] = 0;
@@ -198,4 +251,10 @@ int main() {
     assert(pins[BAND_DEC_A_0] == 0 && pins[BAND_DEC_B_0] == 0 && pins[BAND_DEC_C_0] == 0);
     PTT_pin_isr();
     assert(ptt_seq_timer.armed);
+    EEPROM.bytes[PTT_IN_POLARITY] = EEPROM.bytes[PTT_OUT_POLARITY] = 0;
+    meter_config.bytes[PTT_IN_POLARITY] = meter_config.bytes[PTT_OUT_POLARITY] = 1;
+    EEPROM.reads = 0;
+    PTT_reevaluate();
+    assert(ptt_in_polarity_cached == 1 && ptt_out_polarity_cached == 1);
+    assert(EEPROM.reads == 0);
 }
