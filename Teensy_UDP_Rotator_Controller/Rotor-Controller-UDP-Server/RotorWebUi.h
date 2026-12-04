@@ -197,7 +197,7 @@ async function poll(){
     $('cnt').textContent=d.counts;
     $('vdc').textContent=d.volts.toFixed(2);
     $('ctrl').textContent=d.control;
-    $('ctrlPill').className='pill'+(d.interlock?' lost':d.control!=='IDLE'?' warn':'');
+    $('ctrlPill').className='pill'+(d.interlock?' lost':d.control!=='WEB'?' warn':'');
     $('ip').textContent=d.ip;
     $('lims').textContent=d.ccwLim+'..'+d.cwLim;
     $('off').textContent=d.offset;
@@ -209,7 +209,7 @@ async function poll(){
     const st=$('sstat');
     if(d.interlock){st.textContent='RECOVERY INTERLOCK ACTIVE';st.className='stat err';}
     else if(d.moving){st.textContent='MOVING '+d.dir+' ('+d.speed+')';st.className='stat mov';}
-    else{st.textContent='READY'+(d.control!=='IDLE'?' \u2022 '+d.control:'');st.className='stat';}
+    else{st.textContent='READY'+(d.control!=='WEB'?' \u2022 '+d.control:'');st.className='stat';}
     if(d.mustChangePwd&&!$('pwdOv').classList.contains('show'))openPwdModal(true);
     if(!presetsInit&&Array.isArray(d.presets)){
       presetsInit=true;

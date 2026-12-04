@@ -764,7 +764,7 @@ size_t web_cb_status_json(char *buf, size_t cap) {
     }
     const char *ctrl_str = rotctld_udp_owner_active() ? "UDP"
                          : web_rotctld_connected() ? "ROTCTLD"
-                         : serial_proto_active ? "SERIAL" : "IDLE";
+                         : serial_proto_active ? "SERIAL" : "WEB";
     const float taz_norm = (RotorTargetAZ > 360) ? (float)(RotorTargetAZ - 360) : (float)RotorTargetAZ;
     const bool interlock = !rotor_motion_allowed();
 
