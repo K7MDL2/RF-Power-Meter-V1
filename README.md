@@ -150,6 +150,10 @@ cross-platform Python desktop monitoring and configuration application.
   band changes via BCD/OTRSP/WSJT-X); revisit dedicated band-control buttons
   once TCI 2.0+ or Hamlib rig interconnect is added (lower priority, useful for
   remote-located hardware).
+- Add an **Export / Import Editable JSON** workflow for meter and rotator
+  backups so operators can edit human-readable named fields offline and
+  re-pack a validated, checksummed backup file for restore (without manual
+  checksum calculation).
 
 ### Wattmeter / Band Decoder
 - Add an N1MM+-compatible network OTRSP interface as a compile-time feature (`#ifdef`).
