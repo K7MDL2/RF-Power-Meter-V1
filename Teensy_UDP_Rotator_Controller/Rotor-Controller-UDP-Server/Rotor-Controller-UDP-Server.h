@@ -14,6 +14,7 @@ K7MDL
 using namespace qindesign::network;
 #include <EEPROM.h>
 #include "RotorSpeedControl.h"
+#include "RotorRotctld.h"
 // 
 //____________________________________ Defines _________________________________________________
 //
@@ -57,6 +58,11 @@ const unsigned long ENET_CALLER_TIMEOUT_MS = 10000;
 
 // An EthernetUDP instance to let us send and receive packets over UDP
 EthernetUDP Udp;
+
+// Hamlib rotctld TCP server (port 4533)
+#define ROTCTLD_PORT 4533
+EthernetServer rotctld_server(ROTCTLD_PORT);
+bool rotctld_started = false;
 // 
 //____________________________________ Variables _________________________________________________
 //

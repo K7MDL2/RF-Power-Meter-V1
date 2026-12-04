@@ -497,3 +497,149 @@ void generic_UDP_Read(void)
     Udp.write(ReplyBuffer);
     Udp.endPacket();
 }
+
+//____________________________________ Hamlib rotctld (TCP 4533) __________________________________
+//
+namespace {
+constexpr size_t ROTCTLD_MAX_CLIENTS = 2;
+constexpr size_t ROTCTLD_LINE_CAP = 128;
+
+struct RotctldSlot {
+    EthernetClient client;
+    char line[ROTCTLD_LINE_CAP];
+    size_t len = 0;
+    bool overflow = false;
+};
+
+RotctldSlot rotctld_slots[ROTCTLD_MAX_CLIENTS];
+
+bool rotctld_udp_owner_active(void) {
+    if (enet_caller_known && (millis() - enet_caller_last_seen) >= ENET_CALLER_TIMEOUT_MS) {
+        enet_caller_known = false;
+    }
+    return enet_caller_known;
+}
+
+float rotctld_cb_get_az(void) {
+    return RotorAZ;
+}
+
+bool rotctld_cb_set_az(float az_deg) {
+    if (rotctld_udp_owner_active()) {
+        return false;
+    }
+    Serial.print("RTR1-rotctld P ");
+    Serial.println(az_deg, 1);
+    return rotor_goto_az(az_deg);
+}
+
+void rotctld_cb_stop(void) {
+    Serial.println("RTR1-rotctld STOP");
+    rotor_stop_all();
+}
+
+bool rotctld_cb_park(void) {
+    if (rotctld_udp_owner_active()) {
+        return false;
+    }
+    Serial.print("RTR1-rotctld PARK -> ");
+    Serial.println(Preset[0], 1);
+    return rotor_goto_az(Preset[0]);
+}
+
+const RotorRotctld::Callbacks kRotctldCallbacks = {
+    rotctld_cb_get_az,
+    rotctld_cb_set_az,
+    rotctld_cb_stop,
+    rotctld_cb_park,
+};
+}  // namespace
+
+void rotctld_start(void) {
+    if (rotctld_started) {
+        return;
+    }
+    rotctld_server.begin();
+    rotctld_started = true;
+    Serial.print("RTR1-rotctld listening on TCP port ");
+    Serial.println(ROTCTLD_PORT);
+}
+
+void rotctld_poll(void) {
+    if (!rotctld_started) {
+        return;
+    }
+
+    // Accept any pending TCP connection into a free slot (non-blocking).
+    EthernetClient incoming = rotctld_server.accept();
+    if (incoming) {
+        bool placed = false;
+        for (size_t i = 0; i < ROTCTLD_MAX_CLIENTS; ++i) {
+            if (!rotctld_slots[i].client || !rotctld_slots[i].client.connected()) {
+                if (rotctld_slots[i].client) {
+                    rotctld_slots[i].client.stop();
+                }
+                rotctld_slots[i].client = std::move(incoming);
+                rotctld_slots[i].len = 0;
+                rotctld_slots[i].overflow = false;
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            incoming.write("RPRT -1\n", 8);
+            incoming.stop();
+        }
+    }
+
+    // Drain available bytes from active slots without blocking.
+    for (size_t i = 0; i < ROTCTLD_MAX_CLIENTS; ++i) {
+        RotctldSlot &slot = rotctld_slots[i];
+        if (!slot.client) {
+            continue;
+        }
+        if (!slot.client.connected()) {
+            slot.client.stop();
+            slot.len = 0;
+            slot.overflow = false;
+            continue;
+        }
+        int budget = 128;
+        while (slot.client.available() > 0 && budget-- > 0) {
+            const int ch = slot.client.read();
+            if (ch < 0) {
+                break;
+            }
+            if (ch == '\r') {
+                continue;
+            }
+            if (ch == '\n') {
+                if (slot.overflow) {
+                    slot.client.write("RPRT -1\n", 8);
+                } else if (slot.len > 0) {
+                    slot.line[slot.len] = '\0';
+                    char reply[128];
+                    const RotorRotctld::Result res =
+                        RotorRotctld::handle_line(slot.line, kRotctldCallbacks, reply, sizeof(reply));
+                    if (res.response_len > 0) {
+                        slot.client.write(reply, res.response_len);
+                        slot.client.flush();
+                    }
+                    if (res.close_connection) {
+                        slot.client.stop();
+                        slot.len = 0;
+                        slot.overflow = false;
+                        break;
+                    }
+                }
+                slot.len = 0;
+                slot.overflow = false;
+            } else if (slot.len + 1 < ROTCTLD_LINE_CAP) {
+                slot.line[slot.len++] = (char)ch;
+            } else {
+                slot.overflow = true;
+            }
+        }
+    }
+}
+

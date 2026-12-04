@@ -332,7 +332,10 @@ void loop()
                     snprintf(dbg_buf, sizeof(dbg_buf), "RTR1-Ethernet DHCP address = %u.%u.%u.%u", dhcp_ip[0], dhcp_ip[1], dhcp_ip[2], dhcp_ip[3]);
                     Serial.println(dbg_buf);
                     if (Udp.begin(localPort))
+                    {
                         enet_ready = 1;
+                        rotctld_start();
+                    }
                     else
                         Serial.println("RTR1-Ethernet UDP listen failed; will retry.");
                 }
@@ -344,6 +347,7 @@ void loop()
     enet_service_maintenance_reboot();
     if (enet_maintenance_reboot_pending()) return;
 #endif
+    rotctld_poll();
     if (rx_count!=0)
       get_remote_cmd();       // scan buffer for command strings
     
