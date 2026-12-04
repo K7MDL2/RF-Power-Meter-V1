@@ -162,6 +162,9 @@ cross-platform Python desktop monitoring and configuration application.
   current values).
 
 ### Rotator Controller
-- Add a Yaesu GS232-compatible serial-over-USB interface using one of the three
-  available Teensy 4.1 USB Triple Serial CDC channels.
-- Add a TCI 2.0+-compatible interface for azimuth control and status reporting.
+- Add serial-over-USB rotator protocol options (**Yaesu GS232** and **EasyComm**,
+  plus **SatPC32** compatibility) using one of the available Teensy 4.1 USB
+  Triple Serial CDC channels.
+- Add a **Hamlib `rotctld`** TCP interface (port `4533`, matching `AirWSJT-X`
+  and `PyroRotator` conventions) — either directly on the Teensy (via
+  non-blocking `QNEthernet`) or as a bridge in `Desktop_App`.
