@@ -99,7 +99,7 @@ cross-platform Python desktop monitoring and configuration application.
 
 Both 3.1 and higher have major rewrites affecting protocols, EEPROM storage, backup/restore, LittleFS usage, performance.  A guide and tools are provided to migrate config and calibration from pre 3.1 installs but there are minor value changes due to exported value rounding in pre-3.1 systems. Cal procedure and relibility is improved and once you are on 3.1+, you can get full backup and restore of data with full accuracy, and it has a rotating config file history 5 deep you can select from if ever needed.
 
-- **v3.2.0 (`v3.2-dev`)**: Migrated both Teensy 4.1 controllers from
+- **v3.2.0 (12/4/2026)**: Migrated both Teensy 4.1 controllers from
   `NativeEthernet` to vendored `QNEthernet` (`v0.37.0`); added Hamlib `rotctld`
   TCP (configurable port, default `4533`), auto-detected Yaesu GS232A/B &
   EasyComm II serial (`SerialUSB1`, tested with N1MM+ Rotor), two-mode ADC RFI

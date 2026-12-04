@@ -7,7 +7,7 @@ For user-facing upgrade instructions, see
 
 ---
 
-## v3.2.0 (`v3.2-dev`) — QNEthernet, Standard Rotator & OTRSP Protocols, Embedded Web UIs
+## v3.2.0 (12/4/2026) — QNEthernet, Standard Rotator & OTRSP Protocols, Embedded Web UIs
 
 ### Networking & Vendored Libraries
 - Migrated both Teensy 4.1 controllers (`RF_Wattmeter_Teensy41_PCB_V1` and
