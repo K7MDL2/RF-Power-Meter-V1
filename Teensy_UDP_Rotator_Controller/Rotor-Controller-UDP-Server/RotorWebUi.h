@@ -151,11 +151,11 @@ body.kiosk .ctrl{display:none}
   <h3 id="pwdTitle">SET NEW PASSWORD</h3>
   <p id="pwdSub">Default password (0000) must be changed on first login.</p>
   <label id="pCurLbl" style="display:none;font-size:11px;color:var(--dim)">CURRENT PASSWORD</label>
-  <input id="pCur" type="password" maxlength="24" autocomplete="current-password" placeholder="Enter current password" style="display:none">
+  <input id="pCur" type="password" maxlength="128" autocomplete="current-password" placeholder="Enter current password" style="display:none">
   <label style="font-size:11px;color:var(--dim)">NEW PASSWORD (4-24 chars, no spaces/colon)</label>
-  <input id="pNew" type="password" maxlength="24" autocomplete="new-password" placeholder="Enter new password">
+  <input id="pNew" type="password" maxlength="128" autocomplete="new-password" placeholder="Enter new password">
   <label style="font-size:11px;color:var(--dim)">CONFIRM NEW PASSWORD</label>
-  <input id="pCnf" type="password" maxlength="24" autocomplete="new-password" placeholder="Re-enter new password">
+  <input id="pCnf" type="password" maxlength="128" autocomplete="new-password" placeholder="Re-enter new password">
   <div id="pwdErr"></div>
   <div class="brow2">
     <button class="go" style="flex:1" id="pwdSave" disabled>SAVE PASSWORD</button>
@@ -237,7 +237,7 @@ function validatePwd(){
   let err='',ok=true;
   if(!pwdForced&&c.length===0){ok=false;}
   else if(n.length===0&&f.length===0){ok=false;}
-  else if(n.length<4||n.length>24){ok=false;err='Password must be 4-24 characters';}
+  else if(n.length<4||n.length>24){ok=false;err='Password must be 4-24 characters ('+n.length+' entered)';}
   else if(/[\s:]/.test(n)){ok=false;err='No spaces or colons allowed';}
   else if(n==='0000'){ok=false;err='Cannot reuse default password 0000';}
   else if(f.length===0){ok=false;}
