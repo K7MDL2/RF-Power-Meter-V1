@@ -31,8 +31,11 @@ bool cb_preset(uint8_t n) {
     return true;
 }
 void cb_stop(void) { ++g_stop_count; }
+bool cb_passwd(const char *cur, const char *nw) {
+    return cur && nw && strcmp(cur, "0000") == 0 && strlen(nw) >= 4 && strcmp(nw, "0000") != 0;
+}
 
-const RotorWebServer::Callbacks kCb = {cb_status, cb_goto, cb_jog, cb_preset, cb_stop};
+const RotorWebServer::Callbacks kCb = {cb_status, cb_goto, cb_jog, cb_preset, cb_stop, cb_passwd};
 }  // namespace
 
 int main(void) {
@@ -94,6 +97,12 @@ int main(void) {
 
     r = RotorWebServer::handle_request_line("POST /api/stop HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 405);
+
+    // 8. /api/passwd
+    r = RotorWebServer::handle_request_line("GET /api/passwd?cur=0000&new=0000 HTTP/1.1", kCb, body, sizeof(body), kAuth);
+    assert(r.status_code == 400);
+    r = RotorWebServer::handle_request_line("GET /api/passwd?cur=0000&new=k7mdl99 HTTP/1.1", kCb, body, sizeof(body), kAuth);
+    assert(r.status_code == 200);
 
     printf("test_rotor_web: all assertions passed\n");
     return 0;

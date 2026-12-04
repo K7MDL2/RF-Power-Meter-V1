@@ -8,7 +8,10 @@ namespace {
 size_t cb_status(char *buf, size_t cap) {
     return (size_t)snprintf(buf, cap, "{\"id\":101,\"band\":\"6M\",\"fwdW\":12.5,\"swr\":1.2}");
 }
-const MeterWebServer::Callbacks kCb = {cb_status};
+bool cb_passwd(const char *cur, const char *nw) {
+    return cur && nw && strcmp(cur, "0000") == 0 && strlen(nw) >= 4 && strcmp(nw, "0000") != 0;
+}
+const MeterWebServer::Callbacks kCb = {cb_status, cb_passwd};
 }  // namespace
 
 int main(void) {
@@ -38,6 +41,11 @@ int main(void) {
 
     r = MeterWebServer::handle_request_line("POST /api/status HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 405);
+
+    r = MeterWebServer::handle_request_line("GET /api/passwd?cur=0000&new=0000 HTTP/1.1", kCb, body, sizeof(body), kAuth);
+    assert(r.status_code == 400);
+    r = MeterWebServer::handle_request_line("GET /api/passwd?cur=0000&new=k7mdl99 HTTP/1.1", kCb, body, sizeof(body), kAuth);
+    assert(r.status_code == 200);
 
     printf("test_meter_web: all assertions passed\n");
     return 0;

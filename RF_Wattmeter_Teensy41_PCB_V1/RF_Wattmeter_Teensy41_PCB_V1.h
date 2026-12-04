@@ -50,6 +50,8 @@
     using namespace qindesign::network;
     #include "MeterWebUi.h"
     #include "MeterWebServer.h"
+    #include "MeterOtrspNet.h"
+    #include <RFPM_FeatureConfig.h>
     
     // Enter a MAC address and IP address for your controller below. MAC not required for Teensy cause we are using TeensyMAC function.
     // The IP address will be dependent on your local network:  don't need this since we can automatically figure ou tthe mac
@@ -99,6 +101,15 @@
     #define METER_WEB_PORT 80
     EthernetServer meter_web_server(METER_WEB_PORT);
     bool meter_web_started = false;
+
+    // N1MM+ compatible Network OTRSP server (TCP + UDP on configurable port, default 12060)
+    EthernetServer otrsp_tcp_server;
+    EthernetUDP otrsp_udp;
+    bool otrsp_net_started = false;
+    uint16_t otrsp_active_port = 0;
+
+    // Runtime feature flags, network ports, and Web Basic Auth credentials (EEPROM offset 2048)
+    RFPM_FeatureConfig::Data meter_features;
 #endif
 
 #define PWR_MSG_TX_DELAY    0u

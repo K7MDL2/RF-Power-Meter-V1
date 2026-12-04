@@ -18,6 +18,7 @@ using namespace qindesign::network;
 #include "RotorWebUi.h"
 #include "RotorWebServer.h"
 #include "RotorSerialProto.h"
+#include <RFPM_FeatureConfig.h>
 // 
 //____________________________________ Defines _________________________________________________
 //
@@ -62,15 +63,19 @@ const unsigned long ENET_CALLER_TIMEOUT_MS = 10000;
 // An EthernetUDP instance to let us send and receive packets over UDP
 EthernetUDP Udp;
 
-// Hamlib rotctld TCP server (port 4533)
+// Hamlib rotctld TCP server (configurable port, default 4533)
 #define ROTCTLD_PORT 4533
-EthernetServer rotctld_server(ROTCTLD_PORT);
+EthernetServer rotctld_server;
 bool rotctld_started = false;
+uint16_t rotctld_active_port = 0;
 
 // HTTP status & control web server (port 80)
 #define WEB_SERVER_PORT 80
 EthernetServer web_server(WEB_SERVER_PORT);
 bool web_server_started = false;
+
+// Runtime feature flags, ports, and Web Basic Auth credentials (EEPROM offset 2048)
+RFPM_FeatureConfig::Data rotor_features;
 
 // Dual-protocol serial interface (Yaesu GS232 + EasyComm II) on Teensy Triple Serial CDC #2
 #define ROTOR_PROTO_SERIAL SerialUSB1

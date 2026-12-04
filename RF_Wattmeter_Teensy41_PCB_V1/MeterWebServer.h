@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef RFPM_WEB_AUTH_USER
@@ -62,7 +63,41 @@ inline bool check_basic_auth(const char *auth_header, const char *user, const ch
 
 struct Callbacks {
     size_t (*format_status_json)(char *buf, size_t cap);
+    bool (*change_password)(const char *cur_pwd, const char *new_pwd);
 };
+
+inline bool query_param_str(const char *query, const char *key, char *out, size_t out_cap) {
+    if (!query || !key || !out || out_cap == 0) return false;
+    const size_t key_len = strlen(key);
+    const char *p = query;
+    while (*p != '\0') {
+        const char *amp = strchr(p, '&');
+        const size_t seg_len = amp ? (size_t)(amp - p) : strlen(p);
+        if (seg_len > key_len + 1 && strncmp(p, key, key_len) == 0 && p[key_len] == '=') {
+            const char *val = p + key_len + 1;
+            const size_t val_len = seg_len - (key_len + 1);
+            size_t o = 0;
+            for (size_t i = 0; i < val_len && o + 1 < out_cap; ++i) {
+                if (val[i] == '%' && i + 2 < val_len) {
+                    char hex[3] = {val[i + 1], val[i + 2], '\0'};
+                    char *end = nullptr;
+                    const long ch = strtol(hex, &end, 16);
+                    if (end == hex + 2 && ch >= 0x20 && ch <= 0x7E) {
+                        out[o++] = (char)ch;
+                        i += 2;
+                        continue;
+                    }
+                }
+                out[o++] = val[i];
+            }
+            out[o] = '\0';
+            return o > 0;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return false;
+}
 
 struct Response {
     int status_code;
@@ -127,6 +162,7 @@ inline Response handle_request_line(const char *req_line, const Callbacks &cb,
     char *query = strchr(path_buf, '?');
     if (query) {
         *query = '\0';
+        ++query;
     }
 
     if (strcmp(path_buf, "/") == 0 || strcmp(path_buf, "/index.html") == 0) {
@@ -143,6 +179,25 @@ inline Response handle_request_line(const char *req_line, const Callbacks &cb,
         res.content_type = "application/json";
         res.body_len = cb.format_status_json ? cb.format_status_json(out_body, out_cap)
                                              : write_text(out_body, out_cap, "{}");
+        return res;
+    }
+
+    if (strcmp(path_buf, "/api/passwd") == 0) {
+        char cur_pwd[36], new_pwd[36];
+        if (!query_param_str(query, "cur", cur_pwd, sizeof(cur_pwd)) ||
+            !query_param_str(query, "new", new_pwd, sizeof(new_pwd))) {
+            res.body_len = write_text(out_body, out_cap, "Missing cur or new");
+            return res;
+        }
+        if (!cb.change_password || !cb.change_password(cur_pwd, new_pwd)) {
+            res.status_code = 400;
+            res.status_text = "Bad Request";
+            res.body_len = write_text(out_body, out_cap, "Password rejected (min 4 chars, not 0000)");
+            return res;
+        }
+        res.status_code = 200;
+        res.status_text = "OK";
+        res.body_len = write_text(out_body, out_cap, "OK");
         return res;
     }
 

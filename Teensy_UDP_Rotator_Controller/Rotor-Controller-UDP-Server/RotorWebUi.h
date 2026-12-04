@@ -68,6 +68,12 @@ button:hover{border-color:#444452}
 body.kiosk .ctrl{display:none}
 #toast{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--org);padding:8px 14px;border-radius:9px;font-size:12px;opacity:0;pointer-events:none;transition:.2s}
 #toast.show{opacity:1}
+.ov{position:fixed;inset:0;background:rgba(0,0,0,.78);display:none;align-items:center;justify-content:center;z-index:30;padding:16px}
+.ov.show{display:flex}
+.ovb{background:var(--panel);border:1px solid var(--org);border-radius:14px;padding:18px;max-width:340px;width:100%;display:flex;flex-direction:column;gap:8px}
+.ovb h3{margin:0;color:var(--org);font-size:15px;letter-spacing:1px}
+.ovb p{margin:0;color:var(--dim);font-size:12px}
+#pwdErr{color:var(--org);font-size:12px;min-height:15px}
 </style></head><body>
 <div class="wrap" id="wrap">
 <header>
@@ -138,6 +144,15 @@ body.kiosk .ctrl{display:none}
 </div>
 </div>
 <div id="toast"></div>
+<div class="ov" id="pwdOv"><div class="ovb">
+  <h3>SET NEW PASSWORD</h3>
+  <p>Default password (0000) must be changed on first login.</p>
+  <input id="pCur" type="password" value="0000" placeholder="Current password">
+  <input id="pNew" type="password" placeholder="New password (min 4 chars)">
+  <input id="pCnf" type="password" placeholder="Confirm new password">
+  <div id="pwdErr"></div>
+  <button class="go" style="width:100%" id="pwdSave">SAVE PASSWORD</button>
+</div></div>
 <script>
 const $=id=>document.getElementById(id);
 let toastT,lastOk=0,kiosk=location.search.includes('kiosk=1');
@@ -186,6 +201,7 @@ async function poll(){
     if(d.interlock){st.textContent='RECOVERY INTERLOCK ACTIVE';st.className='stat err';}
     else if(d.moving){st.textContent='MOVING '+d.dir+' ('+d.speed+')';st.className='stat mov';}
     else{st.textContent='READY'+(d.control!=='IDLE'?' \u2022 '+d.control:'');st.className='stat';}
+    if(d.mustChangePwd&&!$('pwdOv').classList.contains('show'))$('pwdOv').classList.add('show');
     if(!presetsInit&&Array.isArray(d.presets)){
       presetsInit=true;
       $('preGrid').innerHTML=d.presets.map((p,i)=>`<button onclick="cmd('/api/preset?n=${i+1}','P${i+1}: ${p}&deg;')">P${i+1} ${p}&deg;</button>`).join('');
@@ -194,6 +210,15 @@ async function poll(){
     if(Date.now()-lastOk>2500){$('wrap').classList.add('stale');$('sstat').textContent='CONNECTION LOST';$('sstat').className='stat err';$('ctrlPill').className='pill lost';}
   }
 }
+$('pwdSave').onclick=async()=>{
+  const c=$('pCur').value,n=$('pNew').value,f=$('pCnf').value;
+  if(n.length<4){$('pwdErr').textContent='Min 4 characters';return;}
+  if(n==='0000'){$('pwdErr').textContent='Cannot reuse 0000';return;}
+  if(n!==f){$('pwdErr').textContent='Passwords do not match';return;}
+  const r=await fetch('/api/passwd?cur='+encodeURIComponent(c)+'&new='+encodeURIComponent(n));
+  if(!r.ok){$('pwdErr').textContent=await r.text();return;}
+  $('pwdOv').classList.remove('show');toast('Password updated — please sign in');setTimeout(()=>location.reload(),800);
+};
 poll();setInterval(poll,500);
 </script></body></html>
 )HTML";

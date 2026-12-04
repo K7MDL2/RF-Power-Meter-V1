@@ -55,6 +55,7 @@ import wsjtx_packets as pywsjtx
 import simple_server
 import rotator_backup_gui
 import rotator_config_editor
+import device_features
 import meter_backup_gui
 import eeprom_backup_gui
 import legacy_meter_backup
@@ -3661,6 +3662,13 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.B_Dec_C_btn.place(x=840, y=725, height=30, width=100)
         self.B_Dec_Disable = tk.Checkbutton(cfg, text='Disable Band Change on OTRSP Commands', variable=self.Dis_OTRPS_Ch, onvalue=1, command=self.Dis_OTRSP_Band_Change, font=('Helvetica', 10))
         self.B_Dec_Disable.place(x=80, y=760, height=40)
+        self.Features_Btn = tk.Button(
+            cfg,
+            text='Network, OTRSP & Serial Features...',
+            command=lambda: device_features.open_meter_features_dialog(cfg, UDP_IP, UDP_PORT),
+            font=('Helvetica', 10, 'bold'),
+        )
+        self.Features_Btn.place(x=440, y=765, height=30, width=280)
 
         self.B_Decode4_Text = tk.Label(cfg,text='____________________________________________________________________________________________________________________________________________________')
         self.B_Decode4_Text.place(x=80, y=790, height=13)

@@ -188,7 +188,8 @@ void setup()
   set_pins();
   // Open serial communications and wait for port to open:
   Serial.begin(115200);
-  ROTOR_PROTO_SERIAL.begin(9600);   // GS232 / EasyComm II on SerialUSB1 (COM43 / ttyACM1)
+  ROTOR_PROTO_SERIAL.begin(9600);   // GS232 / EasyComm II on SerialUSB1 (COM13 / ttyACM1)
+  RFPM_FeatureConfig::load(rotor_features, true, [](size_t addr) { return EEPROM.read(addr); });
   analogReadResolution(10);   // position math expects 0-1023 counts
   analogReadAveraging(32);    // hardware-average each analogRead for a quieter position reading
   digitalWrite(LED, OFF);
@@ -335,8 +336,7 @@ void loop()
                     if (Udp.begin(localPort))
                     {
                         enet_ready = 1;
-                        rotctld_start();
-                        web_server_start();
+                        rotor_apply_features();
                     }
                     else
                         Serial.println("RTR1-Ethernet UDP listen failed; will retry.");

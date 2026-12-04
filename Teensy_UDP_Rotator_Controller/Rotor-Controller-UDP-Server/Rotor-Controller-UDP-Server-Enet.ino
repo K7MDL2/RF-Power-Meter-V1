@@ -307,6 +307,26 @@ uint8_t enet_read(void)
                   Serial.println("RTR1-ENET snapshot response failed");
               return 0;
           }
+          if (strncmp((char *)rx_buffer, "RFPM_FEATURES_V1,", 17) == 0)
+          {
+              const char *serial_info = "Serial=Debug Console (115200);SerialUSB1=GS232/EasyComm II (9600);SerialUSB2=Unused";
+              char feat_resp[256];
+              size_t flen = 0;
+              if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,GET") == 0) {
+                  flen = RFPM_FeatureConfig::format_response(rotor_features, "rotator", serial_info, feat_resp, sizeof(feat_resp));
+              } else if (RFPM_FeatureConfig::apply_set_command((char *)rx_buffer, rotor_features)) {
+                  RFPM_FeatureConfig::save(rotor_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
+                  rotor_apply_features();
+                  flen = RFPM_FeatureConfig::format_response(rotor_features, "rotator", serial_info, feat_resp, sizeof(feat_resp));
+              } else {
+                  flen = (size_t)snprintf(feat_resp, sizeof(feat_resp), "RFPM_FEATURES_V1,ERROR");
+              }
+              if (flen && Udp.beginPacket(sender_ip, sender_port)) {
+                  Udp.write((const uint8_t *)feat_resp, flen);
+                  Udp.endPacket();
+              }
+              return 0;
+          }
           if (enet_caller_known && millis() - enet_caller_last_seen >= ENET_CALLER_TIMEOUT_MS)
               enet_caller_known = false;
           bool is_owner = enet_caller_known && sender_ip == enet_caller_ip && sender_port == enet_caller_port;
@@ -556,13 +576,32 @@ const RotorRotctld::Callbacks kRotctldCallbacks = {
 }  // namespace
 
 void rotctld_start(void) {
-    if (rotctld_started) {
+    const uint16_t port = rotor_features.rotctld_port ? rotor_features.rotctld_port : ROTCTLD_PORT;
+    if (rotctld_started && rotctld_active_port == port) {
         return;
     }
-    rotctld_server.begin();
+    if (rotctld_started) {
+        rotctld_stop();
+    }
+    rotctld_server.begin(port);
+    rotctld_active_port = port;
     rotctld_started = true;
     Serial.print("RTR1-rotctld listening on TCP port ");
-    Serial.println(ROTCTLD_PORT);
+    Serial.println(port);
+}
+
+void rotctld_stop(void) {
+    if (!rotctld_started) {
+        return;
+    }
+    for (size_t i = 0; i < ROTCTLD_MAX_CLIENTS; ++i) {
+        if (rotctld_slots[i].client) rotctld_slots[i].client.stop();
+        rotctld_slots[i].len = 0;
+        rotctld_slots[i].overflow = false;
+    }
+    rotctld_server.end();
+    rotctld_started = false;
+    rotctld_active_port = 0;
 }
 
 void rotctld_poll(void) {
@@ -731,6 +770,7 @@ size_t web_cb_status_json(char *buf, size_t cap) {
         "\"dir\":\"%s\",\"speed\":\"%s\",\"counts\":%u,\"volts\":%.3f,"
         "\"cwLim\":%u,\"ccwLim\":%u,\"startPos\":%u,\"offset\":%d,\"stopBand\":%u,"
         "\"interlock\":%s,\"control\":\"%s\",\"ip\":\"%s\",\"uptime\":\"%s\","
+        "\"mustChangePwd\":%s,"
         "\"presets\":[%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f]}",
         (double)RotorAZ, (double)taz_norm, (double)RotorAZ_raw,
         (MoveRotor != STOP) ? "true" : "false",
@@ -738,6 +778,7 @@ size_t web_cb_status_json(char *buf, size_t cap) {
         (unsigned)manual_limit_CW, (unsigned)manual_limit_CCW,
         (unsigned)RotorAZ_StartPos, (int)RotorAZ_Offset, (unsigned)Rotor_StopBand,
         interlock ? "true" : "false", ctrl_str, ip_str, up,
+        (rotor_features.flags & RFPM_FeatureConfig::FEAT_PWD_CHANGED) ? "false" : "true",
         (double)Preset[1], (double)Preset[2], (double)Preset[3], (double)Preset[4],
         (double)Preset[5], (double)Preset[6], (double)Preset[7], (double)Preset[8]);
     if (n <= 0) {
@@ -783,12 +824,22 @@ void web_cb_stop(void) {
     rotor_stop_all();
 }
 
+bool web_cb_change_password(const char *cur_pwd, const char *new_pwd) {
+    if (!RFPM_FeatureConfig::update_password(rotor_features, cur_pwd, new_pwd)) {
+        return false;
+    }
+    RFPM_FeatureConfig::save(rotor_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
+    Serial.println("RTR1-web password updated");
+    return true;
+}
+
 const RotorWebServer::Callbacks kWebCallbacks = {
     web_cb_status_json,
     web_cb_goto_az,
     web_cb_jog_az,
     web_cb_preset,
     web_cb_stop,
+    web_cb_change_password,
 };
 
 void web_prepare_response(WebSlot &slot) {
@@ -796,7 +847,8 @@ void web_prepare_response(WebSlot &slot) {
     const RotorWebServer::Response res =
         RotorWebServer::handle_request_line(
             slot.req_line, kWebCallbacks, slot.body_buf, sizeof(slot.body_buf),
-            slot.has_auth ? slot.auth_val : nullptr);
+            slot.has_auth ? slot.auth_val : nullptr,
+            rotor_features.web_user, rotor_features.web_pass);
     if (res.use_index_html) {
         slot.body_ptr = ROTOR_INDEX_HTML;
         slot.body_len = strlen(ROTOR_INDEX_HTML);
@@ -831,6 +883,32 @@ void web_server_start(void) {
     web_server_started = true;
     Serial.print("RTR1-web server listening on HTTP port ");
     Serial.println(WEB_SERVER_PORT);
+}
+
+void web_server_stop(void) {
+    if (!web_server_started) {
+        return;
+    }
+    for (size_t i = 0; i < WEB_MAX_CLIENTS; ++i) {
+        web_slots[i].reset();
+    }
+    web_server.end();
+    web_server_started = false;
+}
+
+void rotor_apply_features(void) {
+    if (enet_ready) {
+        if (rotor_features.flags & RFPM_FeatureConfig::FEAT_ROTCTLD_ENABLE) {
+            rotctld_start();
+        } else {
+            rotctld_stop();
+        }
+        if (rotor_features.flags & RFPM_FeatureConfig::FEAT_WEB_ENABLE) {
+            web_server_start();
+        } else {
+            web_server_stop();
+        }
+    }
 }
 
 void web_server_poll(void) {
@@ -997,6 +1075,12 @@ const RotorSerialProto::Callbacks kSerialProtoCallbacks = {
 }  // namespace
 
 void serial_proto_poll(void) {
+    if (!(rotor_features.flags & RFPM_FeatureConfig::FEAT_SERIAL_PROTO_ENABLE)) {
+        while (ROTOR_PROTO_SERIAL.available() > 0) (void)ROTOR_PROTO_SERIAL.read();
+        serial_proto_len = 0;
+        serial_proto_overflow = false;
+        return;
+    }
     int budget = 128;
     while (ROTOR_PROTO_SERIAL.available() > 0 && budget-- > 0) {
         const int ch = ROTOR_PROTO_SERIAL.read();

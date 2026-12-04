@@ -52,6 +52,14 @@ h1{font-size:clamp(14px,calc(19px * var(--scale)),28px);margin:0;letter-spacing:
 .foot{border-top:1px solid var(--line);padding-top:10px;display:flex;flex-wrap:wrap;gap:6px 14px;font-size:11px;color:var(--dim)}
 .foot b{color:var(--txt);font-weight:500}
 body.compact .aux,body.compact .dec{display:none}
+.ov{position:fixed;inset:0;background:rgba(0,0,0,.78);display:none;align-items:center;justify-content:center;z-index:30;padding:16px}
+.ov.show{display:flex}
+.ovb{background:var(--panel);border:1px solid var(--org);border-radius:14px;padding:18px;max-width:340px;width:100%;display:flex;flex-direction:column;gap:8px}
+.ovb h3{margin:0;color:var(--org);font-size:15px;letter-spacing:1px}
+.ovb p{margin:0;color:var(--dim);font-size:12px}
+.ovb input,.ovb button{font-family:inherit;font-size:14px;border-radius:9px;border:1px solid var(--line);background:var(--panel2);color:var(--txt);padding:10px}
+.ovb button{background:var(--org);color:#0a0a0c;border-color:var(--org);font-weight:700;cursor:pointer}
+#pwdErr{color:var(--org);font-size:12px;min-height:15px}
 </style></head><body>
 <div class="wrap" id="wrap">
 <header>
@@ -116,6 +124,15 @@ body.compact .aux,body.compact .dec{display:none}
   <span>UP <b id="up">--</b></span>
 </div>
 </div>
+<div class="ov" id="pwdOv"><div class="ovb">
+  <h3>SET NEW PASSWORD</h3>
+  <p>Default password (0000) must be changed on first login.</p>
+  <input id="pCur" type="password" value="0000" placeholder="Current password">
+  <input id="pNew" type="password" placeholder="New password (min 4 chars)">
+  <input id="pCnf" type="password" placeholder="Confirm new password">
+  <div id="pwdErr"></div>
+  <button id="pwdSave">SAVE PASSWORD</button>
+</div></div>
 <script>
 const $=id=>document.getElementById(id);
 let lastOk=0,compact=location.search.includes('compact=1');
@@ -166,10 +183,20 @@ async function poll(){
     $('ip').textContent=d.ip;
     $('udp').textContent=d.udpCaller?'ACTIVE':'IDLE';
     $('up').textContent=d.uptime;
+    if(d.mustChangePwd&&!$('pwdOv').classList.contains('show'))$('pwdOv').classList.add('show');
   }catch(e){
     if(Date.now()-lastOk>2500){$('wrap').classList.add('stale');$('pttPill').className='pill lost';$('ptt').textContent='OFFLINE';}
   }
 }
+$('pwdSave').onclick=async()=>{
+  const c=$('pCur').value,n=$('pNew').value,f=$('pCnf').value;
+  if(n.length<4){$('pwdErr').textContent='Min 4 characters';return;}
+  if(n==='0000'){$('pwdErr').textContent='Cannot reuse 0000';return;}
+  if(n!==f){$('pwdErr').textContent='Passwords do not match';return;}
+  const r=await fetch('/api/passwd?cur='+encodeURIComponent(c)+'&new='+encodeURIComponent(n));
+  if(!r.ok){$('pwdErr').textContent=await r.text();return;}
+  $('pwdOv').classList.remove('show');setTimeout(()=>location.reload(),600);
+};
 poll();setInterval(poll,250);
 </script></body></html>
 )HTML";

@@ -656,6 +656,9 @@ void setup(void)
 #endif
   RFWM_Serial.begin(115200); // For debug or data output
   RFWM_Serial.println(" ");   // Clear our output text from CPU init text
+#ifdef ENET
+  RFPM_FeatureConfig::load(meter_features, false, [](size_t addr) { return EEPROM.read(addr); });
+#endif
 #ifdef RFPM_METER_FILE_CONFIG
   meter_initialize_file_config();
 #ifdef ENET
@@ -1016,7 +1019,7 @@ void loop()
                           if (Udp.begin(localPort))
                           {
                               enet_ready = 1;
-                              meter_web_start();
+                              meter_apply_features();
                           }
                           else
                               DBG_Serial.println(">Ethernet UDP listen failed; will retry.");
@@ -1038,7 +1041,7 @@ void loop()
                           if (Udp.begin(localPort))
                           {
                               enet_ready = 1;
-                              meter_web_start();
+                              meter_apply_features();
                           }
                           else
                               DBG_Serial.println(">Ethernet recovery UDP listen failed; will retry.");
@@ -1048,6 +1051,7 @@ void loop()
                 }
         enet_read();
         meter_web_poll();
+        otrsp_net_poll();
         if (rx_count!=0)
           get_remote_cmd();       // scan buffer for command strings
 #ifdef RFPM_METER_FILE_CONFIG
@@ -1062,7 +1066,13 @@ void loop()
     }
 #endif
     
-    if (meter_output_allowed() && Band_Decoder() && PTT_IN_state != TX)       // Process any radio band decoder changes.
+    const bool bcd_rules =
+#ifdef ENET
+        (meter_features.flags & RFPM_FeatureConfig::FEAT_BCD_PRIORITY) != 0;
+#else
+        true;
+#endif
+    if (meter_output_allowed() && Band_Decoder() && PTT_IN_state != TX && (bcd_rules || Button_B != YES))       // Process any radio band decoder changes.
     {                                                    // if in transmit, skip.  Don't want RFI or band change operating relays hot.    
         Button_B = YES;
         NewBand = Band_Dec_In_Byte;
@@ -4964,6 +4974,26 @@ uint8_t enet_read(void)
                   DBG_Serial.println("ENET snapshot response failed");
               return 0;
           }
+          if (strncmp((char *)rx_buffer, "RFPM_FEATURES_V1,", 17) == 0)
+          {
+              const char *serial_info = "Serial=RFWM_Serial (Meter Data & Cmds);SerialUSB1=DBG_Serial (Debug Console);SerialUSB2=OTRSP_Serial (N1MM+ OTRSP)";
+              char feat_resp[256];
+              size_t flen = 0;
+              if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,GET") == 0) {
+                  flen = RFPM_FeatureConfig::format_response(meter_features, "meter", serial_info, feat_resp, sizeof(feat_resp));
+              } else if (RFPM_FeatureConfig::apply_set_command((char *)rx_buffer, meter_features)) {
+                  RFPM_FeatureConfig::save(meter_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
+                  meter_apply_features();
+                  flen = RFPM_FeatureConfig::format_response(meter_features, "meter", serial_info, feat_resp, sizeof(feat_resp));
+              } else {
+                  flen = (size_t)snprintf(feat_resp, sizeof(feat_resp), "RFPM_FEATURES_V1,ERROR");
+              }
+              if (flen && Udp.beginPacket(sender_ip, sender_port)) {
+                  Udp.write((const uint8_t *)feat_resp, flen);
+                  Udp.endPacket();
+              }
+              return 0;
+          }
           const char keepalive_message[] = "RFPM_KEEPALIVE";
           const char subscribe_message[] = "RFPM_SUBSCRIBE";
           const bool keepalive = count == (int)(sizeof(keepalive_message) - 1) &&
@@ -5486,14 +5516,16 @@ size_t meter_web_cb_status_json(char *buf, size_t cap) {
         "\"fwdW\":%.1f,\"refW\":%.1f,\"fwdDbm\":%.2f,\"refDbm\":%.2f,\"swr\":%.2f,"
         "\"hv\":%.1f,\"v14\":%.1f,\"curr\":%.1f,\"temp\":%.1f,"
         "\"decIn\":%u,\"portA\":%u,\"portB\":%u,\"portC\":%u,"
-        "\"udpCaller\":%s,\"ip\":\"%s\",\"uptime\":\"%s\"}",
+        "\"udpCaller\":%s,\"mustChangePwd\":%s,\"ip\":\"%s\",\"uptime\":\"%s\"}",
         (unsigned)METERID, band_name,
         (PTT_IN_state == TX) ? "true" : "false",
         (!meter_output_allowed()) ? "true" : "false",
         (double)FwdPwr, (double)RefPwr, (double)Fwd_dBm, (double)Ref_dBm, (double)SWR_Serial_Val,
         (double)hv_val, (double)v14_val, (double)curr_val, (double)temp_val,
         (unsigned)Band_Dec_In_Byte, (unsigned)PortA_state, (unsigned)PortB_state, (unsigned)PortC_state,
-        enet_caller_known ? "true" : "false", ip_str, up);
+        enet_caller_known ? "true" : "false",
+        (meter_features.flags & RFPM_FeatureConfig::FEAT_PWD_CHANGED) ? "false" : "true",
+        ip_str, up);
     if (n <= 0) {
         buf[0] = '\0';
         return 0;
@@ -5501,8 +5533,18 @@ size_t meter_web_cb_status_json(char *buf, size_t cap) {
     return (size_t)n >= cap ? cap - 1 : (size_t)n;
 }
 
+bool meter_web_cb_change_password(const char *cur_pwd, const char *new_pwd) {
+    if (!RFPM_FeatureConfig::update_password(meter_features, cur_pwd, new_pwd)) {
+        return false;
+    }
+    RFPM_FeatureConfig::save(meter_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
+    DBG_Serial.println(">Meter web password updated");
+    return true;
+}
+
 const MeterWebServer::Callbacks kMeterWebCallbacks = {
     meter_web_cb_status_json,
+    meter_web_cb_change_password,
 };
 
 void meter_web_prepare_response(MeterWebSlot &slot) {
@@ -5510,7 +5552,8 @@ void meter_web_prepare_response(MeterWebSlot &slot) {
     const MeterWebServer::Response res =
         MeterWebServer::handle_request_line(
             slot.req_line, kMeterWebCallbacks, slot.body_buf, sizeof(slot.body_buf),
-            slot.has_auth ? slot.auth_val : nullptr);
+            slot.has_auth ? slot.auth_val : nullptr,
+            meter_features.web_user, meter_features.web_pass);
     if (res.use_index_html) {
         slot.body_ptr = METER_INDEX_HTML;
         slot.body_len = strlen(METER_INDEX_HTML);
@@ -5545,6 +5588,183 @@ void meter_web_start(void) {
     meter_web_started = true;
     DBG_Serial.print(">Meter web monitor listening on HTTP port ");
     DBG_Serial.println(METER_WEB_PORT);
+}
+
+void meter_web_stop(void) {
+    if (!meter_web_started) {
+        return;
+    }
+    for (size_t i = 0; i < METER_WEB_MAX_CLIENTS; ++i) {
+        meter_web_slots[i].reset();
+    }
+    meter_web_server.end();
+    meter_web_started = false;
+}
+
+//____________________________________ N1MM+ Network OTRSP (TCP + UDP) ____________________________
+//
+namespace {
+constexpr size_t OTRSP_TCP_MAX_CLIENTS = 2;
+constexpr size_t OTRSP_LINE_CAP = 64;
+
+struct OtrspTcpSlot {
+    EthernetClient client;
+    char line[OTRSP_LINE_CAP];
+    size_t len = 0;
+};
+
+OtrspTcpSlot otrsp_tcp_slots[OTRSP_TCP_MAX_CLIENTS];
+
+bool otrsp_net_cb_aux(uint8_t channel, uint8_t value) {
+    if (!meter_output_allowed() || PTT_IN_state == TX) {
+        return false;
+    }
+    if (channel == 1) {
+        AuxNum1 = value;
+        if (!meter_config.read(DIS_OTRSP_BAND_CHANGE)) {
+            Button_B = YES;
+            NewBand = AuxNum1;
+        } else {
+            Band_Decode_A_Output(AuxNum1);
+            Band_Decode_B_Output(AuxNum1);
+        }
+        return true;
+    }
+    if (channel == 2) {
+        AuxNum2 = value;
+        Band_Decode_C_Output(AuxNum2);
+        return true;
+    }
+    return false;
+}
+
+uint8_t otrsp_net_cb_get_aux(uint8_t channel) {
+    return (channel == 1) ? AuxNum1 : (channel == 2) ? AuxNum2 : 0;
+}
+
+const MeterOtrspNet::Callbacks kOtrspNetCallbacks = {
+    otrsp_net_cb_aux,
+    otrsp_net_cb_get_aux,
+};
+}  // namespace
+
+void otrsp_net_stop(void) {
+    if (!otrsp_net_started) {
+        return;
+    }
+    for (size_t i = 0; i < OTRSP_TCP_MAX_CLIENTS; ++i) {
+        if (otrsp_tcp_slots[i].client) otrsp_tcp_slots[i].client.stop();
+        otrsp_tcp_slots[i].len = 0;
+    }
+    otrsp_tcp_server.end();
+    otrsp_udp.stop();
+    otrsp_net_started = false;
+    otrsp_active_port = 0;
+}
+
+void otrsp_net_start(void) {
+    const uint16_t port = meter_features.otrsp_port ? meter_features.otrsp_port
+                                                    : RFPM_FeatureConfig::DEFAULT_OTRSP_PORT;
+    if (otrsp_net_started && otrsp_active_port == port) {
+        return;
+    }
+    if (otrsp_net_started) {
+        otrsp_net_stop();
+    }
+    otrsp_tcp_server.begin(port);
+    otrsp_udp.begin(port);
+    otrsp_active_port = port;
+    otrsp_net_started = true;
+    DBG_Serial.print(">N1MM+ Network OTRSP listening on TCP/UDP port ");
+    DBG_Serial.println(port);
+}
+
+void otrsp_net_poll(void) {
+    if (!otrsp_net_started) {
+        return;
+    }
+
+    // 1. Accept pending OTRSP TCP client (non-blocking)
+    EthernetClient incoming = otrsp_tcp_server.accept();
+    if (incoming) {
+        bool placed = false;
+        for (size_t i = 0; i < OTRSP_TCP_MAX_CLIENTS; ++i) {
+            if (!otrsp_tcp_slots[i].client || !otrsp_tcp_slots[i].client.connected()) {
+                if (otrsp_tcp_slots[i].client) otrsp_tcp_slots[i].client.stop();
+                otrsp_tcp_slots[i].client = std::move(incoming);
+                otrsp_tcp_slots[i].len = 0;
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) incoming.stop();
+    }
+
+    // 2. Process TCP OTRSP commands
+    for (size_t i = 0; i < OTRSP_TCP_MAX_CLIENTS; ++i) {
+        OtrspTcpSlot &slot = otrsp_tcp_slots[i];
+        if (!slot.client) continue;
+        if (!slot.client.connected()) {
+            slot.client.stop();
+            slot.len = 0;
+            continue;
+        }
+        int budget = 64;
+        while (slot.client.available() > 0 && budget-- > 0) {
+            const int ch = slot.client.read();
+            if (ch < 0) break;
+            if (ch == '\r' || ch == '\n') {
+                if (slot.len > 0) {
+                    slot.line[slot.len] = '\0';
+                    char reply[48];
+                    const size_t n = MeterOtrspNet::handle_command(
+                        slot.line, kOtrspNetCallbacks, reply, sizeof(reply));
+                    if (n > 0) {
+                        slot.client.write(reply, n);
+                        slot.client.flush();
+                    }
+                    slot.len = 0;
+                }
+            } else if (slot.len + 1 < OTRSP_LINE_CAP) {
+                slot.line[slot.len++] = (char)ch;
+            } else {
+                slot.len = 0;
+            }
+        }
+    }
+
+    // 3. Process UDP OTRSP datagrams on the same port
+    int ulen = otrsp_udp.parsePacket();
+    if (ulen > 0) {
+        char ubuf[OTRSP_LINE_CAP];
+        const int to_read = (ulen < (int)sizeof(ubuf) - 1) ? ulen : (int)sizeof(ubuf) - 1;
+        const int got = otrsp_udp.read((uint8_t *)ubuf, to_read);
+        if (got > 0) {
+            ubuf[got] = '\0';
+            char reply[48];
+            const size_t n = MeterOtrspNet::handle_command(
+                ubuf, kOtrspNetCallbacks, reply, sizeof(reply));
+            if (n > 0 && otrsp_udp.beginPacket(otrsp_udp.remoteIP(), otrsp_udp.remotePort())) {
+                otrsp_udp.write((const uint8_t *)reply, n);
+                otrsp_udp.endPacket();
+            }
+        }
+    }
+}
+
+void meter_apply_features(void) {
+    if (enet_ready) {
+        if (meter_features.flags & RFPM_FeatureConfig::FEAT_WEB_ENABLE) {
+            meter_web_start();
+        } else {
+            meter_web_stop();
+        }
+        if (meter_features.flags & RFPM_FeatureConfig::FEAT_OTRSP_NET_ENABLE) {
+            otrsp_net_start();
+        } else {
+            otrsp_net_stop();
+        }
+    }
 }
 
 void meter_web_poll(void) {
