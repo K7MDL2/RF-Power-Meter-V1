@@ -37,8 +37,31 @@ cross-platform Python desktop monitoring and configuration application.
 
 ### Teensy 4.1 UDP Rotator Controller (`Teensy_UDP_Rotator_Controller`)
 - Headless Ethernet UDP rotator controller (DHCP, port `7946`) with 10 presets,
-  CW/CCW limits, slow-down near target, stall detection, and exclusive
-  10-second caller ownership lease.
+  CW/CCW limits, 3-second soft-start & adaptive slow-down near target, stall
+  detection, two-mode ADC RFI software filter, and exclusive 10-second caller
+  ownership lease.
+- Standard external rotator interfaces: **Hamlib `rotctld`** TCP (configurable
+  port, default `4533`) and auto-detected **Yaesu GS232A/B** + **EasyComm II**
+  over USB `SerialUSB1` (`9600` default).
+
+### Embedded HTTP Web UIs (Port 80)
+- Both the **Rotator** (`http://<rotator-ip>/`) and **Wattmeter**
+  (`http://<meter-ip>/`) serve self-contained, offline-ready dark Web UIs over
+  `QNEthernet` with resizable scaling (`-` / `+` buttons + CSS drag resize),
+  monitor-only / compact modes (`MON` / `?kiosk=1` on rotator, `CMP` /
+  `?compact=1` on wattmeter), and **HTTP Basic Auth** (default `admin` /
+  `0000`, forcing a 4–24 character password change on first login, with a
+  header `PWD` button for later changes and a `Reset Web Pwd` recovery button
+  in the Desktop App).
+- On the Rotator Web UI, the header **`CTRL`** badge shows which source
+  currently has control authority:
+
+| `CTRL` Value | Meaning |
+| :--- | :--- |
+| **`WEB`** (green) | No external app holds control — the Web UI is free to move the rotator. |
+| **`UDP`** (amber) | The Desktop App (`pyRFPowerMeter.py`) holds the 10-second UDP control lease. Web, `rotctld`, and serial motion commands yield to it until released or idle for 10 s (`STOP` always works). |
+| **`ROTCTLD`** (amber) | A Hamlib `rotctld` TCP client (such as `AirWSJT-X`) is connected on port `4533`. |
+| **`SERIAL`** (amber) | A Yaesu GS232 / EasyComm II motion command (such as `N1MM+ Rotor` on `SerialUSB1`) was received within the last 10 seconds. |
 
 ### Python Desktop Application (`Desktop_App`)
 - Unified cross-platform Tkinter GUI (Windows `.pyw` consoleless launch, Linux,
