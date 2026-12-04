@@ -25,7 +25,8 @@ def load_classes(path):
                and node.name in ("PowerCalibration", "Power_Data")]
     namespace = {"math": math, "time": time, "tk": tk,
                  "Dict": typing.Dict, "Optional": typing.Optional, "Tuple": typing.Tuple,
-                 "meter_protocol": meter_protocol}
+                 "meter_protocol": meter_protocol, "meter_command_lock": threading.Lock(),
+                 "decoder_update_seq": 0}
     exec(compile(ast.Module(body=classes, type_ignores=[]), str(path), "exec"), namespace)
     return namespace
 
@@ -302,6 +303,21 @@ class Calibration190Tests(CalibrationCases, unittest.TestCase):
         self.assertEqual(self.namespace["meter_data"], ["", "", "", ""])
         self.assertEqual(self.namespace["meter_data_fl"], [0.0, 0.0, 0.0, 0.0])
 
+    def test_cal_power_prefs_round_trip_and_fallback(self):
+        ns = {"json": json, "os": os, "DEFAULT_CAL_PREFS": {"units": "Watts", "pwr_hi": "100", "pwr_lo": "10"},
+              "CAL_PREFS_FILE": ""}
+        load_functions(self.app_path, {"load_cal_power_prefs", "save_cal_power_prefs"}, ns)
+        with tempfile.TemporaryDirectory() as folder:
+            prefs_path = os.path.join(folder, "prefs.json")
+            self.assertEqual(ns["load_cal_power_prefs"](prefs_path),
+                             {"units": "Watts", "pwr_hi": "100", "pwr_lo": "10"})
+            ns["save_cal_power_prefs"]("dBm", "50", "40", prefs_path)
+            self.assertEqual(ns["load_cal_power_prefs"](prefs_path),
+                             {"units": "dBm", "pwr_hi": "50", "pwr_lo": "40"})
+            Path(prefs_path).write_text("{bad json", encoding="utf-8")
+            self.assertEqual(ns["load_cal_power_prefs"](prefs_path),
+                             {"units": "Watts", "pwr_hi": "100", "pwr_lo": "10"})
+
     def test_decoder_response_uses_integers_and_rejects_incomplete_updates(self):
         names = (
             "Dis_OTRPS_Ch_flag", "Inp_Val", "PortA_Val", "PortB_Val", "PortC_Val",
@@ -310,6 +326,7 @@ class Calibration190Tests(CalibrationCases, unittest.TestCase):
         )
         patterns = ("InputPort_pattern", "PortA_pattern", "PortB_pattern", "PortC_pattern")
         self.namespace["myRig_meter_ID"] = "101"
+        self.namespace["decoder_update_seq"] = 0
         fields = ["101", "172", "1", "2", "3", "4", "5", "060", "255", "1", "0",
                   "1", "0", "1", "0", "1", "2"]
         reader = self.namespace["Power_Data"]()
@@ -318,6 +335,7 @@ class Calibration190Tests(CalibrationCases, unittest.TestCase):
         self.assertEqual([self.namespace[name] for name in names], expected)
         self.assertTrue(all(type(self.namespace[name]) is int for name in names))
         self.assertEqual([self.namespace[name] for name in patterns], ["060", "255", "1", "0"])
+        self.assertEqual(self.namespace["decoder_update_seq"], 1)
 
         changed_fields = fields[:]
         changed_fields[2:11] = ["9", "8", "7", "6", "5", "new", "patterns", "4", "3"]
@@ -327,6 +345,7 @@ class Calibration190Tests(CalibrationCases, unittest.TestCase):
                 self.assertIn("Invalid band decoder response", log.call_args.args[0])
                 self.assertEqual([self.namespace[name] for name in names], expected)
                 self.assertEqual([self.namespace[name] for name in patterns], ["060", "255", "1", "0"])
+                self.assertEqual(self.namespace["decoder_update_seq"], 1)
 
     def test_decoder_values_initialize_both_tk_configuration_windows(self):
         root = tk.Tcl()
@@ -393,6 +412,8 @@ class Calibration190Tests(CalibrationCases, unittest.TestCase):
             "StringVar": tk.StringVar, "LEFT": tk.LEFT,
             "METER_CONFIG_POSITION_FILE": "unused.json",
             "configure_editor_position": lambda *_: None,
+            "load_cal_power_prefs": lambda *_: {"units": "dBm", "pwr_hi": "50", "pwr_lo": "40"},
+            "save_cal_power_prefs": lambda *_: None,
         })
         exec(compile(ast.fix_missing_locations(ast.Module(body=[cfg_class], type_ignores=[])),
                      "<meter configuration>", "exec"), self.namespace)
@@ -400,6 +421,8 @@ class Calibration190Tests(CalibrationCases, unittest.TestCase):
             window = self.namespace["Cfg_Mtr"](root)
             dialog = window.Cal_Hi_btn.winfo_toplevel()
             try:
+                self.assertEqual(window.Cal_Hi_Unit_label.cget("text"), "dBm")
+                self.assertEqual(window.Cal_Lo_Unit_label.cget("text"), "dBm")
                 window.Cal_Hi_btn.invoke()
                 self.assertEqual(self.commands[-1], ("78", "50.0", True))
                 self.assertEqual(window.Cal_Hi_btn.cget("state"), "disabled")

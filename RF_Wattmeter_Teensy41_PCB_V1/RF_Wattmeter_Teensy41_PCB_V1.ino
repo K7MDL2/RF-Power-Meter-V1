@@ -1089,6 +1089,7 @@ void loop()
         DBG_Serial.println(">Nextion Update");                      
 #endif       
         EE_Save_State();
+        sendSerialData();   // immediately push updated band name to USB/UDP telemetry
     }    
     
     if (CW_KEY_OUT_state != CW_KEY_OUT_state_last)
@@ -2653,10 +2654,14 @@ uint16_t serial_usb_read(void)
 void sendSerialData()
 {
     static bool last_power_active;
+    static uint8_t last_band_sent = 255;
     Timer_X00ms_InterruptCnt = millis();
+    const bool band_changed = (CouplerSetNum != last_band_sent);
     if (PowerUpdateDue(FwdPwr, Timer_X00ms_InterruptCnt, Timer_X00ms_Last_USB_PWR,
-                       last_power_active, PWR_MSG_TX_DELAY, PWR_MSG_RX_DELAY, false))
+                       last_power_active, PWR_MSG_TX_DELAY, PWR_MSG_RX_DELAY,
+                       band_changed))
     {          
+        last_band_sent = CouplerSetNum;
         Timer_X00ms_Last_USB_PWR = Timer_X00ms_InterruptCnt;       
         sprintf((char *) tx_buffer,"%d,%s,%s,%.2f,%.2f,%.1f,%.1f,%.1f\r\n%c", METERID, "170", Band_Cal_Table[CouplerSetNum].BandName, Fwd_dBm, Ref_dBm, FwdPwr, RefPwr, SWR_Serial_Val, '\0');       
         if (ser_data_out)
@@ -4372,46 +4377,38 @@ uint8_t Band_Decoder(void)   // return 1 for new band detected, 0 for none.
 // Read the group of pins that together are a pattern stored in 1 byte for the Band in group
 void Band_Decoder_Get_Input()
 {    
-    unsigned long Band_Dec_loop_timestamp;
-    uint8_t Band_Dec_In_Byte_changed_flag;    
-    uint8_t Band_Dec_In_Byte_last;
-    uint8_t Band_Dec_loop_count;
-    uint8_t Band_Dec_In_Byte_temp;
-    
-    Band_Dec_In_Byte_last = Band_Dec_In_Byte;
-    Band_Dec_In_Byte_changed_flag = 0;
-    Band_Dec_loop_timestamp = 0;
-    Band_Dec_loop_count = 0;
-    Band_Dec_In_Byte_temp = 0;
-    do
-    {    
-        // read our input pins      
-        bitWrite(Band_Dec_In_Byte_temp, 0, digitalRead(BAND_DEC_IN_0));  // read in and store the state of all band decoder input pins
+    uint8_t Band_Dec_In_Byte_last = Band_Dec_In_Byte;
+    uint8_t Band_Dec_In_Byte_temp = 0;
+    uint8_t stable_ms = 0;
+    uint8_t prev_sample = Band_Dec_In_Byte_last;
+    unsigned long start_ms = millis();
+
+    while (true)
+    {
+        Band_Dec_In_Byte_temp = 0;
+        bitWrite(Band_Dec_In_Byte_temp, 0, digitalRead(BAND_DEC_IN_0));
         bitWrite(Band_Dec_In_Byte_temp, 1, digitalRead(BAND_DEC_IN_1));
         bitWrite(Band_Dec_In_Byte_temp, 2, digitalRead(BAND_DEC_IN_2));
         bitWrite(Band_Dec_In_Byte_temp, 3, digitalRead(BAND_DEC_IN_3));
-        bitWrite(Band_Dec_In_Byte_temp, 4, digitalRead(BAND_DEC_IN_4));  
-        bitWrite(Band_Dec_In_Byte_temp, 5, digitalRead(BAND_DEC_IN_5));   
-        //Band_Dec_In_Byte_temp = ~Band_Dec_In_Byte_temp & 0x3F;   // Uncomment if lines are inverted.  They are not for the PCB.
-        Band_Dec_In_Byte_temp = Band_Dec_In_Byte_temp & 0x3F;   // Use this line for no inverted inputs.  Mask to the 5 actual bits.
-        //DBG_Serial.print("> Band_Dec_In_Byte_temp = 0x");   // for debug
-        //DBG_Serial.println(Band_Dec_In_Byte_temp, HEX);
-        
-        // debounce
-        if (Band_Dec_In_Byte_changed_flag == 0 && Band_Dec_In_Byte_temp != Band_Dec_In_Byte_last) // input has changed?
-        {   // yes it has
-            Band_Dec_In_Byte_changed_flag = 1;   // set changed flag
-            Band_Dec_loop_timestamp = millis();    // mark start of event
-            //Band_Dec_In_Byte_last = Band_Dec_In_Byte; 
-        }
+        bitWrite(Band_Dec_In_Byte_temp, 4, digitalRead(BAND_DEC_IN_4));
+        bitWrite(Band_Dec_In_Byte_temp, 5, digitalRead(BAND_DEC_IN_5));
+        Band_Dec_In_Byte_temp &= 0x3F;
 
-        if (Band_Dec_In_Byte_changed_flag == 0)      // nothing happened, exit
-            return;                              
-        delay(1);  // has not changed so wait and check for stable input
-        Band_Dec_loop_count++;  // this is an escape plan if input never stops changing              
-        
-    } while(((millis()-Band_Dec_loop_timestamp) < 30) || (Band_Dec_loop_count < 50));   // wait a max of XXms for input to settle else exit
-    Band_Dec_In_Byte = Band_Dec_In_Byte_temp;     // only get here if it changed so set our new value
+        if (stable_ms == 0 && Band_Dec_In_Byte_temp == Band_Dec_In_Byte_last)
+            return;   // no change detected
+
+        if (Band_Dec_In_Byte_temp == prev_sample) {
+            if (++stable_ms >= 10)
+                break;   // stable for 10 ms
+        } else {
+            prev_sample = Band_Dec_In_Byte_temp;
+            stable_ms = 1;
+        }
+        if ((uint32_t)(millis() - start_ms) >= 30)
+            break;   // bounded exit if input keeps bouncing
+        delay(1);
+    }
+    Band_Dec_In_Byte = Band_Dec_In_Byte_temp;
 }
 
 // Group of pins that together are a pattern stored in 1 byte for Band Out A group
