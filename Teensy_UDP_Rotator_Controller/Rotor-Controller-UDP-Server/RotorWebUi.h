@@ -73,6 +73,8 @@ body.kiosk .ctrl{display:none}
 .ovb{background:var(--panel);border:1px solid var(--org);border-radius:14px;padding:18px;max-width:340px;width:100%;display:flex;flex-direction:column;gap:8px}
 .ovb h3{margin:0;color:var(--org);font-size:15px;letter-spacing:1px}
 .ovb p{margin:0;color:var(--dim);font-size:12px}
+.ovb button:disabled{opacity:.38;cursor:not-allowed;filter:grayscale(.6)}
+.ovb .brow2{display:flex;gap:8px}
 #pwdErr{color:var(--org);font-size:12px;min-height:15px}
 </style></head><body>
 <div class="wrap" id="wrap">
@@ -82,6 +84,7 @@ body.kiosk .ctrl{display:none}
     <div class="pill" id="ctrlPill">CTRL <b id="ctrl">--</b></div>
     <button class="tbtn" id="szDn" title="Smaller UI">-</button>
     <button class="tbtn" id="szUp" title="Larger UI">+</button>
+    <button class="tbtn" id="pwdBtn" title="Change login password">PWD</button>
     <button class="tbtn" id="kioskBtn" title="Toggle read-only monitor mode">MON</button>
   </div>
 </header>
@@ -145,14 +148,19 @@ body.kiosk .ctrl{display:none}
 </div>
 <div id="toast"></div>
 <div class="ov" id="pwdOv"><div class="ovb">
-  <h3>SET NEW PASSWORD</h3>
-  <p>Default password (0000) must be changed on first login.</p>
-  <label style="font-size:11px;color:var(--dim)">NEW PASSWORD (min 4 chars)</label>
-  <input id="pNew" type="password" autocomplete="new-password" placeholder="Enter new password">
+  <h3 id="pwdTitle">SET NEW PASSWORD</h3>
+  <p id="pwdSub">Default password (0000) must be changed on first login.</p>
+  <label id="pCurLbl" style="display:none;font-size:11px;color:var(--dim)">CURRENT PASSWORD</label>
+  <input id="pCur" type="password" maxlength="24" autocomplete="current-password" placeholder="Enter current password" style="display:none">
+  <label style="font-size:11px;color:var(--dim)">NEW PASSWORD (4-24 chars, no spaces/colon)</label>
+  <input id="pNew" type="password" maxlength="24" autocomplete="new-password" placeholder="Enter new password">
   <label style="font-size:11px;color:var(--dim)">CONFIRM NEW PASSWORD</label>
-  <input id="pCnf" type="password" autocomplete="new-password" placeholder="Re-enter new password">
+  <input id="pCnf" type="password" maxlength="24" autocomplete="new-password" placeholder="Re-enter new password">
   <div id="pwdErr"></div>
-  <button class="go" style="width:100%" id="pwdSave">SAVE PASSWORD</button>
+  <div class="brow2">
+    <button class="go" style="flex:1" id="pwdSave" disabled>SAVE PASSWORD</button>
+    <button id="pwdCancel" style="display:none">CANCEL</button>
+  </div>
 </div></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -202,7 +210,7 @@ async function poll(){
     if(d.interlock){st.textContent='RECOVERY INTERLOCK ACTIVE';st.className='stat err';}
     else if(d.moving){st.textContent='MOVING '+d.dir+' ('+d.speed+')';st.className='stat mov';}
     else{st.textContent='READY'+(d.control!=='IDLE'?' \u2022 '+d.control:'');st.className='stat';}
-    if(d.mustChangePwd&&!$('pwdOv').classList.contains('show')){$('pwdOv').classList.add('show');$('pNew').focus();}
+    if(d.mustChangePwd&&!$('pwdOv').classList.contains('show'))openPwdModal(true);
     if(!presetsInit&&Array.isArray(d.presets)){
       presetsInit=true;
       $('preGrid').innerHTML=d.presets.map((p,i)=>`<button onclick="cmd('/api/preset?n=${i+1}','P${i+1}: ${p}&deg;')">P${i+1} ${p}&deg;</button>`).join('');
@@ -211,19 +219,48 @@ async function poll(){
     if(Date.now()-lastOk>2500){$('wrap').classList.add('stale');$('sstat').textContent='CONNECTION LOST';$('sstat').className='stat err';$('ctrlPill').className='pill lost';}
   }
 }
-async function savePwd(){
-  $('pwdErr').textContent='';
-  const n=$('pNew').value,f=$('pCnf').value;
-  if(n.length<4){$('pwdErr').textContent='New password must be at least 4 characters';$('pNew').focus();return;}
-  if(n==='0000'){$('pwdErr').textContent='Cannot reuse default password 0000';$('pNew').focus();return;}
-  if(n!==f){$('pwdErr').textContent='Passwords do not match';$('pCnf').focus();return;}
-  try{
-    const r=await fetch('/api/passwd?cur=0000&new='+encodeURIComponent(n));
-    if(!r.ok){$('pwdErr').textContent=await r.text()||'Failed';return;}
-    $('pwdOv').classList.remove('show');toast('Password saved — please sign in with new password');setTimeout(()=>location.reload(),800);
-  }catch(e){$('pwdErr').textContent='Network error';}
+let pwdForced=false;
+function openPwdModal(forced){
+  pwdForced=!!forced;
+  $('pwdTitle').textContent=pwdForced?'SET NEW PASSWORD':'CHANGE PASSWORD';
+  $('pwdSub').textContent=pwdForced?'Default password (0000) must be changed on first login.':'Enter your current password and choose a new one (4-24 chars).';
+  $('pCurLbl').style.display=pwdForced?'none':'block';
+  $('pCur').style.display=pwdForced?'none':'block';
+  $('pwdCancel').style.display=pwdForced?'none':'inline-block';
+  $('pCur').value='';$('pNew').value='';$('pCnf').value='';$('pwdErr').textContent='';
+  validatePwd();
+  $('pwdOv').classList.add('show');
+  (pwdForced?$('pNew'):$('pCur')).focus();
 }
+function validatePwd(){
+  const c=pwdForced?'0000':$('pCur').value,n=$('pNew').value,f=$('pCnf').value;
+  let err='',ok=true;
+  if(!pwdForced&&c.length===0){ok=false;}
+  else if(n.length===0&&f.length===0){ok=false;}
+  else if(n.length<4||n.length>24){ok=false;err='Password must be 4-24 characters';}
+  else if(/[\s:]/.test(n)){ok=false;err='No spaces or colons allowed';}
+  else if(n==='0000'){ok=false;err='Cannot reuse default password 0000';}
+  else if(f.length===0){ok=false;}
+  else if(n!==f){ok=false;err='Passwords do not match';}
+  $('pwdErr').textContent=err;
+  $('pwdSave').disabled=!ok;
+  return ok;
+}
+async function savePwd(){
+  if(!validatePwd())return;
+  const c=pwdForced?'0000':$('pCur').value,n=$('pNew').value;
+  $('pwdSave').disabled=true;
+  try{
+    const r=await fetch('/api/passwd?cur='+encodeURIComponent(c)+'&new='+encodeURIComponent(n));
+    if(!r.ok){$('pwdErr').textContent=await r.text()||'Failed';validatePwd();return;}
+    $('pwdOv').classList.remove('show');toast('Password saved — please sign in with new password');setTimeout(()=>location.reload(),800);
+  }catch(e){$('pwdErr').textContent='Network error';validatePwd();}
+}
+$('pwdBtn').onclick=()=>openPwdModal(false);
+$('pwdCancel').onclick=()=>$('pwdOv').classList.remove('show');
 $('pwdSave').onclick=savePwd;
+['pCur','pNew','pCnf'].forEach(id=>$(id).addEventListener('input',validatePwd));
+$('pCur').onkeydown=e=>{if(e.key==='Enter')$('pNew').focus();};
 $('pNew').onkeydown=e=>{if(e.key==='Enter')$('pCnf').focus();};
 $('pCnf').onkeydown=e=>{if(e.key==='Enter')savePwd();};
 poll();setInterval(poll,500);

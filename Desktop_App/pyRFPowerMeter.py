@@ -3665,7 +3665,8 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.Features_Btn = tk.Button(
             cfg,
             text='Network, OTRSP & Serial Features...',
-            command=lambda: device_features.open_meter_features_dialog(cfg, UDP_IP, UDP_PORT),
+            command=lambda: device_features.open_meter_features_dialog(
+                cfg, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO),
             font=('Helvetica', 10, 'bold'),
         )
         self.Features_Btn.place(x=440, y=765, height=30, width=280)

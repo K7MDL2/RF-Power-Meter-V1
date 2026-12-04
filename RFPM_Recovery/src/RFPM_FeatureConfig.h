@@ -84,7 +84,7 @@ inline bool is_valid(const Data &d) {
 inline bool valid_password(const char *pwd) {
     if (!pwd) return false;
     const size_t len = strlen(pwd);
-    if (len < 4 || len >= 32) return false;
+    if (len < 4 || len > 24) return false;
     for (size_t i = 0; i < len; ++i) {
         const unsigned char c = static_cast<unsigned char>(pwd[i]);
         if (c < 0x21 || c > 0x7E || c == ':') return false;

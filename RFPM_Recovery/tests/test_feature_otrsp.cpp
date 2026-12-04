@@ -34,10 +34,11 @@ int main(void) {
     assert((d.flags & RFPM_FeatureConfig::FEAT_BCD_PRIORITY) != 0);
     assert(d.otrsp_port == 12060 && d.rotctld_port == 4533 && d.tci_port == 50001);
 
-    // Reject weak or default password
+    // Reject weak, default, or >24-char password
     assert(!RFPM_FeatureConfig::update_password(d, "wrong", "secret"));
     assert(!RFPM_FeatureConfig::update_password(d, "0000", "0000"));
     assert(!RFPM_FeatureConfig::update_password(d, "0000", "abc"));
+    assert(!RFPM_FeatureConfig::update_password(d, "0000", "1234567890123456789012345"));
     assert(RFPM_FeatureConfig::update_password(d, "0000", "shack2026"));
     assert((d.flags & RFPM_FeatureConfig::FEAT_PWD_CHANGED) != 0);
 
