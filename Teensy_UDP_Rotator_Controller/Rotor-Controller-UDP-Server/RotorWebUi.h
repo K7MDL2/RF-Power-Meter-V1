@@ -152,7 +152,7 @@ body.kiosk .ctrl{display:none}
   <p id="pwdSub">Default password (0000) must be changed on first login.</p>
   <label id="pCurLbl" style="display:none;font-size:11px;color:var(--dim)">CURRENT PASSWORD</label>
   <input id="pCur" type="password" maxlength="128" autocomplete="current-password" placeholder="Enter current password" style="display:none">
-  <label style="font-size:11px;color:var(--dim)">NEW PASSWORD (4-24 chars, no spaces/colon)</label>
+  <label style="font-size:11px;color:var(--dim)">NEW PASSWORD (4-24 chars, no spaces)</label>
   <input id="pNew" type="password" maxlength="128" autocomplete="new-password" placeholder="Enter new password">
   <label style="font-size:11px;color:var(--dim)">CONFIRM NEW PASSWORD</label>
   <input id="pCnf" type="password" maxlength="128" autocomplete="new-password" placeholder="Re-enter new password">
@@ -238,7 +238,7 @@ function validatePwd(){
   if(!pwdForced&&c.length===0){ok=false;}
   else if(n.length===0&&f.length===0){ok=false;}
   else if(n.length<4||n.length>24){ok=false;err='Password must be 4-24 characters ('+n.length+' entered)';}
-  else if(/[\s:]/.test(n)){ok=false;err='No spaces or colons allowed';}
+  else if(/\s/.test(n)){ok=false;err='No spaces allowed';}
   else if(n==='0000'){ok=false;err='Cannot reuse default password 0000';}
   else if(f.length===0){ok=false;}
   else if(n!==f){ok=false;err='Passwords do not match';}

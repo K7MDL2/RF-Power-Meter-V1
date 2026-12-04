@@ -229,6 +229,6 @@ def open_meter_features_dialog(parent, host, port):
     reload_btn.config(command=do_reload)
     apply_btn.config(command=do_apply)
     reset_pwd_btn.config(command=do_reset_pwd)
-    window_position.track_window_position(win, "meter_features")
+    window_position.track_auxiliary_window(win, "pyRFPowerMeter_meter_features_window.json")
     do_reload()
     return win

@@ -39,7 +39,8 @@ int main(void) {
     assert(!RFPM_FeatureConfig::update_password(d, "0000", "0000"));
     assert(!RFPM_FeatureConfig::update_password(d, "0000", "abc"));
     assert(!RFPM_FeatureConfig::update_password(d, "0000", "1234567890123456789012345"));
-    assert(RFPM_FeatureConfig::update_password(d, "0000", "shack2026"));
+    assert(RFPM_FeatureConfig::update_password(d, "0000", "QevBKqee52v:2S2"));
+    assert(RFPM_FeatureConfig::update_password(d, "QevBKqee52v:2S2", "shack2026"));
     assert((d.flags & RFPM_FeatureConfig::FEAT_PWD_CHANGED) != 0);
 
     // SET preserves FEAT_PWD_CHANGED
