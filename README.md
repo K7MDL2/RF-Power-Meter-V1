@@ -164,3 +164,4 @@ cross-platform Python desktop monitoring and configuration application.
 ### Rotator Controller
 - Add a Yaesu GS232-compatible serial-over-USB interface using one of the three
   available Teensy 4.1 USB Triple Serial CDC channels.
+- Add a TCI 2.0+-compatible interface for azimuth control and status reporting.
