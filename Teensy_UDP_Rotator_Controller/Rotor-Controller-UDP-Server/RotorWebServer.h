@@ -7,9 +7,60 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef RFPM_WEB_AUTH_USER
+#define RFPM_WEB_AUTH_USER "admin"
+#endif
+#ifndef RFPM_WEB_AUTH_PASS
+#define RFPM_WEB_AUTH_PASS "0000"
+#endif
+
 // Lightweight, allocation-free HTTP/1.0 route parser and response builder
 // for the Teensy 4.1 Rotator Controller web monitor/control interface (port 80).
 namespace RotorWebServer {
+
+inline size_t base64_encode(const uint8_t *in, size_t in_len, char *out, size_t out_cap) {
+    static const char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < in_len; i += 3) {
+        if (o + 4 >= out_cap) break;
+        const uint32_t a = in[i];
+        const uint32_t b = (i + 1 < in_len) ? in[i + 1] : 0;
+        const uint32_t c = (i + 2 < in_len) ? in[i + 2] : 0;
+        const uint32_t triple = (a << 16) | (b << 8) | c;
+        out[o++] = kTbl[(triple >> 18) & 0x3F];
+        out[o++] = kTbl[(triple >> 12) & 0x3F];
+        out[o++] = (i + 1 < in_len) ? kTbl[(triple >> 6) & 0x3F] : '=';
+        out[o++] = (i + 2 < in_len) ? kTbl[triple & 0x3F] : '=';
+    }
+    if (out_cap > 0) out[o] = '\0';
+    return o;
+}
+
+inline bool check_basic_auth(const char *auth_header, const char *user, const char *pass) {
+    if (!auth_header || !user || !pass) return false;
+    while (*auth_header == ' ' || *auth_header == '\t') ++auth_header;
+    if (strncmp(auth_header, "Basic ", 6) != 0 && strncmp(auth_header, "basic ", 6) != 0) {
+        return false;
+    }
+    const char *provided = auth_header + 6;
+    while (*provided == ' ' || *provided == '\t') ++provided;
+    size_t prov_len = strlen(provided);
+    while (prov_len > 0 && (provided[prov_len - 1] == ' ' || provided[prov_len - 1] == '\t')) {
+        --prov_len;
+    }
+
+    char raw[96];
+    const int raw_len = snprintf(raw, sizeof(raw), "%s:%s", user, pass);
+    if (raw_len <= 0 || (size_t)raw_len >= sizeof(raw)) return false;
+    char expected[140];
+    const size_t exp_len = base64_encode((const uint8_t *)raw, (size_t)raw_len, expected, sizeof(expected));
+    if (prov_len != exp_len) return false;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < exp_len; ++i) {
+        diff |= (uint8_t)(provided[i] ^ expected[i]);
+    }
+    return diff == 0;
+}
 
 struct Callbacks {
     size_t (*format_status_json)(char *buf, size_t cap);
@@ -80,12 +131,25 @@ inline size_t write_text(char *buf, size_t cap, const char *text) {
 }
 
 inline Response handle_request_line(const char *req_line, const Callbacks &cb,
-                                    char *out_body, size_t out_cap) {
+                                    char *out_body, size_t out_cap,
+                                    const char *auth_header = nullptr,
+                                    const char *auth_user = RFPM_WEB_AUTH_USER,
+                                    const char *auth_pass = RFPM_WEB_AUTH_PASS) {
     Response res = {400, "Bad Request", "text/plain", false, 0};
     if (!req_line || !out_body || out_cap == 0) {
         return res;
     }
     out_body[0] = '\0';
+
+    if (auth_user && auth_user[0] != '\0') {
+        if (!check_basic_auth(auth_header, auth_user, auth_pass ? auth_pass : "")) {
+            res.status_code = 401;
+            res.status_text = "Unauthorized";
+            res.content_type = "text/plain";
+            res.body_len = write_text(out_body, out_cap, "Unauthorized");
+            return res;
+        }
+    }
 
     // Expect "GET <target> HTTP/1.x"
     if (strncmp(req_line, "GET ", 4) != 0) {

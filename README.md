@@ -154,6 +154,12 @@ cross-platform Python desktop monitoring and configuration application.
   backups so operators can edit human-readable named fields offline and
   re-pack a validated, checksummed backup file for restore (without manual
   checksum calculation).
+- *(Ideas / Future Evaluation)* Evaluate whether full web-based configuration
+  and control pages make sense alongside the compact Desktop App (tradeoffs:
+  shared browser window sizing across multiple meters and TCI desktop
+  integration favor keeping the Desktop App as the primary compact multi-meter,
+  backup, and calibration UI while embedded web pages serve as lightweight
+  monitors/controls).
 
 ### Wattmeter / Band Decoder
 - Add an N1MM+-compatible network OTRSP interface as a compile-time feature (`#ifdef`).

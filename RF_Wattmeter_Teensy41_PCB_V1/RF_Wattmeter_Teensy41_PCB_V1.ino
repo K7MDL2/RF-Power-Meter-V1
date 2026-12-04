@@ -5424,10 +5424,13 @@ struct MeterWebSlot {
     EthernetClient client;
     char req_line[METER_WEB_REQ_CAP];
     size_t req_len = 0;
+    char hdr_line[160];
+    size_t hdr_line_len = 0;
+    char auth_val[144];
+    bool has_auth = false;
     bool got_req_line = false;
-    uint8_t crlf_state = 0;
     bool sending = false;
-    char hdr_buf[192];
+    char hdr_buf[256];
     size_t hdr_len = 0;
     size_t hdr_sent = 0;
     char body_buf[METER_WEB_BODY_CAP];
@@ -5441,8 +5444,10 @@ struct MeterWebSlot {
             client.stop();
         }
         req_len = 0;
+        hdr_line_len = 0;
+        auth_val[0] = '\0';
+        has_auth = false;
         got_req_line = false;
-        crlf_state = 0;
         sending = false;
         hdr_len = 0;
         hdr_sent = 0;
@@ -5503,7 +5508,9 @@ const MeterWebServer::Callbacks kMeterWebCallbacks = {
 void meter_web_prepare_response(MeterWebSlot &slot) {
     slot.req_line[slot.req_len] = '\0';
     const MeterWebServer::Response res =
-        MeterWebServer::handle_request_line(slot.req_line, kMeterWebCallbacks, slot.body_buf, sizeof(slot.body_buf));
+        MeterWebServer::handle_request_line(
+            slot.req_line, kMeterWebCallbacks, slot.body_buf, sizeof(slot.body_buf),
+            slot.has_auth ? slot.auth_val : nullptr);
     if (res.use_index_html) {
         slot.body_ptr = METER_INDEX_HTML;
         slot.body_len = strlen(METER_INDEX_HTML);
@@ -5511,14 +5518,18 @@ void meter_web_prepare_response(MeterWebSlot &slot) {
         slot.body_ptr = slot.body_buf;
         slot.body_len = res.body_len;
     }
+    const char *www_auth = (res.status_code == 401)
+        ? "WWW-Authenticate: Basic realm=\"K7MDL Wattmeter\"\r\n"
+        : "";
     const int hlen = snprintf(
         slot.hdr_buf, sizeof(slot.hdr_buf),
         "HTTP/1.0 %d %s\r\n"
+        "%s"
         "Content-Type: %s\r\n"
         "Content-Length: %u\r\n"
         "Cache-Control: no-store\r\n"
         "Connection: close\r\n\r\n",
-        res.status_code, res.status_text, res.content_type, (unsigned)slot.body_len);
+        res.status_code, res.status_text, www_auth, res.content_type, (unsigned)slot.body_len);
     slot.hdr_len = (hlen > 0) ? ((size_t)hlen >= sizeof(slot.hdr_buf) ? sizeof(slot.hdr_buf) - 1 : (size_t)hlen) : 0;
     slot.hdr_sent = 0;
     slot.body_sent = 0;
@@ -5583,7 +5594,7 @@ void meter_web_poll(void) {
                     }
                     if (ch == '\n') {
                         slot.got_req_line = true;
-                        slot.crlf_state = 1;
+                        slot.hdr_line_len = 0;
                     } else if (slot.req_len + 1 < METER_WEB_REQ_CAP) {
                         slot.req_line[slot.req_len++] = (char)ch;
                     }
@@ -5592,13 +5603,20 @@ void meter_web_poll(void) {
                         continue;
                     }
                     if (ch == '\n') {
-                        ++slot.crlf_state;
-                        if (slot.crlf_state >= 2) {
+                        if (slot.hdr_line_len == 0) {
                             meter_web_prepare_response(slot);
                             break;
                         }
-                    } else {
-                        slot.crlf_state = 0;
+                        slot.hdr_line[slot.hdr_line_len] = '\0';
+                        if (strncasecmp(slot.hdr_line, "Authorization:", 14) == 0) {
+                            const char *val = slot.hdr_line + 14;
+                            while (*val == ' ' || *val == '\t') ++val;
+                            snprintf(slot.auth_val, sizeof(slot.auth_val), "%s", val);
+                            slot.has_auth = true;
+                        }
+                        slot.hdr_line_len = 0;
+                    } else if (slot.hdr_line_len + 1 < sizeof(slot.hdr_line)) {
+                        slot.hdr_line[slot.hdr_line_len++] = (char)ch;
                     }
                 }
             }

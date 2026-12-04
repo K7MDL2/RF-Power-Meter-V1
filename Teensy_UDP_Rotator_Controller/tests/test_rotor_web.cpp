@@ -37,54 +37,62 @@ const RotorWebServer::Callbacks kCb = {cb_status, cb_goto, cb_jog, cb_preset, cb
 
 int main(void) {
     char body[256];
+    const char *kAuth = "Basic YWRtaW46MDAwMA==";  // admin:0000
+
+    // 0. Auth enforcement: missing or wrong credentials -> 401
+    auto r = RotorWebServer::handle_request_line("GET / HTTP/1.1", kCb, body, sizeof(body));
+    assert(r.status_code == 401 && !r.use_index_html);
+
+    r = RotorWebServer::handle_request_line("GET /api/status HTTP/1.1", kCb, body, sizeof(body), "Basic d3Jvbmc6MTIzNA==");
+    assert(r.status_code == 401);
 
     // 1. Root HTML (including ?kiosk=1 query)
-    auto r = RotorWebServer::handle_request_line("GET / HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET / HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 200 && r.use_index_html);
 
-    r = RotorWebServer::handle_request_line("GET /?kiosk=1 HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET /?kiosk=1 HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 200 && r.use_index_html);
 
     // 2. /api/status
-    r = RotorWebServer::handle_request_line("GET /api/status HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET /api/status HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 200 && !r.use_index_html);
     assert(strcmp(r.content_type, "application/json") == 0);
     assert(strstr(body, "\"az\":167.25") != nullptr);
 
     // 3. /api/goto
-    r = RotorWebServer::handle_request_line("GET /api/goto?az=275.5 HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET /api/goto?az=275.5 HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 200 && fabsf(g_last_goto - 275.5f) < 0.01f);
 
-    r = RotorWebServer::handle_request_line("GET /api/goto?az=bad HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET /api/goto?az=bad HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 400);
 
     // 4. /api/jog
-    r = RotorWebServer::handle_request_line("GET /api/jog?delta=-15 HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET /api/jog?delta=-15 HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 200 && fabsf(g_last_jog - (-15.0f)) < 0.01f);
 
-    r = RotorWebServer::handle_request_line("GET /api/jog?delta=500 HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET /api/jog?delta=500 HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 400);
 
     // 5. /api/preset
-    r = RotorWebServer::handle_request_line("GET /api/preset?n=3 HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET /api/preset?n=3 HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 200 && g_last_preset == 3);
 
-    r = RotorWebServer::handle_request_line("GET /api/preset?n=99 HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET /api/preset?n=99 HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 400);
 
     // 6. Busy/interlock -> 409 on motion, 200 on /api/stop
     g_allow = false;
-    r = RotorWebServer::handle_request_line("GET /api/goto?az=180 HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET /api/goto?az=180 HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 409);
 
-    r = RotorWebServer::handle_request_line("GET /api/stop HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET /api/stop HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 200 && g_stop_count == 1);
 
     // 7. 404 & 405
-    r = RotorWebServer::handle_request_line("GET /nope HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("GET /nope HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 404);
 
-    r = RotorWebServer::handle_request_line("POST /api/stop HTTP/1.1", kCb, body, sizeof(body));
+    r = RotorWebServer::handle_request_line("POST /api/stop HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 405);
 
     printf("test_rotor_web: all assertions passed\n");
