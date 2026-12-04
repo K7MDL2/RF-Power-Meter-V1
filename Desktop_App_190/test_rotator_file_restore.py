@@ -12,6 +12,7 @@ from unittest import mock
 import zlib
 
 import rotator_backup
+import rotator_config_editor
 import rotator_file_restore
 
 
@@ -406,6 +407,31 @@ class RotatorFileRestoreTests(unittest.TestCase):
         self.assertEqual(rotator_backup.read_backup(history_path)["snapshot"], self.candidate)
         self.assertEqual(rotator_backup.read_backup(self.before_path)["snapshot"], self.before)
         self.assertEqual(result, self.candidate)
+
+
+class RotatorConfigEditorTests(unittest.TestCase):
+    def test_decode_and_encode_round_trip_and_validation(self):
+        base_hex = "4705" + struct.pack("<5HBHBh", 245, 775, 359, 1, 1, 4, 4000, 2, -130).hex()
+        decoded = rotator_config_editor.decode_fields(base_hex)
+        self.assertEqual(decoded, {
+            "adc_low": 245, "adc_high": 775, "cw_limit": 359, "ccw_limit": 1,
+            "start_pos": 1, "stall_dist": 4, "stall_timeout": 4000, "stop_band": 2, "offset": -130,
+        })
+        reencoded = rotator_config_editor.encode_fields(base_hex, decoded)
+        self.assertEqual(reencoded, base_hex)
+
+        updated = dict(decoded, cw_limit="350", offset="-45")
+        new_hex = rotator_config_editor.encode_fields(base_hex, updated)
+        self.assertTrue(new_hex.startswith("4705"))  # preserves marker & reserved byte 1
+        self.assertEqual(rotator_config_editor.decode_fields(new_hex)["cw_limit"], 350)
+        self.assertEqual(rotator_config_editor.decode_fields(new_hex)["offset"], -45)
+
+        with self.assertRaisesRegex(ValueError, "must be different"):
+            rotator_config_editor.encode_fields(base_hex, dict(decoded, adc_high=245))
+        with self.assertRaisesRegex(ValueError, "between 0 and 360"):
+            rotator_config_editor.encode_fields(base_hex, dict(decoded, cw_limit=400))
+        with self.assertRaisesRegex(ValueError, "must be an integer"):
+            rotator_config_editor.encode_fields(base_hex, dict(decoded, offset="abc"))
 
 
 if __name__ == "__main__":

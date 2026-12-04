@@ -53,6 +53,7 @@ print('__file__={0:<35} | __name__={1:<20} | __package__={2:<20}'.format(__file_
 import wsjtx_packets as pywsjtx
 import simple_server
 import rotator_backup_gui
+import rotator_config_editor
 import meter_backup_gui
 import eeprom_backup_gui
 import legacy_meter_backup
@@ -2075,7 +2076,9 @@ class App(tk.Frame):
         print(" ---->  Started Table Config Window")
 
     def start_cfg_rtr(self):
-        Cfg_Rtr()
+        rotator_config_editor.open_editor(
+            self.master, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO,
+            lambda: rotor_data[0])
         print(" ---->  Started Rotator Config Window")   
 #
 #
@@ -3549,59 +3552,77 @@ def main():
     configmenu.add_command(label="Edit Meter Table...", command=app.start_table_cfg)   
     configmenu.add_command(label="Edit Rotor Config...", command=app.start_cfg_rtr)   
     configmenu.add_separator()
-    configmenu.add_command(label="Capture Pre-3.0 Meter Settings (Partial)...",
-                           command=app.backup_legacy_meter)
-    configmenu.add_command(label="Review Pre-3.0 Meter Settings (Offline)...",
-                           command=lambda: eeprom_backup_gui.review_legacy_meter(root))
-    configmenu.add_command(label="Backup Meter EEPROM...",
-                           command=lambda: meter_backup_gui.backup_meter(
-                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
-    configmenu.add_command(label="Inspect/Compare Meter Backups...",
-                           command=lambda: meter_backup_gui.inspect_meter_backup(root))
-    configmenu.add_command(label="Backup Meter Configuration File (Experimental)...",
-                           command=lambda: meter_backup_gui.backup_meter_file(
-                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
-    configmenu.add_command(label="Inspect/Compare Meter Configuration Files (Experimental)...",
-                           command=lambda: meter_backup_gui.inspect_meter_file_backup(root))
-    configmenu.add_command(label="Migrate Meter Legacy EEPROM to File (Experimental)...",
-                           command=lambda: meter_backup_gui.migrate_meter_file(
-                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
-    configmenu.add_command(label="Restore Meter Configuration File (Experimental)...",
-                           command=lambda: meter_backup_gui.restore_meter_file(
-                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
-    configmenu.add_command(label="Rollback Meter File History (Experimental)...",
-                           command=lambda: meter_backup_gui.rollback_meter_file(
-                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
-    configmenu.add_command(label="Recover Meter File Configuration (Experimental)...",
-                           command=lambda: meter_backup_gui.manual_recovery_meter(
-                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
-    configmenu.add_command(label="Check Meter Restore Backup (Read-only)...",
-                           command=lambda: eeprom_backup_gui.preflight(
-                               root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO, "meter"))
-    configmenu.add_separator()
-    configmenu.add_command(label="Backup Rotor EEPROM...",
-                           command=lambda: rotator_backup_gui.backup_rotator(
-                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
-    configmenu.add_command(label="Inspect/Compare Rotor Backups...",
-                           command=lambda: rotator_backup_gui.inspect_rotator_backup(root))
-    configmenu.add_command(label="Check Rotor File Migration (Read-only)...",
-                           command=lambda: rotator_backup_gui.prepare_file_migration(
-                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
-    configmenu.add_command(label="Migrate Rotor Settings to File (Experimental)...",
-                           command=lambda: rotator_backup_gui.prepare_file_migration(
-                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO, migrate=True))
-    configmenu.add_command(label="Restore Rotor File Settings (Experimental)...",
-                           command=lambda: rotator_backup_gui.restore_file(
-                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
-    configmenu.add_command(label="Rollback Rotor File History (Experimental)...",
-                           command=lambda: rotator_backup_gui.rollback_file(
-                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
-    configmenu.add_command(label="Recover Rotor File Configuration (Experimental)...",
-                           command=lambda: rotator_backup_gui.manual_recovery(
-                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
-    configmenu.add_command(label="Check Rotor Restore Backup (Read-only)...",
-                           command=lambda: eeprom_backup_gui.preflight(
-                               root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO, "rotator"))
+
+    meter_backup_menu = Menu(configmenu, tearoff=0)
+    configmenu.add_cascade(label="Meter Backup & Restore", menu=meter_backup_menu)
+    meter_backup_menu.add_command(
+        label="Backup Meter Configuration...",
+        command=lambda: meter_backup_gui.backup_meter_file(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    meter_backup_menu.add_command(
+        label="Inspect / Compare Meter Backups...",
+        command=lambda: meter_backup_gui.inspect_meter_file_backup(root))
+    meter_backup_menu.add_command(
+        label="Restore Meter Configuration...",
+        command=lambda: meter_backup_gui.restore_meter_file(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    meter_backup_menu.add_command(
+        label="Rollback Meter History (1-5)...",
+        command=lambda: meter_backup_gui.rollback_meter_file(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    meter_backup_menu.add_separator()
+    meter_backup_menu.add_command(
+        label="Recover Meter Configuration...",
+        command=lambda: meter_backup_gui.manual_recovery_meter(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+
+    rotor_backup_menu = Menu(configmenu, tearoff=0)
+    configmenu.add_cascade(label="Rotor Backup & Restore", menu=rotor_backup_menu)
+    rotor_backup_menu.add_command(
+        label="Backup Rotor Configuration...",
+        command=lambda: rotator_backup_gui.backup_rotator(
+            root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+    rotor_backup_menu.add_command(
+        label="Inspect / Compare Rotor Backups...",
+        command=lambda: rotator_backup_gui.inspect_rotator_backup(root))
+    rotor_backup_menu.add_command(
+        label="Restore Rotor Configuration...",
+        command=lambda: rotator_backup_gui.restore_file(
+            root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+    rotor_backup_menu.add_command(
+        label="Rollback Rotor History (1-5)...",
+        command=lambda: rotator_backup_gui.rollback_file(
+            root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+    rotor_backup_menu.add_separator()
+    rotor_backup_menu.add_command(
+        label="Recover Rotor Configuration...",
+        command=lambda: rotator_backup_gui.manual_recovery(
+            root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+
+    legacy_menu = Menu(configmenu, tearoff=0)
+    configmenu.add_cascade(label="Legacy Upgrade & Migration (Pre-3.1)", menu=legacy_menu)
+    legacy_menu.add_command(
+        label="Capture Pre-3.0 Meter Settings (Partial)...",
+        command=app.backup_legacy_meter)
+    legacy_menu.add_command(
+        label="Review Pre-3.0 Meter Settings (Offline)...",
+        command=lambda: eeprom_backup_gui.review_legacy_meter(root))
+    legacy_menu.add_command(
+        label="Backup Legacy Meter EEPROM (v3.0)...",
+        command=lambda: meter_backup_gui.backup_meter(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    legacy_menu.add_command(
+        label="Inspect / Compare Legacy Meter EEPROM...",
+        command=lambda: meter_backup_gui.inspect_meter_backup(root))
+    legacy_menu.add_command(
+        label="Migrate Meter EEPROM to v3.1 File...",
+        command=lambda: meter_backup_gui.migrate_meter_file(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    legacy_menu.add_separator()
+    legacy_menu.add_command(
+        label="Migrate Rotor EEPROM to v3.1 File...",
+        command=lambda: rotator_backup_gui.prepare_file_migration(
+            root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO, migrate=True))
     helpmenu = Menu(app)
     menu.add_cascade(label="Help", menu=helpmenu)
     helpmenu.add_command(label="About...", command=app.About)   

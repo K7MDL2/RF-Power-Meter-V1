@@ -572,7 +572,7 @@ class MeterInspectionTests(unittest.TestCase):
                   mock.patch.object(eeprom_backup_gui.messagebox, "showerror") as error):
                 meter_backup_gui.backup_meter(None, "192.168.2.190", 7941)
                 self.assertIn("192.168.2.190:7941", confirm.call_args.args[1])
-                self.assertIn("experimental snapshot firmware", confirm.call_args.args[1])
+                self.assertIn("snapshot-capable EEPROM firmware", confirm.call_args.args[1])
                 self.assertIn("redirect telemetry", confirm.call_args.args[1])
                 read.assert_called_once_with("192.168.2.190", 7941)
                 self.assertEqual(meter_backup.read_backup(path)["snapshot"], self.snapshot())
@@ -836,7 +836,7 @@ class MeterInspectionTests(unittest.TestCase):
         commands = {}
 
         class Menu:
-            def __init__(self, parent):
+            def __init__(self, parent, **kwargs):
                 pass
 
             def add_cascade(self, **kwargs):
@@ -865,18 +865,18 @@ class MeterInspectionTests(unittest.TestCase):
         app.exit_protocol.assert_called_once()
         commands["Show Debug Log..."]()
         namespace["debug_log"].show.assert_called_once_with(root)
-        commands["Backup Meter EEPROM..."]()
+        commands["Backup Meter Configuration..."]()
+        namespace["meter_backup_gui"].backup_meter_file.assert_called_once_with(root, "192.168.2.123", 7941)
+        commands["Inspect / Compare Meter Backups..."]()
+        namespace["meter_backup_gui"].inspect_meter_file_backup.assert_called_once_with(root)
+        commands["Backup Legacy Meter EEPROM (v3.0)..."]()
         namespace["meter_backup_gui"].backup_meter.assert_called_once_with(root, "192.168.2.123", 7941)
-        commands["Inspect/Compare Meter Backups..."]()
-        namespace["meter_backup_gui"].inspect_meter_backup.assert_called_once_with(root)
         namespace["IPADDR_OF_METER"] = "192.0.2.10"
         namespace["IPADDR_OF_ROTOR"] = "192.0.2.11"
-        commands["Check Meter Restore Backup (Read-only)..."]()
-        commands["Check Rotor Restore Backup (Read-only)..."]()
-        self.assertEqual(namespace["eeprom_backup_gui"].preflight.call_args_list, [
-            mock.call(root, "192.0.2.10", 7941, "meter"),
-            mock.call(root, "192.0.2.11", 7946, "rotator"),
-        ])
+        commands["Restore Meter Configuration..."]()
+        namespace["meter_backup_gui"].restore_meter_file.assert_called_once_with(root, "192.0.2.10", 7941)
+        commands["Restore Rotor Configuration..."]()
+        namespace["rotator_backup_gui"].restore_file.assert_called_once_with(root, "192.0.2.11", 7946)
         root.geometry.reset_mock()
         namespace["read_window_position"] = lambda _: None
         namespace["ROTOR_ENABLE"] = 1

@@ -44,8 +44,8 @@ or DHCP. Capture its live settings first before flashing.
 2. Connect to the meter over its main USB serial port or UDP:
    - Pre-3.0 UDP firmware sends replies to desktop port `7940`. Ensure your PC
      uses the configured destination IP and allows inbound UDP `7940`.
-3. Once telemetry is flowing, choose **Configuration → Capture Pre-3.0 Meter
-   Settings (Partial)...**.
+3. Once telemetry is flowing, choose **Configuration → Legacy Upgrade &
+   Migration (Pre-3.1) → Capture Pre-3.0 Meter Settings (Partial)...**.
 4. Confirm the meter is pre-3.0 and save to a new JSON file (do not send other
    commands during capture).
    - *Limitation*: This captures 21 rounded calibration rows and one decoder
@@ -64,9 +64,11 @@ v3.0+ firmware obtains its IP via DHCP instead of static EEPROM bytes:
 
 1. If you want standard EEPROM mode first, flash the default v3.1 build (no
    experimental flags), verify the meter boots and gets its DHCP address, and
-   take a full `meter-v1` EEPROM backup using **Configuration → Backup Meter
-   EEPROM...** (or `meter_backup.py`).
-2. Run **Configuration → Review Pre-3.0 Meter Settings (Offline)...** (or
+   take a full `meter-v1` EEPROM backup using **Configuration → Legacy Upgrade
+   & Migration (Pre-3.1) → Backup Legacy Meter EEPROM (v3.0)...** (or
+   `meter_backup.py`).
+2. Run **Configuration → Legacy Upgrade & Migration (Pre-3.1) → Review Pre-3.0
+   Meter Settings (Offline)...** (or
    `python Desktop_App_190\legacy_meter_migration.py legacy.json meter-backup.json`)
    to confirm your calibration rows survived the upgrade intact.
 3. Once you have a verified `meter-v1` EEPROM backup, continue to
@@ -90,7 +92,8 @@ If the meter is running snapshot-capable v3.0/v3.1 EEPROM firmware:
 python Desktop_App_190\meter_backup.py 192.168.2.190 meter-pre-upload.json
 ```
 
-(Or use **Configuration → Backup Meter EEPROM...** in `Desktop_App_190`.)
+(Or use **Configuration → Legacy Upgrade & Migration (Pre-3.1) → Backup Legacy
+Meter EEPROM (v3.0)...** in `Desktop_App_190`.)
 Confirm the command reports success and verify the target hardware ID matches
 your meter.
 
@@ -129,8 +132,8 @@ Expected output:
 
 ### Step 3.4 — Migrate Legacy EEPROM to File 0
 
-1. In `Desktop_App_190`, choose **Configuration → Migrate Meter Legacy EEPROM
-   to File (Experimental)...**.
+1. In `Desktop_App_190`, choose **Configuration → Legacy Upgrade & Migration
+   (Pre-3.1) → Migrate Meter EEPROM to v3.1 File...**.
 2. Select your pre-upload backup (`meter-pre-upload.json`) and choose a new
    filename for the live post-upload legacy backup.
 3. Confirm the read-only preflight. The app reads the live legacy EEPROM via
@@ -144,8 +147,8 @@ Expected output:
 
 ### Step 3.5 — Save a Fresh Configuration-File Backup
 
-Choose **Configuration → Backup Meter Configuration File (Experimental)...** and
-save a verified `meter-file-v1` backup.
+Choose **Configuration → Meter Backup & Restore → Backup Meter
+Configuration...** and save a verified `meter-file-v1` backup.
 
 > **Operating State vs. Configuration File:** In file-backed mode, the four
 > automatic operating-state bytes (**selected band**, **operating mode**,
@@ -172,9 +175,10 @@ save a verified `meter-file-v1` backup.
    ```powershell
    python Desktop_App_190\recovery_status.py rotator 192.168.2.189
    ```
-5. In `Desktop_App_190`, choose **Configuration → Migrate Rotor Settings to
-   File (Experimental)...**, select `rotator-pre-upload.json`, save a new
-   post-upload legacy backup, and confirm migration.
+5. In `Desktop_App_190`, choose **Configuration → Legacy Upgrade & Migration
+   (Pre-3.1) → Migrate Rotor EEPROM to v3.1 File...**, select
+   `rotator-pre-upload.json`, save a new post-upload legacy backup, and confirm
+   migration.
 6. Confirm the app verifies `READY` and matching active settings after reboot.
 
 ---
@@ -186,13 +190,13 @@ retains the previous active configuration as **version 1** (newest) through
 **version 5** (oldest). Identical restores are no-ops and do not rotate history
 or reboot.
 
-| Task | Wattmeter Menu (`Desktop_App_190`) | Rotator Menu (`Desktop_App_190`) |
-| ---- | ---------------------------------- | -------------------------------- |
-| Back up active file | **Backup Meter Configuration File (Experimental)...** | **Backup Rotor EEPROM...** |
-| Inspect / compare | **Inspect/Compare Meter Configuration Files (Experimental)...** | **Inspect/Compare Rotor Backups...** |
-| Restore from backup | **Restore Meter Configuration File (Experimental)...** | **Restore Rotor File Settings (Experimental)...** |
-| Roll back history (1–5) | **Rollback Meter File History (Experimental)...** | **Rollback Rotor File History (Experimental)...** |
-| Recover interrupted/damaged file | **Recover Meter File Configuration (Experimental)...** | **Recover Rotor File Configuration (Experimental)...** |
+| Task | Wattmeter (**Configuration → Meter Backup & Restore**) | Rotator (**Configuration → Rotor Backup & Restore**) |
+| ---- | ------------------------------------------------------ | ---------------------------------------------------- |
+| Back up active file | **Backup Meter Configuration...** | **Backup Rotor Configuration...** |
+| Inspect / compare | **Inspect / Compare Meter Backups...** | **Inspect / Compare Rotor Backups...** |
+| Restore from backup | **Restore Meter Configuration...** | **Restore Rotor Configuration...** |
+| Roll back history (1–5) | **Rollback Meter History (1-5)...** | **Rollback Rotor History (1-5)...** |
+| Recover interrupted/damaged file | **Recover Meter Configuration...** | **Recover Rotor Configuration...** |
 
 ### Manual Recovery Operations
 

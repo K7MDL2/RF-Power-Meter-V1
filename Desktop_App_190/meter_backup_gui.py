@@ -1,4 +1,4 @@
-"""Desktop controls for wattmeter backups and experimental file maintenance."""
+"""Desktop controls for wattmeter configuration backup, restore, and migration."""
 
 import queue
 import re
@@ -17,10 +17,10 @@ import window_position
 
 def backup_meter(parent, host, port):
     if not eeprom_backup_gui.messagebox.askyesno(
-        "Meter backup",
-        f"Back up saved EEPROM from {host}:{port} over UDP?\n\n"
-        "Confirm this is the intended meter and has the experimental snapshot firmware. "
-        "Older firmware cannot back up EEPROM and may redirect telemetry. "
+        "Legacy Meter EEPROM backup",
+        f"Back up saved legacy EEPROM from {host}:{port} over UDP?\n\n"
+        "Confirm this is the intended meter running snapshot-capable EEPROM firmware. "
+        "Older pre-3.0 firmware cannot back up EEPROM and may redirect telemetry. "
         "Unsaved edits are not included.",
         parent=parent,
     ):
@@ -38,8 +38,8 @@ def backup_meter_file(parent, host, port):
     if not eeprom_backup_gui.messagebox.askyesno(
         "Meter configuration backup",
         f"Back up the active configuration file from {host}:{port} over UDP?\n\n"
-        "This requires experimental file-backed meter firmware. "
-        "Older firmware may redirect telemetry. Use an isolated trusted network and "
+        "Requires v3.1 file-backed meter firmware. "
+        "Older firmware may redirect telemetry. Use on an isolated trusted network and "
         "verify the target. Current EEPROM operating state and unsaved edits are not included.",
         parent=parent,
     ):
@@ -68,8 +68,8 @@ def migrate_meter_file(parent, host, port):
         return
     if not messagebox.askyesno(
         title, f"Compare the backup with the legacy EEPROM at {host}:{port} and save a new backup?\n\n"
-        "This check is read-only; migration requires a separate confirmation. Use only with "
-        "experimental file-config meter firmware on an isolated trusted network.",
+        "This check is read-only; migration requires a separate confirmation. Requires "
+        "v3.1 file-backed meter firmware on an isolated trusted network.",
         parent=parent):
         return
 
@@ -114,7 +114,7 @@ def migrate_meter_file(parent, host, port):
             title, f"Backups match for meter {current['hardware_id']}.\n"
             f"Verified backup: {current_path}\n\n"
             "Migrate these settings to LittleFS file 0 and reboot the meter?\n\n"
-            "Isolate RF keying and relay loads first. This experimental operation is "
+            "Isolate RF keying and relay loads first. UDP maintenance is "
             "unauthenticated: use only on an isolated trusted network.",
             parent=parent):
             return

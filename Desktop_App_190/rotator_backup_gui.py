@@ -1,4 +1,4 @@
-"""Desktop controls for rotator backups and experimental file maintenance."""
+"""Desktop controls for rotator configuration backup, restore, and migration."""
 
 import queue
 import threading
@@ -41,9 +41,9 @@ def prepare_file_migration(parent, host, port, *, migrate=False):
     if not messagebox.askyesno(
         title, f"Compare the backup with the legacy EEPROM at {host}:{port} "
         "and save a new backup?\n\n"
-        "This check is read-only; migration requires a separate confirmation. Use only with "
-        "experimental file-config firmware: older firmware may change rotator ownership. "
-        "Device IDs are not authenticated; use a trusted network and verify the target independently.",
+        "This check is read-only; migration requires a separate confirmation. Requires "
+        "v3.1 file-backed rotator firmware (older firmware may change rotator ownership). "
+        "Device IDs are not authenticated; use an isolated trusted network and verify the target.",
         parent=parent):
         return
 
@@ -86,9 +86,9 @@ def prepare_file_migration(parent, host, port, *, migrate=False):
                 title, f"Backups match for rotator {current['hardware_id']}.\n"
                 f"Verified backup: {current_path}\n\n"
                 "Migrate these settings to LittleFS and reboot the controller?\n\n"
-                "Disconnect motor power first. This experimental operation may require manual "
-                "recovery if interrupted. The UDP command is unauthenticated: use an isolated, "
-                "trusted network. A timeout can leave the outcome unknown.",
+                "Disconnect motor power first. Interrupted writes require manual recovery. "
+                "UDP maintenance is unauthenticated: use an isolated, trusted network. "
+                "A timeout can leave the outcome unknown.",
                 parent=parent):
                 _migrate_file(parent, host, port, original_path, current_path, original, current)
             return
@@ -166,8 +166,8 @@ def manual_recovery(parent, host, port):
         title,
         "Interrupted exchange choice:\nKEEP_NEW = finish new staged config\n"
         "KEEP_OLD = restore prior config\nREPAIR = replace corrupt active file from history\n\n"
-        "Requires experimental file-config and UDP-restore firmware. "
-        "Released v3.0 and 3.0.0-recovery-dev1 firmware do not support this operation.",
+        "Requires v3.1 file-backed rotator firmware with UDP restore enabled. "
+        "Pre-3.1 EEPROM firmware does not support this operation.",
         parent=parent)
     if choice is None:
         return
@@ -184,9 +184,9 @@ def manual_recovery(parent, host, port):
         return
     if not messagebox.askyesno(
         title, f"Explicitly run {operation} on the rotator at {host}:{port}?\n\n"
-        "Released v3.0 and 3.0.0-recovery-dev1 firmware do not support this operation. "
+        "Pre-3.1 EEPROM firmware does not support this operation. "
         "Disconnect motor power first. This will stop motion and may reboot the controller. "
-        "This is an unauthenticated experimental UDP operation; use an isolated trusted network. "
+        "UDP maintenance is unauthenticated; use an isolated trusted network. "
         "A timeout can leave the outcome unknown.",
         parent=parent):
         return
@@ -260,8 +260,8 @@ def restore_file(parent, host, port, *, history_version=None):
         title, f"Check {'the backup' if history_version is None else f'history version {history_version}'} "
         f"against the rotator at {host}:{port} and save its current "
         "configuration?\n\nThis check is read-only. Unsaved edits are not included. "
-        "A separate confirmation is required to restore. Use only experimental file-config "
-        "firmware on an isolated trusted network; device IDs are not authenticated.",
+        "A separate confirmation is required to restore. Requires v3.1 file-backed "
+        "rotator firmware on an isolated trusted network; device IDs are not authenticated.",
         parent=parent):
         return
 
@@ -319,8 +319,8 @@ def restore_file(parent, host, port, *, history_version=None):
             f"Candidate saved at: {candidate_path}\n"
             f"Current bytes: {current['eeprom_hex']}\nSelected bytes: {candidate['eeprom_hex']}\n\n"
             f"Restore {selected} and reboot if changed?\n\n"
-            "Disconnect motor power first. This experimental operation may require manual recovery "
-            "if interrupted. UDP is unauthenticated: use an isolated trusted network. "
+            "Disconnect motor power first. Interrupted writes require manual recovery. "
+            "UDP maintenance is unauthenticated: use an isolated trusted network. "
             "A timeout can leave the outcome unknown.",
             parent=parent):
             return
