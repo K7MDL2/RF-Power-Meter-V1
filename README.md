@@ -175,6 +175,16 @@ cross-platform Python desktop monitoring and configuration application.
 ## Planned Future Enhancements (ToDo)
 
 ### Desktop App
+- **v3.3 — TCI 2.0+ Client**: Add a TCI 2.0+ client to `Desktop_App` so it can
+  connect to TCI servers (such as `sdroxide`, ExpertSDR3, Thetis, or the
+  companion **DigiRig TCI Bridge / DigiBridge** project) to synchronize band
+  selection and exchange RF power/SWR/auxiliary telemetry alongside amps,
+  tuners, and loggers. Designed to share TCI protocol handling with
+  **DigiBridge** (which bridges a DigiRig Mobile USB audio/serial adapter to a
+  TCI server so traditional non-networked analog radios appear as modern TCI
+  rigs, building on the ESP32-S3
+  [K7MDL2/TCI-BLE-CI-V-Bridge](https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge)
+  architecture).
 - Explore multi-meter UI layouts (compact always-visible critical strip for
   all meters + tabbed detail/backup panels vs. floating windows) with a single
   shared rotator bar.
@@ -194,10 +204,10 @@ cross-platform Python desktop monitoring and configuration application.
   monitors/controls).
 
 ### Wattmeter / Band Decoder
-- Add a TCI 2.0+-compatible interface so a PC application (or TCI server such
-  as `sdroxide` / ESP32-S3 DigiRig bridge) can synchronize band selection and
-  publish RF power/SWR telemetry (plus optionally voltage, temperature, and
-  current values).
+- *(Future / Optional after v3.3 Desktop TCI Client)* Evaluate an optional
+  native Teensy 4.1 TCI 2.0+ client over `QNEthernet` for headless operation
+  with TCI servers (`sdroxide` / **DigiBridge**), reusing the authority and
+  priority rules proven in v3.3.
 
 ### Rotator Controller
 - *(Completed in v3.2)* Hamlib `rotctld` TCP (`4533`), Yaesu GS232A/B &
