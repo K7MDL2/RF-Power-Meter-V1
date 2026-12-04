@@ -14,31 +14,31 @@ const char ROTOR_INDEX_HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>K7MDL Rotator</title>
 <style>
-:root{--bg:#0a0a0c;--panel:#131318;--panel2:#17171e;--line:#2a2a32;--org:#ff4a1c;--txt:#e8e8ea;--dim:#7d7d88;--ok:#3ad17a;--warn:#f5b041}
+:root{--bg:#0a0a0c;--panel:#131318;--panel2:#17171e;--line:#2a2a32;--org:#ff4a1c;--txt:#e8e8ea;--dim:#7d7d88;--ok:#3ad17a;--warn:#f5b041;--scale:1}
 *{box-sizing:border-box}
-html,body{margin:0}
-body{background:var(--bg);background-image:linear-gradient(rgba(255,255,255,.018) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.018) 1px,transparent 1px);background-size:26px 26px;color:var(--txt);font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
-.wrap{max-width:540px;margin:0 auto;padding:16px 16px 36px;transition:opacity .25s}
+html,body{margin:0;height:100%}
+body{background:var(--bg);background-image:linear-gradient(rgba(255,255,255,.018) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.018) 1px,transparent 1px);background-size:26px 26px;color:var(--txt);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:calc(14px * var(--scale))}
+.wrap{width:min(100%,calc(540px * var(--scale)));min-width:240px;max-width:100%;margin:0 auto;padding:clamp(8px,2vw,16px);transition:opacity .25s;resize:horizontal;overflow:auto}
 .wrap.stale .tele,.wrap.stale .scope{opacity:.45}
-header{display:flex;align-items:center;gap:10px;padding:4px 2px 14px}
-h1{font-size:19px;margin:0;letter-spacing:2px;color:var(--org)}
-.sub{color:var(--dim);font-size:11px;letter-spacing:1px}
-.hgrp{margin-left:auto;display:flex;align-items:center;gap:8px}
-.pill{font-size:11px;letter-spacing:1px;padding:5px 10px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--dim);white-space:nowrap}
+header{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:4px 2px 12px}
+h1{font-size:clamp(14px,calc(19px * var(--scale)),28px);margin:0;letter-spacing:2px;color:var(--org)}
+.sub{color:var(--dim);font-size:clamp(9px,calc(11px * var(--scale)),14px);letter-spacing:1px}
+.hgrp{margin-left:auto;display:flex;align-items:center;gap:6px}
+.pill{font-size:clamp(9px,calc(11px * var(--scale)),14px);letter-spacing:1px;padding:4px 9px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--dim);white-space:nowrap}
 .pill b{color:var(--ok);font-weight:600}
 .pill.warn b{color:var(--warn)}
 .pill.lost b{color:var(--org)}
-.tbtn{padding:5px 9px;border:1px solid var(--line);background:var(--panel);color:var(--dim);border-radius:8px;font-size:11px;cursor:pointer}
+.tbtn{padding:4px 8px;border:1px solid var(--line);background:var(--panel);color:var(--dim);border-radius:8px;font-size:clamp(10px,calc(11px * var(--scale)),14px);cursor:pointer}
 .tbtn:hover{color:var(--txt)}
-.tele{display:grid;grid-template-columns:1.3fr 1fr;gap:10px;margin-bottom:12px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
-.lbl{color:var(--dim);font-size:10px;letter-spacing:2px}
-.big{font-size:40px;font-weight:700;line-height:1.05;font-variant-numeric:tabular-nums;margin-top:2px}
-.big .u{font-size:18px;color:var(--dim);font-weight:500}
-.meta{font-size:11px;color:var(--dim);margin-top:4px}
+.tele{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-bottom:10px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.lbl{color:var(--dim);font-size:clamp(9px,calc(10px * var(--scale)),13px);letter-spacing:2px}
+.big{font-size:clamp(24px,calc(38px * var(--scale)),56px);font-weight:700;line-height:1.05;font-variant-numeric:tabular-nums;margin-top:2px}
+.big .u{font-size:.46em;color:var(--dim);font-weight:500}
+.meta{font-size:clamp(9px,calc(11px * var(--scale)),14px);color:var(--dim);margin-top:4px}
 .meta b{color:var(--txt);font-weight:500}
-.scope{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px;margin-bottom:12px}
-svg{display:block;width:100%;max-width:340px;margin:0 auto;height:auto;cursor:crosshair;touch-action:none}
+.scope{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:8px;margin-bottom:10px;resize:vertical;overflow:hidden;min-height:160px}
+svg{display:block;width:min(100%,calc(340px * var(--scale)));margin:0 auto;height:auto;cursor:crosshair;touch-action:none}
 .ring{fill:none;stroke:var(--line);stroke-width:1.2}
 .ring.rim{stroke:#3a3a44;stroke-width:1.6}
 .spoke{stroke:var(--line);stroke-width:1;opacity:.6}
@@ -74,6 +74,8 @@ body.kiosk .ctrl{display:none}
   <div><h1>K7MDL ROTATOR</h1><div class="sub">TEENSY 4.1 &bull; UDP + ROTCTLD</div></div>
   <div class="hgrp">
     <div class="pill" id="ctrlPill">CTRL <b id="ctrl">--</b></div>
+    <button class="tbtn" id="szDn" title="Smaller UI">-</button>
+    <button class="tbtn" id="szUp" title="Larger UI">+</button>
     <button class="tbtn" id="kioskBtn" title="Toggle read-only monitor mode">MON</button>
   </div>
 </header>
@@ -139,6 +141,11 @@ body.kiosk .ctrl{display:none}
 <script>
 const $=id=>document.getElementById(id);
 let toastT,lastOk=0,kiosk=location.search.includes('kiosk=1');
+let uiScale=parseFloat(localStorage.getItem('rotor_scale')||'1')||1;
+function applyScale(s){uiScale=Math.min(1.8,Math.max(0.6,Math.round(s*10)/10));document.documentElement.style.setProperty('--scale',uiScale);try{localStorage.setItem('rotor_scale',uiScale);}catch(e){}}
+applyScale(uiScale);
+$('szDn').onclick=()=>applyScale(uiScale-0.1);
+$('szUp').onclick=()=>applyScale(uiScale+0.1);
 if(kiosk)document.body.classList.add('kiosk');
 $('kioskBtn').onclick=()=>{kiosk=!kiosk;document.body.classList.toggle('kiosk',kiosk);$('kioskBtn').textContent=kiosk?'CTRL':'MON';};
 if(kiosk)$('kioskBtn').textContent='CTRL';
