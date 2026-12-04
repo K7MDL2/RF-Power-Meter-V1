@@ -166,5 +166,7 @@ cross-platform Python desktop monitoring and configuration application.
   plus **SatPC32** compatibility) using one of the available Teensy 4.1 USB
   Triple Serial CDC channels.
 - Add a **Hamlib `rotctld`** TCP interface (port `4533`, matching `AirWSJT-X`
-  and `PyroRotator` conventions) — either directly on the Teensy (via
-  non-blocking `QNEthernet`) or as a bridge in `Desktop_App`.
+  and `PyroRotator` conventions) directly on the Teensy (via non-blocking
+  `QNEthernet`); when using external rotator control, the Desktop App's built-in
+  rotator panel can simply be turned off (`rotator_enabled: false` in the
+  station profile).
