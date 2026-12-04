@@ -3,7 +3,7 @@
 This guide walks through upgrading a **Teensy 4.1 RF Wattmeter / Band Decoder**
 or **Teensy 4.1 UDP Rotator Controller** from pre-3.1 firmware (pre-3.0 or
 v3.0.x) to v3.1, including migrating calibration and configuration to the
-experimental versioned LittleFS file store.
+versioned LittleFS file store.
 
 ---
 
@@ -63,7 +63,7 @@ v3.0+ firmware obtains its IP via DHCP instead of static EEPROM bytes:
 ### Step 2.3 — Flash v3.1 Firmware & Verify
 
 1. If you want standard EEPROM mode first, flash the default v3.1 build (no
-   experimental flags), verify the meter boots and gets its DHCP address, and
+   file-config flags), verify the meter boots and gets its DHCP address, and
    take a full `meter-v1` EEPROM backup using **Configuration → Legacy Upgrade
    & Migration (Pre-3.1) → Backup Legacy Meter EEPROM (v3.0)...** (or
    `meter_backup.py`).

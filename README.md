@@ -56,7 +56,7 @@ cross-platform Python desktop monitoring and configuration application.
 | `cabinet_188.json`    | Cabinet     | 100      | 192.168.2.188     | 7941      | 2238   | Off     |
 | `k3_2m_190.json`      | K3 w/2M Amp | 101      | 192.168.2.190     | 7941      | 2239   | On      |
 
-### Experimental v3.1 Configuration Backup & Versioned LittleFS Storage
+### v3.1 Configuration Backup & Versioned LittleFS Storage
 - Read-only checksum-verified UDP configuration backups and byte-level
   inspection/comparison for both wattmeter and rotator.
 - Opt-in versioned LittleFS configuration (`RFPM_METER_FILE_CONFIG`,
@@ -72,12 +72,15 @@ cross-platform Python desktop monitoring and configuration application.
 
 ## Change Highlights
 
-- **v3.1.0 (Unreleased / Experimental)**: Added read-only UDP backups,
-  inspection/comparison, opt-in versioned LittleFS configuration (active + 5
-  histories) for both rotator and wattmeter, explicit legacy EEPROM migration,
-  chunked meter file restore, history rollback, manual recovery, and pre-3.0
-  partial settings capture/review. See [CHANGELOG.md](./CHANGELOG.md) for full
-  technical details and bench test status.
+- **v3.1.0**: Added read-only UDP backups, inspection/comparison, opt-in
+  versioned LittleFS configuration (active + 5 histories) for both rotator and
+  wattmeter, explicit legacy EEPROM migration, chunked meter file restore,
+  history rollback, manual recovery, rotator 3-second soft-start & adaptive
+  slowdown, live rotator config editor, unified cross-platform `Desktop_App`
+  (Windows, Linux, Raspberry Pi OS) with station profiles and multi-meter
+  panels, and vendored Teensy 4.1 libraries (`libraries/` + `build_firmware.ps1`).
+  See [CHANGELOG.md](./CHANGELOG.md) for full technical details and bench test
+  status.
 - **v3.0.0 (12/1/2026)**: Switched Teensy wattmeter and rotator to non-blocking
   DHCP and caller-directed UDP replies, made wattmeter PTT interrupt-driven with
   guaranteed unkey on RX, added rotator 10-second control leases, and added
@@ -101,12 +104,12 @@ cross-platform Python desktop monitoring and configuration application.
   rollback, and recovery UDP protocols are **unauthenticated**. Checksums and
   device MAC IDs detect accidental corruption, not attackers. Use maintenance
   features only on an **isolated, trusted network**.
-- **Experimental Status & Physical Isolation:** File-backed configuration and
-  UDP maintenance are experimental and disabled in default builds. Always
-  **physically disconnect RF keying/relay loads (meter) and motor power
-  (rotator)** before uploading firmware, migrating, restoring, or recovering.
-  Host tests and limited isolated bench tests do not establish physical load
-  safety, power-loss recovery, or general uploader flash preservation.
+- **Opt-In File Mode & Physical Isolation:** File-backed configuration and UDP
+  maintenance are opt-in compile-time features (`build_firmware.ps1 -Mode file`)
+  and disabled in default EEPROM builds. Always **physically disconnect RF
+  keying/relay loads (meter) and motor power (rotator)** before uploading
+  firmware, migrating, restoring, or recovering. Host tests and isolated bench
+  tests do not replace physical load isolation during maintenance.
 - **Backup Format Distinction:** Meter EEPROM backups (`meter-v1`) and
   configuration-file backups (`meter-file-v1`) are distinct formats; file
   backups store file bytes, not the live EEPROM operating state. Both cover the

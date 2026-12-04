@@ -1,13 +1,13 @@
 # Changelog & Development Notes
 
-This file contains detailed development notes, experimental build flags, bench
-test results, and historical release logs moved from [README.md](./README.md).
+This file contains detailed development notes, optional file-config build flags,
+bench test results, and historical release logs moved from [README.md](./README.md).
 For user-facing upgrade instructions, see
 [MIGRATION_GUIDE_3_1.md](./MIGRATION_GUIDE_3_1.md).
 
 ---
 
-## Unreleased v3.1.0 — Experimental Backups & Versioned LittleFS Configuration
+## v3.1.0 — Backups, Versioned LittleFS Configuration & Unified Desktop App
 
 ### Architecture & Storage Direction
 
@@ -37,9 +37,9 @@ For user-facing upgrade instructions, see
 - Development wattmeter and rotator firmware require the in-repository
   `RFPM_Recovery` Arduino library (`--library RFPM_Recovery` with Arduino CLI,
   or install the folder in Arduino IDE).
-- Guarded experimental builds require the supplemental linker script
+- Guarded file-config builds require the supplemental linker script
   `RFPM_Recovery\rfpm_teensy41_flash_guard.ld` appended to the Teensy 4.1 linker
-  script:
+  script (handled automatically by `build_firmware.ps1 -Mode file`):
 
 ```powershell
 --build-property 'build.flags.ld=-Wl,--gc-sections,--relax,--no-warn-rwx-segments "-T{build.core.path}\imxrt1062_t41.ld" "-TC:\path\to\RFPM_Recovery\rfpm_teensy41_flash_guard.ld"'
@@ -142,7 +142,7 @@ python Desktop_App_190\firmware_hex_guard.py <firmware.hex>
   - Not yet hardware-tested on the rotator: physical motor/relay safety,
     interrupted-write recovery, and general uploader preservation.
 
-### Experimental Interlocks, Boot Status & Input Hardening
+### Optional Interlocks, Boot Status & Input Hardening
 
 - **Compile-time EEPROM interlocks** (`RFPM_METER_RECOVERY_INTERLOCK`,
   `RFPM_ROTATOR_RECOVERY_INTERLOCK`): Disabled in normal builds; require a ready
