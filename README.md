@@ -5,7 +5,7 @@ Teensy 4.1 (with legacy PSoC5LP, M5Stack, and Arduino Nano code), paired with a
 cross-platform Python desktop monitoring and configuration application.
 
 - **Detailed development notes & full release history:** [CHANGELOG.md](./CHANGELOG.md)
-- **Upgrading from pre-3.1 to v3.1:** [MIGRATION_GUIDE_3_1.md](./MIGRATION_GUIDE_3_1.md)
+- **Upgrading from pre-3.1 to v3.1+:** [MIGRATION_GUIDE_3_1.md](./MIGRATION_GUIDE_3_1.md)
 - **Hardware drawings, BOM & setup:** [Project Wiki](https://github.com/K7MDL2/RF-Power-Meter-V1/wiki)
 
 ---

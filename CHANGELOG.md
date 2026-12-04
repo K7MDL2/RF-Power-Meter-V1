@@ -7,6 +7,86 @@ For user-facing upgrade instructions, see
 
 ---
 
+## v3.2.0 (`v3.2-dev`) — QNEthernet, Standard Rotator & OTRSP Protocols, Embedded Web UIs
+
+### Networking & Vendored Libraries
+- Migrated both Teensy 4.1 controllers (`RF_Wattmeter_Teensy41_PCB_V1` and
+  `Teensy_UDP_Rotator_Controller`) from `NativeEthernet`/FNET to vendored
+  **`QNEthernet` v0.37.0** (lwIP-based, truly non-blocking TCP/UDP) in
+  `libraries/QNEthernet/`.
+- Preserved Teensy hardware MAC via `Ethernet.setMACAddress()` so existing DHCP
+  reservations and backup `hardware_id` values remain unchanged.
+- Added full third-party license and attribution table to `README.md`.
+
+### Rotator Controller (`Teensy_UDP_Rotator_Controller`)
+- **Hamlib `rotctld` TCP Server** (`RotorRotctld.h`, configurable port, default
+  `4533`): Non-blocking 2-client server supporting `p`/`\get_pos`,
+  `P`/`\set_pos`, `S`/`\stop`, `K`/`R`/`\park`, `_`/`\get_info`,
+  `\dump_state`, and `q`. Verified live with `AirWSJT-X` / Hamlib conventions.
+- **Dual Serial Protocols on `SerialUSB1`** (`RotorSerialProto.h`, auto-detected
+  per command line, `9600` default): **Yaesu GS232A/B** (`C`, `C2`, `Mxxx`,
+  `Wxxx yyy`, `S`, `A`, `L`, `R`, `X1`–`X4`, `H`/`?`) and **EasyComm II**
+  (`AZ`, `AZ EL`, `AZxxx.x`, `EL`, `SA`, `SE`, `ML`, `MR`, `VE`). Verified live
+  with **N1MM+ Rotor** (`COM13`, Yaesu protocol).
+- **Embedded HTTP Web Monitor & Control UI** (`RotorWebUi.h`,
+  `RotorWebServer.h`, TCP port `80`): Self-contained offline dark compass-rose
+  UI with live telemetry, click-to-aim, jog, presets, STOP, resizable layout
+  (`-`/`+` scale + CSS resize), read-only monitor mode (`MON` / `?kiosk=1`),
+  and active-owner indicator (`CTRL WEB` / `UDP` / `ROTCTLD` / `SERIAL`).
+- **Two-Mode ADC Software RFI Filter**: Responsive EMA while moving (`0.55`)
+  and spike-clamped slow EMA (`0.15`, `±4` count clamp, `1.5`-count deadband)
+  while idle to suppress transmitter RFI wobble on `A0`.
+- **Relay Timing & Speed Display Fix**: Fixed `rotor_goto_az()` /
+  `compute_rotor_move()` so `MovetoPreset` clears once direction is selected
+  (eliminating double `move_CW`/`CCW` calls and reverse-direction kicks inside
+  `Rotor_StopBand`), and fixed inverted `FAST`/`SLOW` reporting in `/api/status`.
+
+### Wattmeter / Band Decoder (`RF_Wattmeter_Teensy41_PCB_V1`)
+- **N1MM+ Compatible Network OTRSP** (`MeterOtrspNet.h`, configurable port,
+  default `12060`): Non-blocking TCP (2 clients) + UDP OTRSP listener
+  supporting `AUX1<n>`, `AUX2<n>`, `?NAME`, `?AUX1`, `?AUX2`, `?RX1`, `?TX1`,
+  integrated with Band Decoder Ports A/B/C, PTT TX interlock, and
+  `DIS_OTRSP_BAND_CHANGE`.
+- **BCD Priority / Last-One-Wins** (`FEAT_BCD_PRIORITY`): Hardware BCD edges
+  take priority when enabled, while external sources (serial/network OTRSP,
+  UDP/WSJT-X) follow last-one-wins when BCD is steady.
+- **Embedded HTTP Web Monitor UI** (`MeterWebUi.h`, `MeterWebServer.h`, TCP
+  port `80`): Offline dark monitor showing live Forward/Reflected W & dBm, SWR
+  bar, Band, PTT (`TX`/`RX`), HV/14V/Current/Temp, Band Decoder hex states,
+  interlock banner, resizable layout (`-`/`+`), and compact strip (`CMP` /
+  `?compact=1`).
+
+### Web Security, Runtime Feature Config & Desktop App
+- **HTTP Basic Auth + First-Login Password Change**: Both port 80 web servers
+  default to `admin` / `0000`, enforce a password change on first login
+  (4–24 printable ASCII chars, no spaces, colons allowed per RFC 7617, rejects
+  `0000` and overlong inputs without truncation), and provide a header `PWD`
+  button for subsequent password changes.
+- **Runtime Feature & Port Config (`RFPM_FeatureConfig.h`, `RFPM_FEATURES_V1`)**:
+  Persisted in Teensy EEPROM at offset `2048` (CRC32-protected, separate from
+  v3.1 LittleFS/EEPROM configuration images so all v3.1 backups remain 100%
+  compatible). Supports live enable/disable and port updates (no reboot),
+  `Reset Web Pwd` recovery, and USB Triple Serial port role reporting.
+- **Desktop App (`Desktop_App/device_features.py`, `rotator_config_editor.py`,
+  `pyRFPowerMeter.py`)**: Added **Network, OTRSP & Serial Features...** dialog
+  in `Edit Meter Config` and **Network & Serial Features** panel in
+  `Edit Rotor Config`, including TCI 2.0+ port/enable placeholders (`50001`).
+
+### Verification & Bench Testing (v3.2)
+- Host C++ unit tests: `test_rotctld.cpp`, `test_rotor_web.cpp`,
+  `test_rotor_serial_proto.cpp`, `test_meter_web.cpp`, `test_feature_otrsp.cpp`
+  (all passing with `-Wall -Wextra -Werror`).
+- Python Desktop tests: `test_device_features.py` + `test_calibration.py`
+  (62/62 passing) + `test_enet_routing.py`.
+- Live Teensy 4.1 bench tests on `192.168.2.189` (Rotator `765218` /
+  `04e9e50bad22`, LittleFS `CRC32 0e05e85b` preserved) and `192.168.2.190`
+  (Wattmeter `877356` / `04e9e50d632c`, LittleFS `CRC32 8ff11b92` preserved):
+  verified DHCP, UDP, `rotctld` TCP 4533, GS232/EasyComm (`COM13` / N1MM+
+  Rotor), Network OTRSP TCP/UDP 12060, HTTP Basic Auth & password change on
+  both port 80 servers, and live `RFPM_FEATURES_V1` GET/SET/RESET_PWD.
+
+---
+
 ## v3.1.0 — Backups, Versioned LittleFS Configuration & Unified Desktop App
 
 ### Architecture & Storage Direction
