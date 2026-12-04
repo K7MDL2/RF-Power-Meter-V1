@@ -610,12 +610,25 @@ def open_udp_socket(port=0):
 def is_usb_serial_port(port_info):
     """Cross-platform filter for USB serial ports on Windows, Linux, Raspberry Pi OS, and macOS.
 
-    Accepts pyserial ListPortInfo objects or (device, desc, hwid) tuples.
+    Accepts pyserial ListPortInfo objects (which have __getitem__ but no __len__)
+    or (device, desc, hwid) tuples.
     Excludes non-USB Linux platform UARTs such as /dev/ttyS* and /dev/ttyAMA*.
     """
-    device = str(port_info[0])
-    desc = str(port_info[1]) if len(port_info) > 1 and port_info[1] is not None else ""
-    hwid = str(port_info[2]) if len(port_info) > 2 and port_info[2] is not None else ""
+    device = str(getattr(port_info, "device", port_info[0]))
+    desc_val = getattr(port_info, "description", None)
+    if desc_val is None:
+        try:
+            desc_val = port_info[1]
+        except IndexError:
+            desc_val = ""
+    hwid_val = getattr(port_info, "hwid", None)
+    if hwid_val is None:
+        try:
+            hwid_val = port_info[2]
+        except IndexError:
+            hwid_val = ""
+    desc = str(desc_val) if desc_val is not None else ""
+    hwid = str(hwid_val) if hwid_val is not None else ""
     if device.startswith(("/dev/ttyACM", "/dev/ttyUSB", "/dev/cu.usb", "/dev/tty.usb", "/dev/serial/by-id/")):
         return True
     if device.startswith("/dev/"):

@@ -956,6 +956,20 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(is_usb(("COM36", "USB Serial Device (COM36)", "USB VID:PID=16C0:048C")))
         self.assertFalse(is_usb(("COM1", "Communications Port (COM1)", "ACPI\\PNP0501")))
 
+        # pyserial ListPortInfo objects have __getitem__ and attributes, but NO __len__
+        class FakeListPortInfo:
+            def __init__(self, device, description, hwid):
+                self.device = device
+                self.description = description
+                self.hwid = hwid
+
+            def __getitem__(self, index):
+                return (self.device, self.description, self.hwid)[index]
+
+        self.assertTrue(is_usb(FakeListPortInfo("/dev/ttyACM0", "USB Serial", "USB VID:PID=16C0:048C")))
+        self.assertFalse(is_usb(FakeListPortInfo("/dev/ttyS0", "n/a", "n/a")))
+        self.assertTrue(is_usb(FakeListPortInfo("COM36", "USB Serial Device (COM36)", "USB VID:PID=16C0:048C")))
+
     def test_instance_defaults_and_sensor_controls(self):
         import station_profiles
         path = Calibration190Tests.app_path
