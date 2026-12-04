@@ -72,6 +72,15 @@ cross-platform Python desktop monitoring and configuration application.
 
 ## Change Highlights
 
+- **v3.2.0 (`v3.2-dev`)**: Migrated both Teensy 4.1 controllers from
+  `NativeEthernet` to vendored `QNEthernet` (`v0.37.0`); added Hamlib `rotctld`
+  TCP (configurable port, default `4533`), auto-detected Yaesu GS232A/B &
+  EasyComm II serial (`SerialUSB1`, tested with N1MM+ Rotor), two-mode ADC RFI
+  filter, and N1MM+ Network OTRSP (TCP + UDP, default `12060`) with BCD
+  priority; added password-protected, resizable HTTP Web UIs (port `80`,
+  first-login password change, `MON`/`CMP` monitor modes) on both controllers;
+  and added live runtime feature/port/serial-role configuration and Web
+  Password Reset to the Desktop App.
 - **v3.1.0**: Added read-only UDP backups, inspection/comparison, opt-in
   versioned LittleFS configuration (active + 5 histories) for both rotator and
   wattmeter, explicit legacy EEPROM migration, chunked meter file restore,
@@ -162,20 +171,18 @@ cross-platform Python desktop monitoring and configuration application.
   monitors/controls).
 
 ### Wattmeter / Band Decoder
-- Add an N1MM+-compatible network OTRSP interface as a compile-time feature (`#ifdef`).
-- Add a TCI 2.0+-compatible interface so a PC application can control band
-  selection and read RF power (plus optionally voltage, temperature, and
+- Add a TCI 2.0+-compatible interface so a PC application (or TCI server such
+  as `sdroxide` / ESP32-S3 DigiRig bridge) can synchronize band selection and
+  publish RF power/SWR telemetry (plus optionally voltage, temperature, and
   current values).
 
 ### Rotator Controller
-- Add serial-over-USB rotator protocol options (**Yaesu GS232** and **EasyComm**,
-  plus **SatPC32** compatibility) using one of the available Teensy 4.1 USB
-  Triple Serial CDC channels.
-- Add a **Hamlib `rotctld`** TCP interface (port `4533`, matching `AirWSJT-X`
-  and `PyroRotator` conventions) directly on the Teensy (via non-blocking
-  `QNEthernet`); when using external rotator control, the Desktop App's built-in
-  rotator panel can simply be turned off (`rotator_enabled: false` in the
-  station profile).
+- *(Completed in v3.2)* Hamlib `rotctld` TCP (`4533`), Yaesu GS232A/B &
+  EasyComm II serial (`SerialUSB1`), HTTP Web UI (port `80`), and two-mode ADC
+  RFI software filter. *(SatPC32-specific support will not be implemented.)*
+- Optional hardware enhancement: add an RC low-pass filter (e.g., 1–4.7 kΩ +
+  0.1 µF) on `A0` and a ferrite choke on the rotor cable for transmitter RF
+  immunity.
 
 ---
 
