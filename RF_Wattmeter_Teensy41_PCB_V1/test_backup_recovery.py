@@ -112,6 +112,12 @@ class RecoveryJournalTests(unittest.TestCase):
         parser = firmware_function(source, "get_remote_cmd")
         self.assertLess(parser.index("if (!meter_output_allowed())"), parser.index("meter_update_setting("))
         self.assertNotIn("meter_eeprom.update(", parser)
+        for guarded in ("CW_KEY_OUT_OTRSP", "PTT_OTRSP", "PTT_pin_isr",
+                        "PTT_seq_timer_handler", "PTT_reevaluate", "get_remote_cmd",
+                        "Band_Decode_A_Output", "Band_Decode_B_Output", "Band_Decode_C_Output"):
+            body = firmware_function(source, guarded)
+            self.assertIn("defined(RFPM_METER_FILE_CONFIG)", body, guarded)
+            self.assertIn("meter_output_allowed()", body, guarded)
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
             (path / "meter_functions.inc").write_text("\n".join(functions), encoding="utf-8")
@@ -647,6 +653,33 @@ int main() {
                  *objects, "-o", str(maint_exe)], check=True,
             )
             subprocess.run([str(maint_exe)], check=True)
+            file_cfg_funcs = [
+                firmware_function(source_text, "meter_force_outputs_off"),
+                firmware_function(source_text, "meter_inhibit_outputs"),
+                firmware_function(source_text, "meter_output_allowed"),
+                firmware_function(source_text, "meter_enet_enabled"),
+                firmware_function(source_text, "meter_refresh_runtime_config"),
+                "template <typename Encode>\n" + firmware_function(source_text, "meter_file_save_encoded"),
+                firmware_function(source_text, "meter_initialize_file_config"),
+                firmware_function(source_text, "meter_update_setting"),
+                "template <typename ConfigWriter>\n" + firmware_function(source_text, "meter_serialize_configuration"),
+                firmware_function(source_text, "write_Arduino_EEPROM"),
+                firmware_function(source_text, "write_Cal_Table_from_Default"),
+                firmware_function(source_text, "EE_Save_State"),
+                firmware_function(source_text, "reset_EEPROM"),
+                firmware_function(source_text, "toggle_enet_data_out"),
+                firmware_function(source_text, "toggle_ser_data_output"),
+            ]
+            (folder / "meter_file_functions.inc").write_text("\n".join(file_cfg_funcs), encoding="utf-8")
+            file_cfg_exe = folder / ("meter-file-cfg.exe" if os.name == "nt" else "meter-file-cfg")
+            subprocess.run(
+                ["g++", "-std=c++11", "-O2",
+                 "-I", str(folder), "-I", str(source),
+                 "-I", str(ROOT / "RFPM_Recovery" / "src"),
+                 str(ROOT / "RFPM_Recovery" / "tests" / "test_meter_file_config.cpp"),
+                 *objects, "-o", str(file_cfg_exe)], check=True,
+            )
+            subprocess.run([str(file_cfg_exe)], check=True)
 
 
 if __name__ == "__main__":

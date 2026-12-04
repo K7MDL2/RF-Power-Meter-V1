@@ -125,3 +125,17 @@ cross-platform Python desktop monitoring and configuration application.
 - `Nextion Files/` — 2.4" and 3.5" Nextion touchscreen `.HMI` files.
 - `RF_Wattmeter_Teensy41/`, `RF_Wattmeter_PSoC5LP/`, `RF_Power_meter/`,
   `RF_Nano_Headless/` — Earlier/alternative hardware platform ports.
+
+---
+
+## Planned Future Enhancements (ToDo)
+
+### Wattmeter / Band Decoder
+- Add an N1MM+-compatible network OTRSP interface as a compile-time feature (`#ifdef`).
+- Add a TCI 2.0+-compatible interface so a PC application can control band
+  selection and read RF power (plus optionally voltage, temperature, and
+  current values).
+
+### Rotator Controller
+- Add a Yaesu GS232-compatible serial-over-USB interface using one of the three
+  available Teensy 4.1 USB Triple Serial CDC channels.

@@ -1438,7 +1438,7 @@ float readChannel(ADS1115_MUX channel) {
 // CW Key Out pin from OTRSP
 void CW_KEY_OUT_OTRSP(void)
 {
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
     if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
 #endif
     // Check state of USB Serial Port DTR register for N1MM CW keying state
@@ -1457,7 +1457,7 @@ void CW_KEY_OUT_OTRSP(void)
 // PTT Input pin from OTRSP Serial port
 void PTT_OTRSP(void)
 {
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
     if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
 #endif
     //Check state of USB Serial Port RTS register for N1MM PTT state
@@ -1533,7 +1533,7 @@ void PTT_IN_handler(uint8_t pin_state)   // Normally called from ISR or OTRSP PT
 
 void PTT_pin_isr(void)
 {
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
     if (!meter_output_allowed()) return;
 #endif
     // Every edge restarts the debounce window; action happens in the timer handler.
@@ -1563,7 +1563,7 @@ uint8_t PTT_band_input_invalid(void)
 void PTT_seq_timer_handler(void)
 {
     ptt_seq_timer.end();
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
     if (!meter_output_allowed()) {
         meter_force_outputs_off();
         ptt_seq_phase = 0;
@@ -1639,7 +1639,7 @@ void PTT_seq_timer_handler(void)
 
 void PTT_reevaluate(void)   // loop context: refresh polarity caches and apply the current pin state
 {
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
     if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
 #endif
     uint8_t in_pol = meter_config.read(PTT_IN_POLARITY) ? 1 : 0;     // normalize so the ISR can compare with a 0/1 pin level
@@ -2827,7 +2827,7 @@ void get_remote_cmd()
                     //printf("%s",cmd_str);
                   
                     if (atoi(cmd_str) == 120)  {   // Vaidate this message type for commands.  120 = coammand, 170 is data output                              
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
                         if (!meter_output_allowed()) {
                             snprintf((char *)tx_buffer, sizeof(tx_buffer),
                                      ">ERROR - Recovery interlock active\r\n");
@@ -4417,7 +4417,7 @@ void Band_Decoder_Get_Input()
 // Group of pins that together are a pattern stored in 1 byte for Band Out A group
 void Band_Decode_A_Output(uint8_t pattern)
 {
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
     if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
 #endif
     uint8_t trans_a;
@@ -4492,7 +4492,7 @@ void Band_Decode_A_Output(uint8_t pattern)
 // Normally this will be used only for OTRSP AUX1 control
 void Band_Decode_B_Output(uint8_t pattern)
 {
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
     if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
 #endif
     uint8_t trans_b;
@@ -4556,7 +4556,7 @@ void Band_Decode_B_Output(uint8_t pattern)
 // Normally this will be used for OTRSP AUX2 control
 void Band_Decode_C_Output(uint8_t pattern)
 {      
-#ifdef RFPM_METER_RECOVERY_INTERLOCK
+#if defined(RFPM_METER_RECOVERY_INTERLOCK) || defined(RFPM_METER_FILE_CONFIG)
     if (!meter_output_allowed()) { meter_force_outputs_off(); return; }
 #endif
     uint8_t trans_c;
