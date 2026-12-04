@@ -117,18 +117,22 @@ inline bool query_param_str(const char *query, const char *key, char *out, size_
             const char *val = p + key_len + 1;
             const size_t val_len = seg_len - (key_len + 1);
             size_t o = 0;
-            for (size_t i = 0; i < val_len && o + 1 < out_cap; ++i) {
+            for (size_t i = 0; i < val_len; ++i) {
+                char decoded = val[i];
                 if (val[i] == '%' && i + 2 < val_len) {
                     char hex[3] = {val[i + 1], val[i + 2], '\0'};
                     char *end = nullptr;
                     const long ch = strtol(hex, &end, 16);
                     if (end == hex + 2 && ch >= 0x20 && ch <= 0x7E) {
-                        out[o++] = (char)ch;
+                        decoded = (char)ch;
                         i += 2;
-                        continue;
                     }
                 }
-                out[o++] = val[i];
+                if (o + 1 >= out_cap) {
+                    out[0] = '\0';
+                    return false;  // reject overlong values instead of truncating
+                }
+                out[o++] = decoded;
             }
             out[o] = '\0';
             return o > 0;

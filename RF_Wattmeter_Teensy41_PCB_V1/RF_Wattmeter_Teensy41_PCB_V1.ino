@@ -4981,6 +4981,10 @@ uint8_t enet_read(void)
               size_t flen = 0;
               if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,GET") == 0) {
                   flen = RFPM_FeatureConfig::format_response(meter_features, "meter", serial_info, feat_resp, sizeof(feat_resp));
+              } else if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,RESET_PWD") == 0) {
+                  RFPM_FeatureConfig::reset_password(meter_features);
+                  RFPM_FeatureConfig::save(meter_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
+                  flen = RFPM_FeatureConfig::format_response(meter_features, "meter", serial_info, feat_resp, sizeof(feat_resp));
               } else if (RFPM_FeatureConfig::apply_set_command((char *)rx_buffer, meter_features)) {
                   RFPM_FeatureConfig::save(meter_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
                   meter_apply_features();

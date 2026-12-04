@@ -314,6 +314,10 @@ uint8_t enet_read(void)
               size_t flen = 0;
               if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,GET") == 0) {
                   flen = RFPM_FeatureConfig::format_response(rotor_features, "rotator", serial_info, feat_resp, sizeof(feat_resp));
+              } else if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,RESET_PWD") == 0) {
+                  RFPM_FeatureConfig::reset_password(rotor_features);
+                  RFPM_FeatureConfig::save(rotor_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
+                  flen = RFPM_FeatureConfig::format_response(rotor_features, "rotator", serial_info, feat_resp, sizeof(feat_resp));
               } else if (RFPM_FeatureConfig::apply_set_command((char *)rx_buffer, rotor_features)) {
                   RFPM_FeatureConfig::save(rotor_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
                   rotor_apply_features();

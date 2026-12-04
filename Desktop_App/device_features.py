@@ -83,6 +83,10 @@ def set_features(host, port, flags, otrsp_port=DEFAULT_OTRSP_PORT,
     return _udp_exchange(host, port, cmd)
 
 
+def reset_web_password(host, port):
+    return _udp_exchange(host, port, f"{PROTOCOL},RESET_PWD")
+
+
 def open_meter_features_dialog(parent, host, port):
     """Open the Wattmeter Network, OTRSP, TCI & USB Serial Features dialog."""
     win = tk.Toplevel(parent)
@@ -130,11 +134,13 @@ def open_meter_features_dialog(parent, host, port):
 
     btns = tk.Frame(win, padx=14, pady=10)
     btns.pack(fill=tk.X)
-    reload_btn = tk.Button(btns, text="Reload", width=12)
-    apply_btn = tk.Button(btns, text="Apply Features", width=16)
-    close_btn = tk.Button(btns, text="Close", width=10, command=win.destroy)
-    reload_btn.pack(side=tk.LEFT, padx=(0, 8))
-    apply_btn.pack(side=tk.LEFT, padx=(0, 8))
+    reload_btn = tk.Button(btns, text="Reload", width=10)
+    apply_btn = tk.Button(btns, text="Apply Features", width=15)
+    reset_pwd_btn = tk.Button(btns, text="Reset Web Pwd", width=15)
+    close_btn = tk.Button(btns, text="Close", width=9, command=win.destroy)
+    reload_btn.pack(side=tk.LEFT, padx=(0, 6))
+    apply_btn.pack(side=tk.LEFT, padx=(0, 6))
+    reset_pwd_btn.pack(side=tk.LEFT, padx=(0, 6))
     close_btn.pack(side=tk.RIGHT)
 
     def set_busy(flag, msg=None):
@@ -142,6 +148,7 @@ def open_meter_features_dialog(parent, host, port):
         st = tk.DISABLED if flag else tk.NORMAL
         reload_btn.config(state=st)
         apply_btn.config(state=st)
+        reset_pwd_btn.config(state=st)
         if msg is not None:
             status_var.set(msg)
 
@@ -208,8 +215,20 @@ def open_meter_features_dialog(parent, host, port):
             fl |= FEAT_BCD_PRIORITY
         run_async(lambda: set_features(host, port, fl, op, rp, tp), "Applying features...")
 
+    def do_reset_pwd():
+        if state["busy"]:
+            return
+        if not messagebox.askyesno(
+            "Reset Web Password",
+            f"Reset web login on {host} back to admin / 0000 (prompting change on next login)?",
+            parent=win,
+        ):
+            return
+        run_async(lambda: reset_web_password(host, port), "Resetting web password...")
+
     reload_btn.config(command=do_reload)
     apply_btn.config(command=do_apply)
+    reset_pwd_btn.config(command=do_reset_pwd)
     window_position.track_window_position(win, "meter_features")
     do_reload()
     return win

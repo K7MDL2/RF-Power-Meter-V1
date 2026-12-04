@@ -92,6 +92,13 @@ inline bool valid_password(const char *pwd) {
     return true;
 }
 
+inline void reset_password(Data &d) {
+    snprintf(d.web_user, sizeof(d.web_user), "%s", "admin");
+    snprintf(d.web_pass, sizeof(d.web_pass), "%s", "0000");
+    d.flags &= static_cast<uint16_t>(~FEAT_PWD_CHANGED);
+    d.crc32 = data_crc32(d);
+}
+
 inline bool update_password(Data &d, const char *current_pwd, const char *new_pwd) {
     if (!current_pwd || !new_pwd) return false;
     if (strcmp(d.web_pass, current_pwd) != 0) return false;

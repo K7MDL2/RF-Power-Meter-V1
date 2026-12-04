@@ -122,13 +122,15 @@ def open_editor(parent, host, port, current_az_fn=None):
 
     buttons = tk.Frame(window, padx=14, pady=10)
     buttons.pack(fill=tk.X)
-    reload_btn = tk.Button(buttons, text="Reload", width=12)
-    save_btn = tk.Button(buttons, text="Save Cal/Limits", width=16)
-    apply_feat_btn = tk.Button(buttons, text="Apply Features", width=15)
-    close_btn = tk.Button(buttons, text="Close", width=10, command=window.destroy)
-    reload_btn.pack(side=tk.LEFT, padx=(0, 6))
-    save_btn.pack(side=tk.LEFT, padx=(0, 6))
-    apply_feat_btn.pack(side=tk.LEFT, padx=(0, 6))
+    reload_btn = tk.Button(buttons, text="Reload", width=9)
+    save_btn = tk.Button(buttons, text="Save Cal/Limits", width=14)
+    apply_feat_btn = tk.Button(buttons, text="Apply Features", width=14)
+    reset_pwd_btn = tk.Button(buttons, text="Reset Web Pwd", width=14)
+    close_btn = tk.Button(buttons, text="Close", width=8, command=window.destroy)
+    reload_btn.pack(side=tk.LEFT, padx=(0, 5))
+    save_btn.pack(side=tk.LEFT, padx=(0, 5))
+    apply_feat_btn.pack(side=tk.LEFT, padx=(0, 5))
+    reset_pwd_btn.pack(side=tk.LEFT, padx=(0, 5))
     close_btn.pack(side=tk.RIGHT)
 
     def set_busy(flag, message=None):
@@ -137,6 +139,7 @@ def open_editor(parent, host, port, current_az_fn=None):
         reload_btn.config(state=btn_state)
         save_btn.config(state=btn_state if state["snapshot"] is not None else tk.DISABLED)
         apply_feat_btn.config(state=btn_state)
+        reset_pwd_btn.config(state=btn_state)
         if message is not None:
             status_var.set(message)
 
@@ -321,9 +324,32 @@ def open_editor(parent, host, port, current_az_fn=None):
 
         run_async(save_work, save_ok, save_err, "Saving configuration and waiting for reboot...")
 
+    def do_reset_pwd():
+        if state["busy"]:
+            return
+        if not messagebox.askyesno(
+            "Reset Web Password",
+            f"Reset web login on {host} back to admin / 0000 (prompting change on next login)?",
+            parent=window,
+        ):
+            return
+        run_async(
+            lambda: device_features.reset_web_password(host, port),
+            lambda res: (
+                populate_features(res),
+                set_busy(False, "Web password reset to admin / 0000"),
+            ),
+            lambda error: (
+                set_busy(False, f"Password reset failed: {error}"),
+                messagebox.showerror("Reset Web Password", str(error), parent=window),
+            ),
+            "Resetting web password...",
+        )
+
     reload_btn.config(command=do_reload)
     save_btn.config(command=do_save)
     apply_feat_btn.config(command=do_apply_features)
+    reset_pwd_btn.config(command=do_reset_pwd)
     window_position.track_auxiliary_window(window, "pyRFPowerMeter_rotator_config_window.json")
     do_reload()
     return window

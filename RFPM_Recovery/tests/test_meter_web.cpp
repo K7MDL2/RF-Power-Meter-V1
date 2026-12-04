@@ -44,6 +44,10 @@ int main(void) {
 
     r = MeterWebServer::handle_request_line("GET /api/passwd?cur=0000&new=0000 HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 400);
+    r = MeterWebServer::handle_request_line(
+        "GET /api/passwd?cur=0000&new=12345678901234567890123456789012345678901234567890 HTTP/1.1",
+        kCb, body, sizeof(body), kAuth);
+    assert(r.status_code == 400);
     r = MeterWebServer::handle_request_line("GET /api/passwd?cur=0000&new=k7mdl99 HTTP/1.1", kCb, body, sizeof(body), kAuth);
     assert(r.status_code == 200);
 
