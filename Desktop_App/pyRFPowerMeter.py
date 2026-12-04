@@ -973,6 +973,7 @@ class Serial_RxTx(Thread):
         super().__init__()
         self.port = port
         self.maintenance_commands = queue.Queue()
+        self._rx_buffer = ""
         self.open_serial_port()        
         self.keep_running = True
         print(" ^^^^^^^^^^^^^serial thread startup ^^^^^^^^^^")
@@ -989,6 +990,8 @@ class Serial_RxTx(Thread):
                 request = f"{myRig_meter_ID},120,{meter_protocol.VERSION_COMMAND},,\n".encode("ascii")
                 if self.port.write(request) != len(request):
                     print("Meter protocol query failed: short serial write")
+                enable_ser = f"{myRig_meter_ID},120,209,1,\n".encode("ascii")
+                self.port.write(enable_ser)
             except serial.SerialException as error:
                 print("Meter protocol query failed: {}".format(error))
         while self.keep_running:
@@ -1082,15 +1085,19 @@ class Serial_RxTx(Thread):
                     try:                           
                         waiting = self.port.in_waiting
                         if waiting == 0:
-                            time.sleep(0.05)
+                            time.sleep(0.01)
                             return
-                        out = self.port.read(waiting).decode()
-                        if len(out) < 1:
-                            time.sleep(0.05)
-                            return    
-                        meter_protocol_monitor.feed(out)
-                        #print(out)
-                        Power_Data().get_power_data(out)
+                        chunk = self.port.read(waiting).decode("utf-8", errors="ignore")
+                        if not chunk:
+                            time.sleep(0.01)
+                            return
+                        meter_protocol_monitor.feed(chunk)
+                        buf = getattr(self, "_rx_buffer", "") + chunk
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            if line:
+                                Power_Data().get_power_data(line + "\n")
+                        self._rx_buffer = buf if len(buf) <= 4096 else ""
                     except UnicodeDecodeError: # catch error and ignore it
                         print("Unicode decode error caught")  # will get this on CPU resets
                     except serial.SerialException:
@@ -2788,9 +2795,9 @@ class Table_Cfg_Mtr(tk.Frame):
 
     def Toggle_Ser_Data(self):
         m_cmd = Send_Mtr_Cmds()
-        print("Toggle Meter Data Output Stream")
-        m_cmd.send_meter_cmd("239","2", True)    
-    
+        print("Toggle Meter Serial Data Output Stream")
+        m_cmd.send_meter_cmd("209","2", True)
+
     def Show_MeterID(self):
         print("Meter ID received is ", meter_data[0])
 
@@ -3416,9 +3423,9 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
 
     def Toggle_Ser_Data(self):
         m_cmd = Send_Mtr_Cmds()
-        print("Toggle Meter Data Output Stream")
-        m_cmd.send_meter_cmd("239","2", True)    
-    
+        print("Toggle Meter Serial Data Output Stream")
+        m_cmd.send_meter_cmd("209","2", True)
+
     def Show_MeterID(self):
         print("Meter ID received is ", meter_data[0])
 
@@ -3427,6 +3434,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
     #   in a cfg file entry for future use
     # also read in a cfg file and save one back out.
     #start with issueing auto cal commands. Add factory reset button.
+
     def Cfg_Window(self):   
         global Dis_OTRPS_Ch_flag
         global Inp_Val
