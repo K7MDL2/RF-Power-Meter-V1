@@ -1014,7 +1014,10 @@ void loop()
                           snprintf(dbg_buf, sizeof(dbg_buf), ">Ethernet DHCP address = %u.%u.%u.%u", dhcp_ip[0], dhcp_ip[1], dhcp_ip[2], dhcp_ip[3]);
                           DBG_Serial.println(dbg_buf);
                           if (Udp.begin(localPort))
+                          {
                               enet_ready = 1;
+                              meter_web_start();
+                          }
                           else
                               DBG_Serial.println(">Ethernet UDP listen failed; will retry.");
                       }
@@ -1033,7 +1036,10 @@ void loop()
                                    fallback_ip[0], fallback_ip[1], fallback_ip[2], fallback_ip[3]);
                           DBG_Serial.println(dbg_buf);
                           if (Udp.begin(localPort))
+                          {
                               enet_ready = 1;
+                              meter_web_start();
+                          }
                           else
                               DBG_Serial.println(">Ethernet recovery UDP listen failed; will retry.");
                       }
@@ -1041,6 +1047,7 @@ void loop()
                   }
                 }
         enet_read();
+        meter_web_poll();
         if (rx_count!=0)
           get_remote_cmd();       // scan buffer for command strings
 #ifdef RFPM_METER_FILE_CONFIG
@@ -5401,6 +5408,229 @@ uint8_t Nex_enet_write(uint8_t *tx_buffer)
         return 1;
     }
     return 0;
+}
+#endif
+
+#ifdef ENET
+//____________________________________ HTTP Web Monitor Server (TCP 80) ___________________________
+//
+namespace {
+constexpr size_t METER_WEB_MAX_CLIENTS = 3;
+constexpr size_t METER_WEB_REQ_CAP = 160;
+constexpr size_t METER_WEB_BODY_CAP = 512;
+constexpr unsigned long METER_WEB_SLOT_TIMEOUT_MS = 2000;
+
+struct MeterWebSlot {
+    EthernetClient client;
+    char req_line[METER_WEB_REQ_CAP];
+    size_t req_len = 0;
+    bool got_req_line = false;
+    uint8_t crlf_state = 0;
+    bool sending = false;
+    char hdr_buf[192];
+    size_t hdr_len = 0;
+    size_t hdr_sent = 0;
+    char body_buf[METER_WEB_BODY_CAP];
+    const char *body_ptr = nullptr;
+    size_t body_len = 0;
+    size_t body_sent = 0;
+    unsigned long last_activity_ms = 0;
+
+    void reset(void) {
+        if (client) {
+            client.stop();
+        }
+        req_len = 0;
+        got_req_line = false;
+        crlf_state = 0;
+        sending = false;
+        hdr_len = 0;
+        hdr_sent = 0;
+        body_ptr = nullptr;
+        body_len = 0;
+        body_sent = 0;
+        last_activity_ms = 0;
+    }
+};
+
+MeterWebSlot meter_web_slots[METER_WEB_MAX_CLIENTS];
+
+size_t meter_web_cb_status_json(char *buf, size_t cap) {
+    const unsigned long secs = millis() / 1000UL;
+    const unsigned long days = secs / 86400UL;
+    const unsigned long hrs = (secs % 86400UL) / 3600UL;
+    const unsigned long mins = (secs % 3600UL) / 60UL;
+    const unsigned long rem_s = secs % 60UL;
+    char up[24];
+    snprintf(up, sizeof(up), "%lud %02lu:%02lu:%02lu", days, hrs, mins, rem_s);
+
+    const IPAddress ip = Ethernet.localIP();
+    char ip_str[20];
+    snprintf(ip_str, sizeof(ip_str), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+
+    const uint8_t idx = (CouplerSetNum < NUM_SETS) ? CouplerSetNum : 0;
+    const char *band_name = Band_Cal_Table[idx].BandName;
+    const float hv_val = hv_read() * hv_cal_factor;
+    const float v14_val = v14_read() * v14_cal_factor;
+    const float curr_val = (curr_read() - curr_zero_offset) * curr_cal_factor;
+    const float temp_val = temp_read() * temp_cal_factor;
+
+    const int n = snprintf(
+        buf, cap,
+        "{\"id\":%u,\"band\":\"%s\",\"ptt\":%s,\"interlock\":%s,"
+        "\"fwdW\":%.1f,\"refW\":%.1f,\"fwdDbm\":%.2f,\"refDbm\":%.2f,\"swr\":%.2f,"
+        "\"hv\":%.1f,\"v14\":%.1f,\"curr\":%.1f,\"temp\":%.1f,"
+        "\"decIn\":%u,\"portA\":%u,\"portB\":%u,\"portC\":%u,"
+        "\"udpCaller\":%s,\"ip\":\"%s\",\"uptime\":\"%s\"}",
+        (unsigned)METERID, band_name,
+        (PTT_IN_state == TX) ? "true" : "false",
+        (!meter_output_allowed()) ? "true" : "false",
+        (double)FwdPwr, (double)RefPwr, (double)Fwd_dBm, (double)Ref_dBm, (double)SWR_Serial_Val,
+        (double)hv_val, (double)v14_val, (double)curr_val, (double)temp_val,
+        (unsigned)Band_Dec_In_Byte, (unsigned)PortA_state, (unsigned)PortB_state, (unsigned)PortC_state,
+        enet_caller_known ? "true" : "false", ip_str, up);
+    if (n <= 0) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return (size_t)n >= cap ? cap - 1 : (size_t)n;
+}
+
+const MeterWebServer::Callbacks kMeterWebCallbacks = {
+    meter_web_cb_status_json,
+};
+
+void meter_web_prepare_response(MeterWebSlot &slot) {
+    slot.req_line[slot.req_len] = '\0';
+    const MeterWebServer::Response res =
+        MeterWebServer::handle_request_line(slot.req_line, kMeterWebCallbacks, slot.body_buf, sizeof(slot.body_buf));
+    if (res.use_index_html) {
+        slot.body_ptr = METER_INDEX_HTML;
+        slot.body_len = strlen(METER_INDEX_HTML);
+    } else {
+        slot.body_ptr = slot.body_buf;
+        slot.body_len = res.body_len;
+    }
+    const int hlen = snprintf(
+        slot.hdr_buf, sizeof(slot.hdr_buf),
+        "HTTP/1.0 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %u\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n",
+        res.status_code, res.status_text, res.content_type, (unsigned)slot.body_len);
+    slot.hdr_len = (hlen > 0) ? ((size_t)hlen >= sizeof(slot.hdr_buf) ? sizeof(slot.hdr_buf) - 1 : (size_t)hlen) : 0;
+    slot.hdr_sent = 0;
+    slot.body_sent = 0;
+    slot.sending = true;
+}
+}  // namespace
+
+void meter_web_start(void) {
+    if (meter_web_started) {
+        return;
+    }
+    meter_web_server.begin();
+    meter_web_started = true;
+    DBG_Serial.print(">Meter web monitor listening on HTTP port ");
+    DBG_Serial.println(METER_WEB_PORT);
+}
+
+void meter_web_poll(void) {
+    if (!meter_web_started) {
+        return;
+    }
+    const unsigned long now = millis();
+
+    EthernetClient incoming = meter_web_server.accept();
+    if (incoming) {
+        bool placed = false;
+        for (size_t i = 0; i < METER_WEB_MAX_CLIENTS; ++i) {
+            if (!meter_web_slots[i].client || !meter_web_slots[i].client.connected()) {
+                meter_web_slots[i].reset();
+                meter_web_slots[i].client = std::move(incoming);
+                meter_web_slots[i].last_activity_ms = now;
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            incoming.stop();
+        }
+    }
+
+    for (size_t i = 0; i < METER_WEB_MAX_CLIENTS; ++i) {
+        MeterWebSlot &slot = meter_web_slots[i];
+        if (!slot.client) {
+            continue;
+        }
+        if (!slot.client.connected() || (now - slot.last_activity_ms) >= METER_WEB_SLOT_TIMEOUT_MS) {
+            slot.reset();
+            continue;
+        }
+
+        if (!slot.sending) {
+            int budget = 256;
+            while (slot.client.available() > 0 && budget-- > 0) {
+                const int ch = slot.client.read();
+                if (ch < 0) {
+                    break;
+                }
+                slot.last_activity_ms = now;
+                if (!slot.got_req_line) {
+                    if (ch == '\r') {
+                        continue;
+                    }
+                    if (ch == '\n') {
+                        slot.got_req_line = true;
+                        slot.crlf_state = 1;
+                    } else if (slot.req_len + 1 < METER_WEB_REQ_CAP) {
+                        slot.req_line[slot.req_len++] = (char)ch;
+                    }
+                } else {
+                    if (ch == '\r') {
+                        continue;
+                    }
+                    if (ch == '\n') {
+                        ++slot.crlf_state;
+                        if (slot.crlf_state >= 2) {
+                            meter_web_prepare_response(slot);
+                            break;
+                        }
+                    } else {
+                        slot.crlf_state = 0;
+                    }
+                }
+            }
+        }
+
+        if (slot.sending) {
+            const int avail = slot.client.availableForWrite();
+            if (avail > 0) {
+                size_t budget = (size_t)avail;
+                if (budget > 1024) budget = 1024;
+                if (slot.hdr_sent < slot.hdr_len) {
+                    size_t n = slot.hdr_len - slot.hdr_sent;
+                    if (n > budget) n = budget;
+                    const size_t w = slot.client.write(slot.hdr_buf + slot.hdr_sent, n);
+                    slot.hdr_sent += w;
+                    budget -= w;
+                    slot.last_activity_ms = now;
+                }
+                if (slot.hdr_sent >= slot.hdr_len && slot.body_sent < slot.body_len && budget > 0) {
+                    size_t n = slot.body_len - slot.body_sent;
+                    if (n > budget) n = budget;
+                    const size_t w = slot.client.write(slot.body_ptr + slot.body_sent, n);
+                    slot.body_sent += w;
+                    slot.last_activity_ms = now;
+                }
+                if (slot.hdr_sent >= slot.hdr_len && slot.body_sent >= slot.body_len) {
+                    slot.client.flush();
+                    slot.reset();
+                }
+            }
+        }
+    }
 }
 #endif
 /* [] END OF FILE */

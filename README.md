@@ -170,3 +170,25 @@ cross-platform Python desktop monitoring and configuration application.
   `QNEthernet`); when using external rotator control, the Desktop App's built-in
   rotator panel can simply be turned off (`rotator_enabled: false` in the
   station profile).
+
+---
+
+## Licenses & Third-Party Attributions
+
+This repository's original source code is licensed under the **MIT License**
+(Copyright (c) 2020 K7MDL2 — see [LICENSE](./LICENSE)).
+
+### Vendored & Linked Libraries
+
+| Library | Author / Upstream | License | Notes |
+| :--- | :--- | :--- | :--- |
+| **QNEthernet** (`v0.37.0`) | Shawn Silverman ([ssilverman/QNEthernet](https://github.com/ssilverman/QNEthernet)) | **AGPL-3.0-or-later** ([LICENSE](./libraries/QNEthernet/LICENSE)) | lwIP-based non-blocking Ethernet stack for Teensy 4.1. Distributed firmware binaries linked with QNEthernet are subject to AGPL-3.0-or-later source-availability terms. |
+| **ADS1115_WE** (`v1.5.5`) | Wolfgang Ewald ([wollewald/ADS1115_WE](https://github.com/wollewald/ADS1115_WE)) | **MIT** ([LICENSE](./libraries/ADS1115_WE/LICENSE)) | 16-bit I2C ADC driver for RF forward/reflected power and temperature. |
+| **WDT_T4** (`v0.1`) | Antonio Brewer / tonton81 ([tonton81/WDT_T4](https://github.com/tonton81/WDT_T4)) | **MIT** ([LICENSE](./libraries/WDT_T4/LICENSE)) | Teensy 4.x hardware watchdog timer library. |
+| **ITEADLIB_Arduino_Nextion** (patched) | ITEAD Studio ([itead/ITEADLIB_Arduino_Nextion](https://github.com/itead/ITEADLIB_Arduino_Nextion)) | **MIT** ([license.md](./libraries/ITEADLIB_Arduino_Nextion_patched/license.md)) / **GPL-2.0-or-later** (per source file headers) | Patched Nextion HMI display driver. |
+| **Teensyduino Core & Standard Libraries** | PJRC (`EEPROM`, `LittleFS`, `Wire`, `SPI`, `SD`, `SdFat`, `SoftwareSerial`) | MIT / BSD / GPL (per Teensyduino distribution) | Provided by the `teensy:avr` board package. |
+
+### UI & Protocol References
+
+- **PyroRotator** (PJ4 / PyroLabs, [Pyrodrifter/PyroRotator](https://github.com/Pyrodrifter/PyroRotator)): Visual layout and `/api/status` monitor/kiosk inspiration for the Teensy rotator and wattmeter web monitor UIs (the Teensy `QNEthernet` HTTP server and front-end HTML/SVG/JS were implemented from scratch).
+- **Hamlib `rotctld`** ([hamlib.github.io](https://hamlib.github.io/)), **Yaesu GS232A/B**, **EasyComm II**, **N1MM+ OTRSP**, and **WSJT-X**: Interoperability protocol specifications referenced for control and telemetry compatibility; no third-party protocol source code is copied.

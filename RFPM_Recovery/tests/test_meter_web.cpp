@@ -1,0 +1,36 @@
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "MeterWebServer.h"
+
+namespace {
+size_t cb_status(char *buf, size_t cap) {
+    return (size_t)snprintf(buf, cap, "{\"id\":101,\"band\":\"6M\",\"fwdW\":12.5,\"swr\":1.2}");
+}
+const MeterWebServer::Callbacks kCb = {cb_status};
+}  // namespace
+
+int main(void) {
+    char body[256];
+
+    auto r = MeterWebServer::handle_request_line("GET / HTTP/1.1", kCb, body, sizeof(body));
+    assert(r.status_code == 200 && r.use_index_html);
+
+    r = MeterWebServer::handle_request_line("GET /?compact=1 HTTP/1.1", kCb, body, sizeof(body));
+    assert(r.status_code == 200 && r.use_index_html);
+
+    r = MeterWebServer::handle_request_line("GET /api/status HTTP/1.1", kCb, body, sizeof(body));
+    assert(r.status_code == 200 && !r.use_index_html);
+    assert(strcmp(r.content_type, "application/json") == 0);
+    assert(strstr(body, "\"band\":\"6M\"") != nullptr);
+
+    r = MeterWebServer::handle_request_line("GET /unknown HTTP/1.1", kCb, body, sizeof(body));
+    assert(r.status_code == 404);
+
+    r = MeterWebServer::handle_request_line("POST /api/status HTTP/1.1", kCb, body, sizeof(body));
+    assert(r.status_code == 405);
+
+    printf("test_meter_web: all assertions passed\n");
+    return 0;
+}

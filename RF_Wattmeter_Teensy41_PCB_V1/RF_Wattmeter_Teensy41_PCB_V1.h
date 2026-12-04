@@ -48,6 +48,8 @@
 #ifdef ENET
     #include <QNEthernet.h>
     using namespace qindesign::network;
+    #include "MeterWebUi.h"
+    #include "MeterWebServer.h"
     
     // Enter a MAC address and IP address for your controller below. MAC not required for Teensy cause we are using TeensyMAC function.
     // The IP address will be dependent on your local network:  don't need this since we can automatically figure ou tthe mac
@@ -92,6 +94,11 @@
     #ifdef Nex_UDP
       EthernetUDP Udp_Nex;
     #endif
+
+    // HTTP status monitor web server (TCP port 80)
+    #define METER_WEB_PORT 80
+    EthernetServer meter_web_server(METER_WEB_PORT);
+    bool meter_web_started = false;
 #endif
 
 #define PWR_MSG_TX_DELAY    0u
