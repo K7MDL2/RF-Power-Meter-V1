@@ -941,6 +941,21 @@ class ConnectionOwnershipTests(unittest.TestCase):
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_linux_rpi_and_windows_usb_serial_port_filter(self):
+        ns = {}
+        load_functions(Calibration190Tests.app_path, {"is_usb_serial_port"}, ns)
+        is_usb = ns["is_usb_serial_port"]
+        # Linux / Raspberry Pi OS Teensy CDC, USB-serial adapters, and by-id symlinks
+        self.assertTrue(is_usb(("/dev/ttyACM0", "USB Serial", "USB VID:PID=16C0:048C")))
+        self.assertTrue(is_usb(("/dev/ttyUSB0", "FT232R USB UART", "USB VID:PID=0403:6001")))
+        self.assertTrue(is_usb(("/dev/serial/by-id/usb-Teensyduino_USB_Serial-if00", "", "")))
+        # Reject Raspberry Pi built-in UARTs and non-USB /dev/ttyS* ports
+        self.assertFalse(is_usb(("/dev/ttyAMA0", "ttyAMA0", "fe201000.serial")))
+        self.assertFalse(is_usb(("/dev/ttyS0", "ttyS0", "pnp0501")))
+        # Windows USB vs motherboard COM ports
+        self.assertTrue(is_usb(("COM36", "USB Serial Device (COM36)", "USB VID:PID=16C0:048C")))
+        self.assertFalse(is_usb(("COM1", "Communications Port (COM1)", "ACPI\\PNP0501")))
+
     def test_instance_defaults_and_sensor_controls(self):
         import station_profiles
         path = Calibration190Tests.app_path
@@ -1032,7 +1047,7 @@ class WindowPositionTests(unittest.TestCase):
             "save_window_position": window_position.save_window_position,
         }
         load_functions(Calibration190Tests.app_path,
-                       ("enable_window_drag", "configure_editor_position"), self.namespace)
+                       ("enable_window_drag", "configure_editor_position", "is_usb_serial_port"), self.namespace)
 
     def test_round_trip_and_virtual_desktop_bounds(self):
         root = mock.Mock()

@@ -289,7 +289,7 @@ def open_profile_manager(parent, app_dir, active_profile_path, active_profile, o
 
     rows = (
         ("Profile / Rig Name:", "profile_name", 22),
-        ("Port (UDP or COMx):", "port", 14),
+        ("Port (UDP/COM/tty):", "port", 16),
         ("Meter ID (100-119):", "meter_id", 8),
         ("Meter IP:", "meter_ip", 16),
         ("Meter UDP Port:", "meter_port", 8),

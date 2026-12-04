@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 # pyRFPowerMeter.py
 
 from threading import Thread, Timer
@@ -591,12 +592,36 @@ def isfloat(x):
 def open_udp_socket(port=0):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
+        if port:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if os.name != "nt" and hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
         sock.bind(("", port))
         sock.settimeout(0.2)
     except OSError:
         sock.close()
         raise
     return sock
+
+
+def is_usb_serial_port(port_info):
+    """Cross-platform filter for USB serial ports on Windows, Linux, Raspberry Pi OS, and macOS.
+
+    Accepts pyserial ListPortInfo objects or (device, desc, hwid) tuples.
+    Excludes non-USB Linux platform UARTs such as /dev/ttyS* and /dev/ttyAMA*.
+    """
+    device = str(port_info[0])
+    desc = str(port_info[1]) if len(port_info) > 1 and port_info[1] is not None else ""
+    hwid = str(port_info[2]) if len(port_info) > 2 and port_info[2] is not None else ""
+    if device.startswith(("/dev/ttyACM", "/dev/ttyUSB", "/dev/cu.usb", "/dev/tty.usb", "/dev/serial/by-id/")):
+        return True
+    if device.startswith("/dev/"):
+        hwid_upper = hwid.upper()
+        return "USB" in hwid_upper or "VID:PID" in hwid_upper
+    return "USB" in desc.upper() or "USB" in hwid.upper()
 
 
 class UDP_Rotor(Thread):
@@ -3870,36 +3895,22 @@ if __name__ == '__main__':
     def validate_provided_port_name(port_name):
         #  List available ports for info
         print("Scanning for USB serial device matching cmd line provided port name {} (if any)\n" .format(port_name))    
-        initial_serial_devices = set()
-        #result = {"state":"stable","port_id":[]}
-        try:    
+        try:
             ports = cports.comports()
-            print("Listing all serial devices found, looking for a USB port\n")  #print all ports, we only want a USB one though
+            print("Listing all serial devices found, looking for a USB port\n")
             for port in ports:
-                port_to_use = str(port[0])   #  get 1st substring before space delim                                
-                print("Port found: " + str(port))  #print all ports, we only want a USB one though
+                port_to_use = str(port[0])
+                print("Port found: " + str(port))
                 if port_name == port_to_use:
-                    # check 'USB' string in device description for Windows
-                    # check /dev/tty prefix for Linux
-                    # ToDo - Do test if Linux port is actually a USB or not
-                    if port_to_use[:8] != "/dev/tty":   # Windows ports, filter for USB ports
-                        if "USB" in port[1]:
-                            if port_to_use not in initial_serial_devices:
-                                initial_serial_devices.add(port_to_use)  # add to list of USB devices
-                                print("Found a USB Port Match: " + str(port))
-                                return 1
-                        else:
-                            print("Error: {} is not a USB Port" .format(port))
-                    elif (port_to_use[:8] == "/dev/tty"):   # Linux ports - ToDo filter for USB devices if possible
-                        if port_to_use not in initial_serial_devices:
-                            initial_serial_devices.add(port_to_use)  # add to list of USB devices
-                            print("Found a LINUX Port Match: " + str(port))
-                            return 1  
-                        else:
-                            print("Not a Valid Port: " + str(port))                       
-            else:
-                print("\r\nCommand line supplied COM Port is not a valid USB serial port (format \'COMX\' or \'/dev/ttyXX\') - See list below\n")
-                return 0
+                    if is_usb_serial_port(port):
+                        print("Found a USB Port Match: " + str(port))
+                        return 1
+                    print("Error: {} is not a USB Port" .format(port))
+            if port_name.startswith("/dev/serial/by-id/") and os.path.exists(port_name):
+                print("Found a Linux serial-by-id Port Match: " + port_name)
+                return 1
+            print("\r\nCommand line supplied COM Port is not a valid USB serial port (format 'COMX', '/dev/ttyACMX', or '/dev/ttyUSBX') - See list below\n")
+            return 0
         except Exception as e:
             print("Error getting serial ports list: " + str(e))
             return 0
@@ -4040,9 +4051,9 @@ if __name__ == '__main__':
         i = 0
         ports.append("UDP") 
         i = 1
-        for n, (port, desc, hwid) in enumerate(sorted(cports.comports()), 1):
-            port_to_use = str(port)
-            if (port_to_use[:8] != "/dev/tty" and ("USB" or "UDP") in desc) or port_to_use[:8] == "/dev/tty":   #  Only expecting USB serial ports for our CPU Target
+        for n, port_info in enumerate(sorted(cports.comports()), 1):
+            port, desc, hwid = port_info[0], port_info[1], port_info[2]
+            if is_usb_serial_port(port_info):
                 i += n
                 if i > 1000: print(hwid)    # just gets rid of unused var error, does nothing for us here.
                 ports.append(port)
@@ -4100,9 +4111,9 @@ if __name__ == '__main__':
         ports.append("UDP") 
         sys.stderr.write('--- {:2}: {:20} {!r}\n'.format(1, "UDP", "Use UDP over Ethernet"))
         i = 1
-        for n, (port, desc, hwid) in enumerate(sorted(cports.comports()), 1):
-            port_to_use = str(port)
-            if (port_to_use[:8] != "/dev/tty" and ("USB" or "UDP") in desc) or port_to_use[:8] == "/dev/tty":   #  Only expecting USB serial ports for our Arduino
+        for n, port_info in enumerate(sorted(cports.comports()), 1):
+            port, desc, hwid = port_info[0], port_info[1], port_info[2]
+            if is_usb_serial_port(port_info):
                     i += n
                     if i > 1000: print(hwid)    # just gets rid of unused var error, does nothing for us here.
                     ports.append(port)           
