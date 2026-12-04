@@ -10,8 +10,8 @@ K7MDL
  */
 
 #include <Arduino.h>
-#include <NativeEthernet.h>
-#include <NativeEthernetUdp.h>
+#include <QNEthernet.h>
+using namespace qindesign::network;
 #include <EEPROM.h>
 #include "RotorSpeedControl.h"
 // 

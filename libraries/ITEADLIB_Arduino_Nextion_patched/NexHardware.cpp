@@ -14,8 +14,6 @@
  */
 #include "NexHardware.h"
 #include "RF_Wattmeter_Nextion.h"
-#include <NativeEthernet.h>
-#include <NativeEthernetUdp.h>
 
 #define NEX_RET_CMD_FINISHED            (0x01)
 #define NEX_RET_EVENT_LAUNCHED          (0x88)

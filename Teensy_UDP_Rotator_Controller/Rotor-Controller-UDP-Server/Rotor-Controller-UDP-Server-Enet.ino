@@ -376,11 +376,12 @@ void enet_start(void)
   teensyMAC(enet_device_mac);
   snprintf(dbg_buf, sizeof(dbg_buf), "RTR1-MAC = %02X:%02X:%02X:%02X:%02X:%02X", enet_device_mac[0], enet_device_mac[1], enet_device_mac[2], enet_device_mac[3], enet_device_mac[4], enet_device_mac[5]);
   Serial.println(dbg_buf);
-  // Non-blocking: a zero timeout skips Ethernet.begin()'s wait loop. The FNET stack and
-  // link watcher are initialized, then DHCP runs in the background (FNET poll timer)
-  // whenever the link is up. The main loop polls localIP() to finish bring-up, so rotor
-  // control and stall detection are never delayed by networking.
-  Ethernet.begin(enet_device_mac, 0, 1000);
+  // Non-blocking: QNEthernet::Ethernet.begin() initializes lwIP and starts DHCP
+  // asynchronously without waiting for link or an IP lease. The main loop calls
+  // Ethernet.loop() and polls localIP() to finish bring-up, so rotor control and
+  // stall detection are never delayed by networking.
+  Ethernet.setMACAddress(enet_device_mac);
+  Ethernet.begin();
   enet_stack_started = 1;
 }
 /*  Mod required for NativeEthernet.cpp file in Ethernet.begin class.  
@@ -487,7 +488,7 @@ void generic_UDP_Read(void)
     Serial.print(", port ");
     Serial.println(Udp.remotePort());
       // read the packet into packetBufffer
-    Udp.read(packetBuffer, UDP_TX_PACKET_MAX_SIZE);
+    Udp.read(packetBuffer, sizeof(packetBuffer));
     Serial.println("RTR1-Contents:");
     Serial.println(packetBuffer);
   }    

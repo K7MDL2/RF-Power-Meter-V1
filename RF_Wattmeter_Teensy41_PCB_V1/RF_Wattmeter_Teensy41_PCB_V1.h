@@ -46,8 +46,8 @@
 #define DBG_Serial SerialUSB1  // place to send debug messages to
 //#define CIV_Serial SerialUSB2 // for Icom CI-V decoding
 #ifdef ENET
-    #include <NativeEthernet.h>
-    #include <NativeEthernetUdp.h>
+    #include <QNEthernet.h>
+    using namespace qindesign::network;
     
     // Enter a MAC address and IP address for your controller below. MAC not required for Teensy cause we are using TeensyMAC function.
     // The IP address will be dependent on your local network:  don't need this since we can automatically figure ou tthe mac
@@ -79,7 +79,7 @@
     unsigned int localPort_Nex = 7945;     // local port to LISTEN for the remote display/Desktop app
     
     // buffers for receiving and sending data
-    char packetBuffer[UDP_TX_PACKET_MAX_SIZE];  // buffer to hold incoming packet,
+    char packetBuffer[512];  // buffer to hold incoming packet,
     char ReplyBuffer[] = "Random Reply";        // a string to send back
 
    IPAddress enet_caller_ip;

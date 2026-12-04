@@ -129,9 +129,9 @@ cross-platform Python desktop monitoring and configuration application.
 - `RFPM_Recovery/` — In-repository Arduino library for LittleFS configuration
   storage, validation, recovery status, and flash guard linker script.
 - `libraries/` & `build_firmware.ps1` — Vendored pinned copies of all non-core
-  Arduino libraries (`ADS1115_WE`, `WDT_T4`, `ITEADLIB_Arduino_Nextion_patched`)
-  and a reproducible offline build script that does not depend on external
-  `Documents\Arduino\libraries`.
+  Arduino libraries (`ADS1115_WE`, `QNEthernet`, `WDT_T4`,
+  `ITEADLIB_Arduino_Nextion_patched`) and a reproducible offline build script
+  that does not depend on external `Documents\Arduino\libraries`.
 - `Desktop_App/` — Unified Python Tkinter desktop application, station
   profiles, multi-meter panels, and CLI backup/migration/recovery utilities.
 - `Nextion Files/` — 2.4" and 3.5" Nextion touchscreen `.HMI` files.

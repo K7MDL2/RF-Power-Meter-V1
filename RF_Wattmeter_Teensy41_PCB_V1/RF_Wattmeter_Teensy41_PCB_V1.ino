@@ -996,6 +996,8 @@ void loop()
 #endif
     if (meter_enet_enabled())   // only process enet if enabled (or recovery mode requires it).
     {
+        if (enet_stack_started)
+            Ethernet.loop();
         if (!enet_ready)
             if ((millis() - enet_poll_time) > 1000)
                 {
@@ -1023,7 +1025,9 @@ void loop()
                       {
                           enet_recovery_static_tried = true;
                           IPAddress fallback_ip(DEF_NET_IP_ADR1, DEF_NET_IP_ADR2, DEF_SUBNET_IP_ADR1, DEF_MY_IP_ADR0);
-                          Ethernet.begin(meter_snapshot_mac, fallback_ip);
+                          IPAddress fallback_mask(255, 255, 255, 0);
+                          IPAddress fallback_gw(DEF_NET_IP_ADR1, DEF_NET_IP_ADR2, DEF_SUBNET_IP_ADR1, 1);
+                          Ethernet.begin(fallback_ip, fallback_mask, fallback_gw);
                           char dbg_buf[64];
                           snprintf(dbg_buf, sizeof(dbg_buf), ">Ethernet recovery fallback address = %u.%u.%u.%u",
                                    fallback_ip[0], fallback_ip[1], fallback_ip[2], fallback_ip[3]);
@@ -5025,11 +5029,12 @@ void enet_start(void)
     memcpy(meter_snapshot_mac, mac, sizeof(meter_snapshot_mac));
     snprintf(dbg_buf, sizeof(dbg_buf), ">MAC = %02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     DBG_Serial.println(dbg_buf);
-    // Non-blocking: a zero timeout skips Ethernet.begin()'s wait loop. The FNET stack and
-    // link watcher are initialized, then DHCP runs in the background (FNET poll timer)
-    // whenever the link is up. The main loop polls localIP() to finish bring-up, so local
-    // GPIO control (PTT, band decoding) is never delayed by networking.
-    Ethernet.begin(mac, 0, 1000);
+    // Non-blocking: QNEthernet::Ethernet.begin() initializes lwIP and starts DHCP
+    // asynchronously without waiting for link or an IP lease. The main loop calls
+    // Ethernet.loop() and polls localIP() to finish bring-up, so local GPIO control
+    // (PTT, band decoding) is never delayed by networking.
+    Ethernet.setMACAddress(mac);
+    Ethernet.begin();
     enet_stack_started = 1;
 #ifdef RFPM_METER_FILE_CONFIG
     enet_start_time = millis();
@@ -5374,7 +5379,7 @@ unsigned int Nex_Redirect_from_UDP(char * rx_string, uint8_t len)
     Serial.println(Udp.remotePort());
     
     // read the packet into packetBufffer
-    Udp_Nex.read(packetBuffer, UDP_TX_PACKET_MAX_SIZE);
+    Udp_Nex.read(packetBuffer, sizeof(packetBuffer));
     //Serial.println("Contents:");
     Serial.println(packetBuffer);
     return 1;

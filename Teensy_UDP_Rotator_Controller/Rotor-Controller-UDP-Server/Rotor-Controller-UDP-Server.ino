@@ -18,8 +18,6 @@ K7MDL
 // Jan 1, 2021
 
 #include <Arduino.h>
-#include <NativeEthernet.h>
-#include <NativeEthernetUdp.h>
 #include "Rotor-Controller-UDP-Server.h"
 #include <avr/wdt.h>
 #if defined(RFPM_ROTATOR_FILE_CONFIG) && defined(RFPM_ROTATOR_RECOVERY_INTERLOCK)
@@ -315,6 +313,8 @@ void loop()
     static unsigned long rotor_state_time;
   
     timer = millis() + 10000UL;                                 // length of time we will reset WDT
+    if (enet_stack_started)
+        Ethernet.loop();
     
     if (!enet_ready){
         if ((millis() - enet_poll_time) > 1000)
