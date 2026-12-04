@@ -1,0 +1,76 @@
+METER DECODER PATTERN RECORD - PRE-FLASH
+Captured: 2026-12-02T00:13:09.269202-08:00
+Device: Teensy USB serial 8773560; meter ID 101; COM38 main, COM37 debug
+Band names and indexes come from the earlier calibration dump. Index 19 is named 5cm in that dump; desktop editor calls it 6cm.
+Each band was selected with commands 230-250; debug selection was checked and each 172 response read twice.
+Patterns are live RAM values. Global mode/polarity fields in 172 are EEPROM reads.
+This is not a complete EEPROM backup; factors, maxima, exact calibration floats and other settings are omitted.
+STATUS: IN PROGRESS; complete only if the final SUCCESS line is present.
+Columns: index, band name, followed by raw 172 response: meter ID, type, OTRSP disable, input mode, A mode, B mode, C mode, input pattern, A pattern, B pattern, C pattern, PTT input polarity, PTT output polarity, CW polarity, A PTT mode, B PTT mode, C PTT mode
+DEBUG selection=0
+DEBUG saved_selection=0
+BAND,0,HF,101,172,255,2,2,2,2,63,255,255,255,1,0,255,0,0,0
+DEBUG selection=1
+DEBUG saved_selection=1
+BAND,1,160M,101,172,255,2,2,2,2,30,255,255,255,1,0,255,0,0,0
+DEBUG selection=2
+DEBUG saved_selection=2
+BAND,2,80M,101,172,255,2,2,2,2,29,255,255,255,1,0,255,0,0,0
+DEBUG selection=3
+DEBUG saved_selection=3
+BAND,3,60M,101,172,255,2,2,2,2,31,255,255,255,1,0,255,0,0,0
+DEBUG selection=4
+DEBUG saved_selection=4
+BAND,4,40M,101,172,255,2,2,2,2,28,255,255,255,1,0,255,0,0,0
+DEBUG selection=5
+DEBUG saved_selection=5
+BAND,5,30M,101,172,255,2,2,2,2,27,255,255,255,1,0,255,0,0,0
+DEBUG selection=6
+DEBUG saved_selection=6
+BAND,6,20M,101,172,255,2,2,2,2,26,255,255,255,1,0,255,0,0,0
+DEBUG selection=7
+DEBUG saved_selection=7
+BAND,7,17M,101,172,255,2,2,2,2,25,255,255,255,1,0,255,0,0,0
+DEBUG selection=8
+DEBUG saved_selection=8
+BAND,8,15M,101,172,255,2,2,2,2,24,255,255,255,1,0,255,0,0,0
+DEBUG selection=9
+DEBUG saved_selection=9
+BAND,9,12M,101,172,255,2,2,2,2,23,255,255,255,1,0,255,0,0,0
+DEBUG selection=10
+DEBUG saved_selection=10
+BAND,10,10M,101,172,255,2,2,2,2,22,255,255,255,1,0,255,0,0,0
+DEBUG selection=11
+DEBUG saved_selection=11
+BAND,11,6M,101,172,255,2,2,2,2,21,255,255,255,1,0,255,0,0,0
+DEBUG selection=12
+DEBUG saved_selection=12
+BAND,12,2M,101,172,255,2,2,2,2,61,254,255,255,1,0,255,0,0,0
+DEBUG selection=13
+DEBUG saved_selection=13
+BAND,13,1.25M,101,172,255,2,2,2,2,60,255,255,255,1,0,255,0,0,0
+DEBUG selection=14
+DEBUG saved_selection=14
+BAND,14,70cm,101,172,255,2,2,2,2,59,255,255,255,1,0,255,0,0,0
+DEBUG selection=15
+DEBUG saved_selection=15
+BAND,15,33cm,101,172,255,2,2,2,2,58,255,255,255,1,0,255,0,0,0
+DEBUG selection=16
+DEBUG saved_selection=16
+BAND,16,23cm,101,172,255,2,2,2,2,57,255,255,255,1,0,255,0,0,0
+DEBUG selection=17
+DEBUG saved_selection=17
+BAND,17,13cm,101,172,255,2,2,2,2,56,255,255,255,1,0,255,0,0,0
+DEBUG selection=18
+DEBUG saved_selection=18
+BAND,18,9cm,101,172,255,2,2,2,2,55,255,255,255,1,0,255,0,0,0
+DEBUG selection=19
+DEBUG saved_selection=19
+BAND,19,5cm,101,172,255,2,2,2,2,54,255,255,255,1,0,255,0,0,0
+DEBUG selection=20
+DEBUG saved_selection=20
+BAND,20,3cm,101,172,255,2,2,2,2,53,255,255,255,1,0,255,0,0,0
+DEBUG selection=11
+DEBUG saved_selection=11
+RESTORE: 6M selected and EEPROM state debug-confirmed
+SUCCESS: 21 bands captured; 6M restored; two matching responses per band.

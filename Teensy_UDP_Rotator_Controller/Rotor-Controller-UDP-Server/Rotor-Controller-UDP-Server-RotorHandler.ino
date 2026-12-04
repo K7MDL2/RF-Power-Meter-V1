@@ -207,11 +207,19 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                   
                         // Now do the commands     
                         // add code to limit variables received to allowed range
+                        if (!rotor_motion_allowed() && cmd1 != 242) {
+                            snprintf((char *)tx_buffer, sizeof(tx_buffer),
+                                     "RTR1-ERROR - Recovery interlock active");
+                            Serial.println((char *)tx_buffer);
+                            send_status();
+                            return;
+                        }
                         if (cmd1 == 240) {   // Move rotor CCW
                             Serial.print("RTR1-Cmd1=");
                             Serial.print(cmd1);
                             MoveRotor = CCW; // valid options are CW, CCW or STOP
                             MovetoPreset = OFF;
+                            RotorHasDestination = true;
                             RotorTargetAZ = cmd2;
                             allOff();  
                             delay(200); 
@@ -228,6 +236,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.print(cmd1);
                             MoveRotor = CCW; // valid options are CW, CCW or STOP
                             MovetoPreset = OFF;
+                            RotorHasDestination = false;
                             RotorTargetAZ = manual_limit_CCW;
                             allOff();  
                             delay(200); 
@@ -244,6 +253,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.print(cmd1);
                             MoveRotor = CW; // valid options are CW, CCW or STOP
                             MovetoPreset = OFF;
+                            RotorHasDestination = true;
                             RotorTargetAZ = cmd2; 
                             allOff();  
                             delay(200);
@@ -260,6 +270,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.print(cmd1);
                             MoveRotor = CW; // valid options are CW, CCW or STOP
                             MovetoPreset = OFF;
+                            RotorHasDestination = false;
                             RotorTargetAZ = manual_limit_CW; 
                             allOff();  
                             delay(200);
@@ -283,6 +294,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.print("RTR1-Cmd1=");
                             Serial.print(cmd1);
                             MovetoPreset = ON; // valid options are CW, CCW or STOP 
+                            RotorHasDestination = true;
                             constrain((uint8_t)cmd2, 0, 9); 
                             RotorTargetAZ = Preset[(uint8_t)cmd2];
                             Serial.print("  Move to Preset #");
@@ -382,8 +394,27 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.print(cmd1);                            
                             Serial.print("  Set Rotor_StopBand = ");
                             Serial.println(cmd2);
-                            if (cmd2 == 'R')
-                                EEPROM.write(0, 'R');   // make it not a 'G'.  'G' means EEPROM has been programmed. Anything else forces an overwite.
+                            if (cmd2 == 'R'
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+                                || strcmp(cmd_str, "R") == 0
+#endif
+                            ) {
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+                                if (!rotor_save_file_config(rotor_factory_image)) return;
+#else
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+                                if (!rotor_eeprom_gate.write([] {
+                                    rotor_eeprom.write(0, 'R');
+                                    return true;
+                                })) {
+                                    rotor_eeprom_write_rejected();
+                                    return;
+                                }
+#else
+                                rotor_eeprom.write(0, 'R');   // make it not a 'G'.  'G' means EEPROM has been programmed. Anything else forces an overwite.
+#endif
+#endif
+                            }
                             delay(5);
                             //resetFunc();  // now reset so it can test for the 'G' at startup
                             reboot();
@@ -570,25 +601,33 @@ void move_CW(void)
         sprintf((char*) tx_buffer, "RTR1-AZ Motion Stopped ");
         send_status();
     }
-    else if ((RotorTargetAZ - RotorAZ_raw < SlowdownDegrees) || ((man_lim_tmp - RotorAZ_raw) < SlowdownDegrees)
-             || last_motion_state == 2)   // sticky: never return to FAST once slowed, so boundary dither cannot chatter the relays
+    else
     {
-        rightSlow();
-        if (last_motion_state != 2)   // announce state changes only; position streams separately
+        if (!rotor_relays_ready()) return;
+        const float remaining_target = (float)RotorTargetAZ - RotorAZ_raw;
+        const float remaining_limit = man_lim_tmp - RotorAZ_raw;
+        const auto speed = rotor_speed.update(
+            RotorAZ_raw, millis(), remaining_target, remaining_limit,
+            RotorHasDestination, (float)SlowdownDegrees);
+        if (speed == RotorSpeedControl::Speed::Slow)
         {
-            last_motion_state = 2;
-            sprintf((char*) tx_buffer, "RTR1-Moving CW SLOW ");
-            send_status();
+            rightSlow();
+            if (last_motion_state != 2)   // announce state changes only; position streams separately
+            {
+                last_motion_state = 2;
+                sprintf((char*) tx_buffer, "RTR1-Moving CW SLOW ");
+                send_status();
+            }
         }
-    }
-    else     
-    {
-        rightFast();
-        if (last_motion_state != 1)
+        else
         {
-            last_motion_state = 1;
-            sprintf((char*) tx_buffer, "RTR1-Moving CW FAST ");
-            send_status();
+            rightFast();
+            if (last_motion_state != 1)
+            {
+                last_motion_state = 1;
+                sprintf((char*) tx_buffer, "RTR1-Moving CW FAST ");
+                send_status();
+            }
         }
     }
 }
@@ -627,25 +666,33 @@ void move_CCW(void)
         sprintf((char*) tx_buffer, "RTR1-AZ Motion Stopped");
         send_status();
     }
-    else if ((RotorAZ_raw - RotorTargetAZ) < SlowdownDegrees || (RotorAZ_raw - man_lim_tmp) < SlowdownDegrees
-             || last_motion_state == 4)   // sticky: never return to FAST once slowed, so boundary dither cannot chatter the relays
+    else
     {
-        leftSlow();        
-        if (last_motion_state != 4)   // announce state changes only; position streams separately
+        if (!rotor_relays_ready()) return;
+        const float remaining_target = RotorAZ_raw - (float)RotorTargetAZ;
+        const float remaining_limit = RotorAZ_raw - man_lim_tmp;
+        const auto speed = rotor_speed.update(
+            RotorAZ_raw, millis(), remaining_target, remaining_limit,
+            RotorHasDestination, (float)SlowdownDegrees);
+        if (speed == RotorSpeedControl::Speed::Slow)
         {
-            last_motion_state = 4;
-            sprintf((char*) tx_buffer, "RTR1-Moving CCW SLOW");
-            send_status();
+            leftSlow();
+            if (last_motion_state != 4)   // announce state changes only; position streams separately
+            {
+                last_motion_state = 4;
+                sprintf((char*) tx_buffer, "RTR1-Moving CCW SLOW");
+                send_status();
+            }
         }
-    }
-    else 
-    {          
-        leftFast();        
-        if (last_motion_state != 3)
+        else
         {
-            last_motion_state = 3;
-            sprintf((char*) tx_buffer, "RTR1-Moving CCW FAST");
-            send_status();
+            leftFast();
+            if (last_motion_state != 3)
+            {
+                last_motion_state = 3;
+                sprintf((char*) tx_buffer, "RTR1-Moving CCW FAST");
+                send_status();
+            }
         }
     }
 }
@@ -654,6 +701,7 @@ void move_CCW(void)
 //
 void rotor_ac_power_on(void)
 {
+  if (!rotor_motion_allowed()) return;
   // Energize the motor transformer before engaging direction relays. Only block for the
   // settle time when the AC was actually off: the move functions re-run every control
   // tick during motion and must not stall the loop (stall detect, UDP STOP) each pass.
@@ -669,7 +717,7 @@ uint8_t rotor_relays_ready(void)
   // Break-before-make deadtime: no motion relay may re-engage within RELAY_SETTLE_MS of
   // an allOff(). Callers skip their relay writes when not ready; the next tick retries,
   // so rapid control-loop decisions cannot chatter the relays.
-  return (millis() - relay_settle_time) >= RELAY_SETTLE_MS;
+  return rotor_motion_allowed() && (millis() - relay_settle_time) >= RELAY_SETTLE_MS;
 }
 //
 //____________________________________ leftFast _________________________________________________
@@ -742,6 +790,7 @@ void allOff(void)
   digitalWrite(RIGHT_FAST_PIN, 1);
   digitalWrite(RIGHT_SLOW_PIN, 1);
   last_motion_state = 0;   // next movement announces its state again
+  rotor_speed.reset();     // reset active ramp phase; keep learned RAM speeds
   relay_settle_time = millis();   // start the break-before-make deadtime
   if(DBG==1) Serial.println("RTR1-All Off");
   digitalWrite(LED, OFF);
@@ -826,11 +875,25 @@ void set_pins(void)
 {
     pinMode(LED, OUTPUT);
     digitalWrite(LED, OFF);
+#if defined(RFPM_ROTATOR_RECOVERY_INTERLOCK) || defined(RFPM_ROTATOR_FILE_CONFIG)
+    // Teensy digitalWrite() on an input changes its pull resistor, not its output latch.
+    digitalWriteFast(ROTOR_AC_POWER_PIN, 0);
+    digitalWriteFast(LEFT_FAST_PIN, 1);
+    digitalWriteFast(LEFT_SLOW_PIN, 1);
+    digitalWriteFast(RIGHT_FAST_PIN, 1);
+    digitalWriteFast(RIGHT_SLOW_PIN, 1);
+    pinMode(ROTOR_AC_POWER_PIN, OUTPUT);
+    pinMode(LEFT_FAST_PIN, OUTPUT);
+    pinMode(LEFT_SLOW_PIN, OUTPUT);
+    pinMode(RIGHT_FAST_PIN, OUTPUT);
+    pinMode(RIGHT_SLOW_PIN, OUTPUT);
+#else
     pinMode(ROTOR_AC_POWER_PIN, INPUT);
     pinMode(LEFT_FAST_PIN, INPUT);
     pinMode(LEFT_SLOW_PIN, INPUT);
     pinMode(RIGHT_FAST_PIN, INPUT);
     pinMode(RIGHT_SLOW_PIN, INPUT);
+#endif
     pinMode(ROTOR_ANALOG_AZ_PIN, INPUT);
     // short LED blink to signal startup; was 3 x 500ms which only slowed boot
     digitalWrite(LED, ON);
@@ -843,18 +906,36 @@ void set_pins(void)
 
 void set_EE_Vars(void)
 {
-    EEPROM.put(2, map_pos_low_Counts); // Store high and low bytes into EEPROM
-    EEPROM.put(4, map_pos_high_Counts); // Store high and low bytes into EEPROM                              
-    EEPROM.put(6, manual_limit_CW); // Store high and low bytes into EEPROM                
-    EEPROM.put(8, manual_limit_CCW); // Store high and low bytes into EEPROM                
-    EEPROM.put(10, RotorAZ_StartPos); // Store high and low bytes into EEPROM                
-    EEPROM.put(12, STALL_DETECT_DISTANCE); // Store byte into EEPROM                                            
-    EEPROM.put(13, STALL_TIMEOUT); // Store high and low bytes into EEPROM                
-    EEPROM.put(15, Rotor_StopBand); // Store byte into EEPROM 
-    EEPROM.put(16, RotorAZ_Offset); // Store high and low bytes into EEPROM 
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+    uint8_t candidate[sizeof rotor_config_image];
+    memcpy(candidate, rotor_config_image, sizeof candidate);
+    rotor_encode_config(candidate);
+    rotor_save_file_config(candidate);
+#else
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+    if (!rotor_eeprom_gate.write([] {
+#endif
+    rotor_eeprom.put(2, map_pos_low_Counts); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(4, map_pos_high_Counts); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(6, manual_limit_CW); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(8, manual_limit_CCW); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(10, RotorAZ_StartPos); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(12, STALL_DETECT_DISTANCE); // Store byte into EEPROM
+    rotor_eeprom.put(13, STALL_TIMEOUT); // Store high and low bytes into EEPROM
+    rotor_eeprom.put(15, Rotor_StopBand); // Store byte into EEPROM
+    rotor_eeprom.put(16, RotorAZ_Offset); // Store high and low bytes into EEPROM
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+        return true;
+    }))
+        rotor_eeprom_write_rejected();
+#endif
+#endif
 }
 void get_EE_Vars(void)
 {
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+    rotor_apply_config(rotor_config_image);
+#else
     EEPROM.get(2, map_pos_low_Counts); // Store high and low bytes into EEPROM
     EEPROM.get(4, map_pos_high_Counts); // Store high and low bytes into EEPROM                
     EEPROM.get(6, manual_limit_CW); // Store high and low bytes into EEPROM                
@@ -864,5 +945,6 @@ void get_EE_Vars(void)
     EEPROM.get(13, STALL_TIMEOUT); // Store high and low bytes into EEPROM                
     EEPROM.get(15, Rotor_StopBand); // Store byte into EEPROM 
     EEPROM.get(16, RotorAZ_Offset); // Store high and low bytes into EEPROM 
+#endif
     
 }

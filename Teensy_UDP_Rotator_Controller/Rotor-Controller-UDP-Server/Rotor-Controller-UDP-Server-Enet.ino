@@ -9,6 +9,49 @@ K7MDL
 
  This code is in the public domain.
  */
+
+#include "RotorSnapshot.h"
+#if defined(RFPM_ROTATOR_UDP_MIGRATION) || defined(RFPM_ROTATOR_UDP_RESTORE)
+#include "RotorMaintenanceReboot.h"
+
+static RotorMaintenanceReboot maintenance_reboot;
+static IPAddress maintenance_peer;
+static uint16_t maintenance_port;
+
+void enet_service_maintenance_reboot() {
+    if (maintenance_reboot.due(millis())) reboot();
+}
+
+bool enet_maintenance_reboot_pending() {
+    return maintenance_reboot.pending();
+}
+
+void enet_schedule_maintenance_reboot(IPAddress peer, uint16_t port,
+                                      const char *request, size_t length) {
+    maintenance_peer = peer;
+    maintenance_port = port;
+    if (!maintenance_reboot.begin(request, length, millis())) {
+        Serial.println("RTR1-ERROR - Invalid maintenance reboot nonce");
+        reboot();
+    }
+}
+#endif
+#ifdef RFPM_ROTATOR_UDP_MIGRATION
+#include "RotorMigration.h"
+#endif
+#ifdef RFPM_ROTATOR_UDP_RESTORE
+#include "RotorFileRestore.h"
+#include "RotorConfigRecovery.h"
+#include "RotorHistory.h"
+#endif
+
+static_assert(sizeof(map_pos_low_Counts) == 2 && sizeof(map_pos_high_Counts) == 2 &&
+              sizeof(manual_limit_CW) == 2 && sizeof(manual_limit_CCW) == 2 &&
+              sizeof(RotorAZ_StartPos) == 2 && sizeof(STALL_DETECT_DISTANCE) == 1 &&
+              sizeof(STALL_TIMEOUT) == 2 && sizeof(Rotor_StopBand) == 1 &&
+              sizeof(RotorAZ_Offset) == 2, "Rotator snapshot EEPROM layout changed");
+
+static uint8_t enet_device_mac[6];
 // 
 //____________________________________ enet_read _________________________________________________
 //
@@ -40,6 +83,230 @@ uint8_t enet_read(void)
           rx_buffer[count] = '\0';
           IPAddress sender_ip = Udp.remoteIP();
           uint16_t sender_port = Udp.remotePort();
+#if defined(RFPM_ROTATOR_UDP_MIGRATION) || defined(RFPM_ROTATOR_UDP_RESTORE)
+          if (strncmp((char *)rx_buffer, "RFPM_MAINT_ACK_V1,", 18) == 0) {
+              if (maintenance_reboot.pending() && sender_ip == maintenance_peer &&
+                  sender_port == maintenance_port &&
+                  maintenance_reboot.acknowledge((char *)rx_buffer, count, millis())) {
+                  char response[48];
+                  const int length = snprintf(response, sizeof response, "%s,ACCEPTED", (char *)rx_buffer);
+                  if (length <= 0 || (size_t)length >= sizeof response ||
+                      !Udp.beginPacket(sender_ip, sender_port) ||
+                      Udp.write((const uint8_t *)response, length) != (size_t)length || !Udp.endPacket())
+                      Serial.println("RTR1-ENET maintenance acknowledgement confirmation failed");
+              }
+              return 0;
+          }
+#endif
+#if defined(RFPM_ROTATOR_RECOVERY_INTERLOCK) || defined(RFPM_ROTATOR_FILE_CONFIG)
+          char recovery_response[128];
+          if (RFPM_RecoveryStatus::response((char *)rx_buffer, count, "rotator-v1",
+                                            enet_device_mac, rotor_recovery_status,
+                                            recovery_response, sizeof(recovery_response)))
+          {
+              const size_t length = strlen(recovery_response);
+              if (!length || !Udp.beginPacket(sender_ip, sender_port) ||
+                  Udp.write((const uint8_t *)recovery_response, length) != length || !Udp.endPacket())
+                  Serial.println("RTR1-ENET recovery status response failed");
+              return 0;
+          }
+#endif
+#if defined(RFPM_ROTATOR_UDP_MIGRATION) || defined(RFPM_ROTATOR_UDP_RESTORE)
+          if (maintenance_reboot.pending()) return 0;
+#endif
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+#ifdef RFPM_ROTATOR_UDP_RESTORE
+          char config_recovery_response[160];
+          bool recovery_reboot = false;
+          if (RotorConfigRecovery::response(
+                  (char *)rx_buffer, count, enet_device_mac, rotor_config_ready,
+                  rotor_recovery_status,
+                  [](bool keep_new) {
+                      lfs_t *filesystem = rotor_config_storage.filesystem();
+                      if (!filesystem) return RotorConfigRecovery::Outcome::Unknown;
+                      RotorConfigStore store(*filesystem, 2);
+                      if (!store.resolve_interrupted(keep_new, rotor_config_valid))
+                          return RotorConfigRecovery::Outcome::Unknown;
+                      return RotorConfigRecovery::Outcome::Resolved;
+                  },
+                  [](size_t version) {
+                      lfs_t *filesystem = rotor_config_storage.filesystem();
+                      if (!filesystem) return RotorConfigRecovery::Outcome::Unknown;
+                      RotorConfigStore store(*filesystem, 2);
+                      if (!store.recover_invalid_active(version, rotor_config_valid))
+                          return RotorConfigRecovery::Outcome::RecoveryRequired;
+                      return RotorConfigRecovery::Outcome::Recovered;
+                  },
+                  config_recovery_response, sizeof config_recovery_response, recovery_reboot))
+          {
+              const size_t length = strlen(config_recovery_response);
+              bool sent = false;
+              if (length && Udp.beginPacket(sender_ip, sender_port)) {
+                  const size_t written = Udp.write((const uint8_t *)config_recovery_response, length);
+                  sent = Udp.endPacket() && written == length;
+              }
+              if (!sent) Serial.println("RTR1-ENET config recovery response failed");
+              if (recovery_reboot)
+                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count);
+              return 0;
+          }
+          char history_response[160];
+          if (RotorHistory::response(
+                  (char *)rx_buffer, count, enet_device_mac,
+                  rotor_config_ready && rotor_recovery_status == RFPM_RecoveryStatus::State::Ready,
+                  [](size_t version, uint8_t *image, size_t size) {
+                      lfs_t *filesystem = rotor_config_storage.filesystem();
+                      if (!filesystem || size != sizeof rotor_config_image) return false;
+                      RotorConfigStore store(*filesystem, 2);
+                      return store.load_version(version, image, rotor_config_valid) ==
+                             RotorConfigStore::Status::Ready;
+                  }, history_response, sizeof history_response))
+          {
+              const size_t length = strlen(history_response);
+              bool sent = false;
+              if (length && Udp.beginPacket(sender_ip, sender_port)) {
+                  const size_t written = Udp.write((const uint8_t *)history_response, length);
+                  sent = Udp.endPacket() && written == length;
+              }
+              if (!sent) Serial.println("RTR1-ENET history response failed");
+              return 0;
+          }
+          char restore_response[128];
+          bool restore_reboot = false;
+          if (RotorFileRestore::response(
+                  (char *)rx_buffer, count, enet_device_mac, rotor_config_ready,
+                  rotor_recovery_status, rotor_config_image, rotor_config_valid,
+                  []() {
+                      MoveRotor = STOP;
+                      MovetoPreset = OFF;
+                      RotorTargetAZ = 0;
+                      allOff();
+                  },
+                  [](const uint8_t *expected, const uint8_t *candidate, size_t size) {
+                      lfs_t *filesystem = rotor_config_storage.filesystem();
+                      if (!filesystem || size != sizeof rotor_config_image)
+                          return RotorFileRestore::Outcome::Unknown;
+                      RotorConfigStore store(*filesystem, 2);
+                      uint8_t verified[sizeof rotor_config_image];
+                      if (store.load_active(verified, rotor_config_valid) != RotorConfigStore::Status::Ready ||
+                          memcmp(verified, expected, sizeof verified) != 0)
+                          return RotorFileRestore::Outcome::Unknown;
+                      if (memcmp(verified, candidate, sizeof verified) == 0)
+                          return RotorFileRestore::Outcome::Unchanged;
+                      if (!store.stage(candidate, RFPM_CRC32::compute(candidate, size), rotor_config_valid) ||
+                          !store.commit(rotor_config_valid) ||
+                          store.load_active(verified, rotor_config_valid) != RotorConfigStore::Status::Ready ||
+                          memcmp(verified, candidate, sizeof verified) != 0)
+                          return RotorFileRestore::Outcome::Unknown;
+                      return RotorFileRestore::Outcome::Restored;
+                  }, restore_response, sizeof restore_response, restore_reboot))
+          {
+              const size_t length = strlen(restore_response);
+              bool sent = false;
+              if (length && Udp.beginPacket(sender_ip, sender_port)) {
+                  const size_t written = Udp.write((const uint8_t *)restore_response, length);
+                  sent = Udp.endPacket() && written == length;
+              }
+              if (!sent) Serial.println("RTR1-ENET file restore response failed");
+              if (restore_reboot)
+                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count);
+              return 0;
+          }
+#endif
+#ifdef RFPM_ROTATOR_UDP_MIGRATION
+          char migration_response[128];
+          bool migration_reboot = false;
+          if (RotorMigration::response(
+                  (char *)rx_buffer, count, enet_device_mac, rotor_config_ready,
+                  rotor_recovery_status,
+                  []() {
+                      MoveRotor = STOP;
+                      MovetoPreset = OFF;
+                      RotorTargetAZ = 0;
+                      allOff();
+                  },
+                  [](const uint8_t *expected, size_t size) {
+                      const auto result = RFPM_ConfigMigration::import_legacy<18>(
+                          rotor_config_storage, EEPROM, 2, true, rotor_config_valid,
+                          [expected, size](const uint8_t *image, size_t length) {
+                              return length == size && memcmp(image, expected, size) == 0;
+                          });
+                      using Result = RFPM_ConfigMigration::Result;
+                      switch (result) {
+                          case Result::ImportedNeedsReboot: return RotorMigration::Outcome::Imported;
+                          case Result::AlreadyConfigured: return RotorMigration::Outcome::AlreadyConfigured;
+                          case Result::UnsupportedLegacy:
+                          case Result::InvalidLegacy: return RotorMigration::Outcome::Invalid;
+                          case Result::BackupFailed: return RotorMigration::Outcome::Mismatch;
+                          case Result::StorageUnavailable:
+                          case Result::RecoveryRequired:
+                          case Result::ConfirmationRequired: return RotorMigration::Outcome::Unavailable;
+                          case Result::WriteOutcomeUnknown: return RotorMigration::Outcome::Unknown;
+                      }
+                      return RotorMigration::Outcome::Unknown;
+                  }, migration_response, sizeof migration_response, migration_reboot))
+          {
+              const size_t length = strlen(migration_response);
+              bool sent = false;
+              if (length && Udp.beginPacket(sender_ip, sender_port)) {
+                  const size_t written = Udp.write((const uint8_t *)migration_response, length);
+                  sent = Udp.endPacket() && written == length;
+              }
+              if (!sent) Serial.println("RTR1-ENET migration response failed");
+              if (migration_reboot)
+                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count);
+              return 0;
+          }
+#endif
+          if (strncmp((char *)rx_buffer, "RFPM_LEGACY_V1", 14) == 0)
+          {
+              char response[160];
+              if (rotor_recovery_status != RFPM_RecoveryStatus::State::Blank &&
+                  rotor_recovery_status != RFPM_RecoveryStatus::State::Unprovisioned)
+                  snprintf(response, sizeof(response), "RFPM_LEGACY_V1,INTERLOCK");
+              else if (!RotorSnapshot::legacy_response((char *)rx_buffer, count, enet_device_mac,
+                                                        response, sizeof(response)))
+                  snprintf(response, sizeof(response), "RFPM_LEGACY_V1,ERROR");
+              bool sent = false;
+              if (Udp.beginPacket(sender_ip, sender_port))
+              {
+                  const size_t length = strlen(response);
+                  const size_t written = Udp.write((const uint8_t *)response, length);
+                  sent = Udp.endPacket() && written == length;
+              }
+              if (!sent)
+                  Serial.println("RTR1-ENET legacy snapshot response failed");
+              return 0;
+          }
+#endif
+          if (strncmp((char *)rx_buffer, "RFPM_SNAPSHOT_V1", 16) == 0)
+          {
+              char response[160];
+#if defined(RFPM_ROTATOR_RECOVERY_INTERLOCK) || defined(RFPM_ROTATOR_FILE_CONFIG)
+              if (!rotor_motion_allowed())
+                  snprintf(response, sizeof(response), "RFPM_SNAPSHOT_V1,INTERLOCK");
+              else
+#endif
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+              if (!RotorSnapshot::response_image((char *)rx_buffer, count, enet_device_mac,
+                                                 rotor_config_image, sizeof rotor_config_image,
+                                                 response, sizeof(response)))
+#else
+              if (!RotorSnapshot::response((char *)rx_buffer, count, enet_device_mac,
+                                           response, sizeof(response)))
+#endif
+                  snprintf(response, sizeof(response), "RFPM_SNAPSHOT_V1,ERROR");
+              bool sent = false;
+              if (Udp.beginPacket(sender_ip, sender_port))
+              {
+                  const size_t length = strlen(response);
+                  const size_t written = Udp.write((const uint8_t *)response, length);
+                  sent = Udp.endPacket() && written == length;
+              }
+              if (!sent)
+                  Serial.println("RTR1-ENET snapshot response failed");
+              return 0;
+          }
           if (enet_caller_known && millis() - enet_caller_last_seen >= ENET_CALLER_TIMEOUT_MS)
               enet_caller_known = false;
           bool is_owner = enet_caller_known && sender_ip == enet_caller_ip && sender_port == enet_caller_port;
@@ -104,17 +371,16 @@ uint8_t enet_write(uint8_t *tx_buffer, uint8_t tx_count)
 //
 void enet_start(void)
 {
-  uint8_t mac[6];
   char dbg_buf[64];
   enet_ready = 0;
-  teensyMAC(mac);
-  snprintf(dbg_buf, sizeof(dbg_buf), "RTR1-MAC = %02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  teensyMAC(enet_device_mac);
+  snprintf(dbg_buf, sizeof(dbg_buf), "RTR1-MAC = %02X:%02X:%02X:%02X:%02X:%02X", enet_device_mac[0], enet_device_mac[1], enet_device_mac[2], enet_device_mac[3], enet_device_mac[4], enet_device_mac[5]);
   Serial.println(dbg_buf);
   // Non-blocking: a zero timeout skips Ethernet.begin()'s wait loop. The FNET stack and
   // link watcher are initialized, then DHCP runs in the background (FNET poll timer)
   // whenever the link is up. The main loop polls localIP() to finish bring-up, so rotor
   // control and stall detection are never delayed by networking.
-  Ethernet.begin(mac, 0, 1000);
+  Ethernet.begin(enet_device_mac, 0, 1000);
   enet_stack_started = 1;
 }
 /*  Mod required for NativeEthernet.cpp file in Ethernet.begin class.  

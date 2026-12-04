@@ -6,7 +6,8 @@
  * ========================================
 */
 
-#define PROG_VERSION "3.0.0"   // DHCP + non-blocking networking, reply-to-caller UDP, interrupt-driven PTT
+#define PROG_VERSION "3.1.0"   // DHCP + non-blocking networking, reply-to-caller UDP, interrupt-driven PTT
+#define METER_PROTOCOL_VERSION 1
 
 #include <stdio.h>
 #include <math.h>
@@ -502,10 +503,10 @@ void read_Cal_Table_from_EEPROM(void);
 void sendSerialData(void);
 void print_cal_table(void);
 void print_Cal_Table_progress(uint8_t, uint8_t command = 0);
-void print_Cmd_Progress(uint8_t);
+void print_Cmd_Progress(uint8_t, bool failed = false);
 void Cal_Table();
 void Cal_Table_write(void);
-void reset_EEPROM();
+uint8_t reset_EEPROM();
 void write_Cal_Table_to_EEPROM(void);
 void write_Cal_Table_from_Default(void);
 void get_remote_cmd(void);

@@ -1,0 +1,36 @@
+WATTMETER CALIBRATION AND DECODER RECORD - PRE-FLASH
+Captured: 2026-12-02T00:10:28.697073-08:00
+Device: Teensy USB serial 8773560; meter ID 101; COM38
+Both the calibration table and decoder response matched in two consecutive reads.
+This is a live RAM table, not a raw EEPROM backup; unsaved edits may be present.
+Firmware rounds coupling to 1 decimal and slopes/offsets to 5 decimals.
+Other EEPROM settings and patterns for bands other than the current band are NOT included.
+The decoder response does not identify the active band. Flash preservation is unverified.
+SHA-256 of table rows with CRLF endings: ff08f3e491ff8d36e1e624cedc3f1a8b83c678c393dd68d4b38d1edca771bb2d
+
+TABLE: meter ID, type, band, forward coupling, forward slope, forward offset, reflected coupling, reflected slope, reflected offset
+
+101,150,HF,72.0,-0.02145,0.48840,73.6,-0.02145,0.48840
+101,150,160M,72.6,-0.02148,0.48102,72.6,-0.02154,0.51408
+101,150,80M,63.4,-0.01802,0.55814,63.4,-0.00772,1.22091
+101,150,60M,60.5,-0.02221,0.63030,60.5,-0.02130,0.87564
+101,150,40M,59.6,-0.01729,0.57677,59.6,-0.02282,0.78104
+101,150,30M,59.2,-0.02269,0.45607,59.2,-0.01422,0.89591
+101,150,20M,72.6,-0.02148,0.48102,72.6,-0.02154,0.51408
+101,150,17M,63.4,-0.01802,0.55814,63.4,-0.00772,1.22091
+101,150,15M,60.5,-0.02221,0.63030,60.5,-0.02130,0.87564
+101,150,12M,59.6,-0.01729,0.57677,59.6,-0.02282,0.78104
+101,150,10M,59.2,-0.02269,0.45607,59.2,-0.01422,0.89591
+101,150,6M,72.6,-0.02148,0.48102,72.6,-0.02154,0.51408
+101,150,2M,64.0,-0.01274,0.62070,63.4,-0.01893,0.08865
+101,150,1.25M,60.5,-0.02221,0.63030,60.5,-0.02130,0.87564
+101,150,70cm,59.6,-0.01729,0.57677,59.6,-0.02282,0.78104
+101,150,33cm,59.2,-0.02269,0.45607,59.2,-0.01422,0.89591
+101,150,23cm,72.6,-0.00621,0.59162,72.6,-0.02174,0.45506
+101,150,13cm,60.1,-0.02514,0.64400,60.1,-0.02514,0.64400
+101,150,9cm,60.2,-0.02514,0.64400,60.2,-0.02514,0.64400
+101,150,5cm,60.3,-0.02514,0.64400,60.3,-0.02514,0.64400
+101,150,3cm,60.4,-0.02514,0.64400,60.4,-0.02514,0.64400
+
+DECODER RESPONSE: meter ID, type, OTRSP disable, input mode, A mode, B mode, C mode, current-band input pattern, A pattern, B pattern, C pattern, PTT input polarity, PTT output polarity, CW polarity, A PTT mode, B PTT mode, C PTT mode
+101,172,255,2,2,2,2,21,255,255,255,1,0,255,0,0,0

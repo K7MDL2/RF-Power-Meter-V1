@@ -22,6 +22,162 @@ K7MDL
 #include <NativeEthernetUdp.h>
 #include "Rotor-Controller-UDP-Server.h"
 #include <avr/wdt.h>
+#if defined(RFPM_ROTATOR_FILE_CONFIG) && defined(RFPM_ROTATOR_RECOVERY_INTERLOCK)
+#error "Choose either file configuration or the experimental EEPROM interlock"
+#endif
+#if defined(RFPM_ROTATOR_UDP_MIGRATION) && !defined(RFPM_ROTATOR_FILE_CONFIG)
+#error "UDP migration requires experimental file configuration"
+#endif
+#if defined(RFPM_ROTATOR_UDP_RESTORE) && !defined(RFPM_ROTATOR_FILE_CONFIG)
+#error "UDP restore requires experimental file configuration"
+#endif
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+#include <LittleFS.h>
+#include <RFPM_ConfigStore.h>
+#include <RFPM_ConfigMigration.h>
+#include <RFPM_RecoveryStorage.h>
+#include <RFPM_RestoreValidation.h>
+#include <RFPM_RecoveryStatus.h>
+
+static RFPM_ConfigStorage rotor_config_storage;
+using RotorConfigStore = RFPM_ConfigStore<18>;
+static bool rotor_config_ready = false;
+static RFPM_RecoveryStatus::State rotor_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
+static uint8_t rotor_config_image[18] = {};
+static uint8_t rotor_factory_image[18] = {'G'};
+
+bool rotor_config_valid(const uint8_t *image, size_t size)
+{
+  return RFPM_RestoreValidation::rotator_v1(image, size).issue ==
+         RFPM_RestoreValidation::Issue::None;
+}
+
+void rotor_encode_config(uint8_t *image)
+{
+  memcpy(image + 2, &map_pos_low_Counts, 2);
+  memcpy(image + 4, &map_pos_high_Counts, 2);
+  memcpy(image + 6, &manual_limit_CW, 2);
+  memcpy(image + 8, &manual_limit_CCW, 2);
+  memcpy(image + 10, &RotorAZ_StartPos, 2);
+  image[12] = STALL_DETECT_DISTANCE;
+  memcpy(image + 13, &STALL_TIMEOUT, 2);
+  image[15] = Rotor_StopBand;
+  memcpy(image + 16, &RotorAZ_Offset, 2);
+}
+
+void rotor_apply_config(const uint8_t *image)
+{
+  memcpy(&map_pos_low_Counts, image + 2, 2);
+  memcpy(&map_pos_high_Counts, image + 4, 2);
+  memcpy(&manual_limit_CW, image + 6, 2);
+  memcpy(&manual_limit_CCW, image + 8, 2);
+  memcpy(&RotorAZ_StartPos, image + 10, 2);
+  STALL_DETECT_DISTANCE = image[12];
+  memcpy(&STALL_TIMEOUT, image + 13, 2);
+  Rotor_StopBand = image[15];
+  memcpy(&RotorAZ_Offset, image + 16, 2);
+}
+
+bool rotor_save_file_config(const uint8_t *image)
+{
+  const bool was_ready = rotor_config_ready;
+  lfs_t *filesystem = rotor_config_storage.filesystem();
+  rotor_config_ready = false;
+  rotor_recovery_status = RFPM_RecoveryStatus::State::Pending;
+  MoveRotor = STOP;
+  MovetoPreset = OFF;
+  RotorTargetAZ = 0;
+  allOff();
+  if (!was_ready || !filesystem || !image) {
+    rotor_recovery_status = RFPM_RecoveryStatus::State::Error;
+    Serial.println("RTR1-ERROR - Configuration save unavailable; motion inhibited");
+    snprintf((char *)tx_buffer, sizeof(tx_buffer), "RTR1-ERROR - Configuration save unavailable; motion inhibited");
+    send_status();
+    return false;
+  }
+  RotorConfigStore store(*filesystem, 2);
+  uint8_t verified[sizeof rotor_config_image];
+  if (!store.stage(image, RFPM_CRC32::compute(image, sizeof rotor_config_image), rotor_config_valid) ||
+      !store.commit(rotor_config_valid) ||
+      store.load_active(verified, rotor_config_valid) != RotorConfigStore::Status::Ready ||
+      memcmp(verified, image, sizeof verified) != 0) {
+    rotor_recovery_status = RFPM_RecoveryStatus::State::Error;
+    Serial.println("RTR1-ERROR - Configuration save failed; motion inhibited");
+    snprintf((char *)tx_buffer, sizeof(tx_buffer), "RTR1-ERROR - Configuration save failed; motion inhibited");
+    send_status();
+    return false;
+  }
+  memcpy(rotor_config_image, verified, sizeof verified);
+  rotor_apply_config(rotor_config_image);
+  rotor_recovery_status = RFPM_RecoveryStatus::State::Ready;
+  rotor_config_ready = true;
+  return true;
+}
+#endif
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+#include <LittleFS.h>
+#include <RFPM_Recovery.h>
+#include <RFPM_RecoveryStorage.h>
+#include <RFPM_RestoreValidation.h>
+#include <RFPM_RecoveryStatus.h>
+#include <RFPM_EEPROMCapture.h>
+
+static RFPM_RecoveryStorage rotor_recovery_storage;
+static_assert(E2END + 1 == 4284, "Full recovery capture requires Teensy 4.1 EEPROM");
+using RotorFullEEPROMCapture = RFPM_FullEEPROMCapture<4284, 128>;
+static RotorFullEEPROMCapture rotor_full_capture;
+static RFPM_EEPROMWriteRevision rotor_eeprom_revision;
+static RFPM_EEPROMWriteGate rotor_eeprom_gate;
+using RotorEEPROMObservers = RFPM_EEPROMWriteObservers<RotorFullEEPROMCapture, RFPM_EEPROMWriteRevision>;
+static RotorEEPROMObservers rotor_eeprom_observers(rotor_full_capture, rotor_eeprom_revision);
+static RFPM_TrackedEEPROM<EEPROMClass, RotorEEPROMObservers>
+    rotor_eeprom(EEPROM, rotor_eeprom_observers);
+// Future restore code must clear this before beginning a journal transition.
+static bool rotor_recovery_ready = false;
+static RFPM_RecoveryStatus::State rotor_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
+
+bool rotor_recovery_image_valid()
+{
+  constexpr size_t image_size = 18;
+  if (sizeof(map_pos_low_Counts) != 2 || sizeof(map_pos_high_Counts) != 2 ||
+      sizeof(manual_limit_CW) != 2 || sizeof(manual_limit_CCW) != 2 ||
+      sizeof(RotorAZ_StartPos) != 2 || sizeof(STALL_DETECT_DISTANCE) != 1 ||
+      sizeof(STALL_TIMEOUT) != 2 || sizeof(Rotor_StopBand) != 1 ||
+      sizeof(RotorAZ_Offset) != 2 || EEPROM.length() < image_size) return false;
+  uint8_t image[image_size];
+  for (size_t i = 0; i < image_size; ++i) image[i] = EEPROM.read(i);
+  return RFPM_RestoreValidation::rotator_v1(image, image_size).issue ==
+         RFPM_RestoreValidation::Issue::None;
+}
+#endif
+#if !defined(RFPM_ROTATOR_RECOVERY_INTERLOCK) && !defined(RFPM_ROTATOR_FILE_CONFIG)
+static EEPROMClass &rotor_eeprom = EEPROM;
+#endif
+
+bool rotor_motion_allowed()
+{
+#if defined(RFPM_ROTATOR_FILE_CONFIG)
+  return rotor_config_ready;
+#elif defined(RFPM_ROTATOR_RECOVERY_INTERLOCK)
+  return rotor_recovery_ready;
+#else
+  return true;
+#endif
+}
+
+#ifdef RFPM_ROTATOR_RECOVERY_INTERLOCK
+void rotor_eeprom_write_rejected()
+{
+  rotor_recovery_ready = false;
+  rotor_recovery_status = RFPM_RecoveryStatus::State::Error;
+  MoveRotor = STOP;
+  MovetoPreset = OFF;
+  RotorTargetAZ = 0;
+  allOff();
+  snprintf((char *)tx_buffer, sizeof(tx_buffer), "RTR1-ERROR - EEPROM write blocked by recovery");
+  send_status();
+}
+#endif
 
 //void(* resetFunc) (void) = 0;   // set up software reset function - causes a hang on Teensy 4.1
 // 
@@ -41,20 +197,97 @@ void setup()
   send_pin_Status();
   init_relay_state();
   enet_start();
-  
+
+#ifdef RFPM_ROTATOR_FILE_CONFIG
+  rotor_encode_config(rotor_factory_image);
+  rotor_config_ready = false;
+  rotor_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
+  const auto config_mount = rotor_config_storage.mount();
+  if (config_mount == RFPM_ConfigStorage::MountResult::Blank)
+      rotor_recovery_status = RFPM_RecoveryStatus::State::Blank;
+  else if (config_mount == RFPM_ConfigStorage::MountResult::Mounted &&
+           rotor_config_storage.filesystem())
+  {
+      RotorConfigStore store(*rotor_config_storage.filesystem(), 2);
+      switch (store.load_active(rotor_config_image, rotor_config_valid)) {
+          case RotorConfigStore::Status::Ready:
+              rotor_apply_config(rotor_config_image);
+              rotor_config_ready = true;
+              rotor_recovery_status = RFPM_RecoveryStatus::State::Ready;
+              break;
+          case RotorConfigStore::Status::Missing:
+              rotor_recovery_status = RFPM_RecoveryStatus::State::Unprovisioned;
+              break;
+          case RotorConfigStore::Status::Interrupted:
+              rotor_recovery_status = RFPM_RecoveryStatus::State::RecoveryRequired;
+              break;
+          case RotorConfigStore::Status::Invalid:
+              rotor_recovery_status = RFPM_RecoveryStatus::State::InvalidImage;
+              break;
+          case RotorConfigStore::Status::StorageError:
+              rotor_recovery_status = RFPM_RecoveryStatus::State::Error;
+              break;
+      }
+  }
+  if (rotor_config_ready)
+      Serial.println("RTR1-File configuration loaded");
+  else
+      Serial.println("RTR1-ERROR - File configuration unavailable; motion inhibited");
+#elif defined(RFPM_ROTATOR_RECOVERY_INTERLOCK)
+  rotor_recovery_ready = false;
+  rotor_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
+  const auto mount = rotor_recovery_storage.mount();
+  if (mount == RFPM_RecoveryStorage::MountResult::Blank)
+      rotor_recovery_status = RFPM_RecoveryStatus::State::Blank;
+  else if (mount == RFPM_RecoveryStorage::MountResult::Mounted)
+  {
+      RFPM_Recovery journal(*rotor_recovery_storage.filesystem(), RFPM_Recovery::Device::RotatorV1);
+      switch (journal.state()) {
+          case RFPM_Recovery::State::Unprovisioned:
+              rotor_recovery_status = RFPM_RecoveryStatus::State::Unprovisioned;
+              break;
+          case RFPM_Recovery::State::Pending:
+              rotor_recovery_status = RFPM_RecoveryStatus::State::Pending;
+              break;
+          case RFPM_Recovery::State::Error:
+              rotor_recovery_status = RFPM_RecoveryStatus::State::Error;
+              break;
+          case RFPM_Recovery::State::Ready: {
+              const auto binding = journal.ready_binding();
+              if (binding != RFPM_Recovery::ReadyBinding::Absent) {
+                  rotor_recovery_status = binding == RFPM_Recovery::ReadyBinding::Present ?
+                      RFPM_RecoveryStatus::State::RecoveryRequired : RFPM_RecoveryStatus::State::Error;
+                  break;
+              }
+              rotor_recovery_ready = rotor_recovery_image_valid();
+              rotor_recovery_status = rotor_recovery_ready ? RFPM_RecoveryStatus::State::Ready :
+                                                             RFPM_RecoveryStatus::State::InvalidImage;
+              break;
+          }
+      }
+  }
+  if (rotor_recovery_ready)
+  {
+      get_EE_Vars();
+      Serial.println("RTR1-Recovery journal ready; EEPROM loaded");
+  }
+  else
+      Serial.println("RTR1-ERROR - Recovery interlock active; outputs inhibited and EEPROM untouched");
+#else
   //if (1)    // force EEPROM rewrite to defaults
   if (EEPROM.read(0) != 'G') 
   {
       Serial.print("RTR1-Initializing EEPROM to default values - Byte 0 = ");
       Serial.println(EEPROM.read(0));
       set_EE_Vars();  // 'G' is good EEPROM otherwise reset EEPROM values to default
-      EEPROM.update(0,'G');  // mark EEPROM as programmed
+      rotor_eeprom.update(0,'G');  // mark EEPROM as programmed
   }   
   else 
   {
       get_EE_Vars();   // found a 'G' in byte 0, read it, esle skip and use the defaults in memory.
       Serial.println("RTR1-EEPROM Read completed");
   }
+#endif
   
   //load_presets();  can use this function if desired.  When commented out, uses the values initialized in the .h file
       
@@ -107,6 +340,10 @@ void loop()
         }
     }
     enet_read();   // sets rx_count if there is data
+#if defined(RFPM_ROTATOR_UDP_MIGRATION) || defined(RFPM_ROTATOR_UDP_RESTORE)
+    enet_service_maintenance_reboot();
+    if (enet_maintenance_reboot_pending()) return;
+#endif
     if (rx_count!=0)
       get_remote_cmd();       // scan buffer for command strings
     
@@ -119,6 +356,15 @@ void loop()
     if ((millis() - rotor_state_time) > (unsigned long)((MoveRotor || MovetoPreset) ? 50 : 200))
     {
         rotor_state_time = millis();
+        if (!rotor_motion_allowed())
+        {
+            if (MoveRotor || MovetoPreset)
+                allOff();
+            MoveRotor = STOP;
+            MovetoPreset = OFF;
+            RotorTargetAZ = 0;
+            return;
+        }
         Rotor_state();   // reads the positions updating sposition variables
         stall_detect();   // check for stall during movement and stop with error msg if timeout exceeded      
         compute_rotor_move();  // mnually or auto move rotor
@@ -231,9 +477,11 @@ void reboot(void)
 {
     // The AVR watchdog macros are no-ops on Teensy 4.x, so the old wdt_enable + spin
     // never reset and hung here forever. Use the ARM system reset request instead.
+#ifndef RFPM_ROTATOR_FILE_CONFIG
     Serial.println("RTR1-Rebooting now");
     Serial.flush();
     delay(10);
+#endif
     SCB_AIRCR = 0x05FA0004;   // Teensy 4.x system reset
     while(1) {}               // wait for the reset to take effect
 }

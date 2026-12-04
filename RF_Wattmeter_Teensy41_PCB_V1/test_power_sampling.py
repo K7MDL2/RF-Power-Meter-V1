@@ -11,7 +11,7 @@ HEADER = SKETCH.with_suffix(".h")
 
 
 def firmware_function(source, name):
-    match = re.search(r"\b(?:void|float|bool|uint8_t) " + name + r"\([^)]*\)[^\n]*\n\{", source)
+    match = re.search(r"\b(?:void|float|bool|uint8_t|uint16_t) " + name + r"\([^)]*\)[^\n]*\n\{", source)
     if not match:
         raise ValueError(f"Function not found: {name}")
     depth, end = 1, match.end()
