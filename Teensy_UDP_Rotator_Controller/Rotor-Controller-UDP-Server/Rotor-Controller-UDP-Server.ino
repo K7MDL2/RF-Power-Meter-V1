@@ -18,8 +18,6 @@ K7MDL
 // Jan 1, 2021
 
 #include <Arduino.h>
-#include <NativeEthernet.h>
-#include <NativeEthernetUdp.h>
 #include "Rotor-Controller-UDP-Server.h"
 #include <avr/wdt.h>
 #if defined(RFPM_ROTATOR_FILE_CONFIG) && defined(RFPM_ROTATOR_RECOVERY_INTERLOCK)
@@ -190,6 +188,8 @@ void setup()
   set_pins();
   // Open serial communications and wait for port to open:
   Serial.begin(115200);
+  ROTOR_PROTO_SERIAL.begin(9600);   // GS232 / EasyComm II on SerialUSB1 (COM13 / ttyACM1)
+  RFPM_FeatureConfig::load(rotor_features, true, [](size_t addr) { return EEPROM.read(addr); });
   analogReadResolution(10);   // position math expects 0-1023 counts
   analogReadAveraging(32);    // hardware-average each analogRead for a quieter position reading
   digitalWrite(LED, OFF);
@@ -315,6 +315,8 @@ void loop()
     static unsigned long rotor_state_time;
   
     timer = millis() + 10000UL;                                 // length of time we will reset WDT
+    if (enet_stack_started)
+        Ethernet.loop();
     
     if (!enet_ready){
         if ((millis() - enet_poll_time) > 1000)
@@ -332,7 +334,10 @@ void loop()
                     snprintf(dbg_buf, sizeof(dbg_buf), "RTR1-Ethernet DHCP address = %u.%u.%u.%u", dhcp_ip[0], dhcp_ip[1], dhcp_ip[2], dhcp_ip[3]);
                     Serial.println(dbg_buf);
                     if (Udp.begin(localPort))
+                    {
                         enet_ready = 1;
+                        rotor_apply_features();
+                    }
                     else
                         Serial.println("RTR1-Ethernet UDP listen failed; will retry.");
                 }
@@ -344,6 +349,9 @@ void loop()
     enet_service_maintenance_reboot();
     if (enet_maintenance_reboot_pending()) return;
 #endif
+    rotctld_poll();
+    web_server_poll();
+    serial_proto_poll();
     if (rx_count!=0)
       get_remote_cmd();       // scan buffer for command strings
     
@@ -401,7 +409,35 @@ void rotor_position_counts(void)
         }
         samples[j + 1] = value;
     }
-    RotorPosCounts_raw = samples[2];   // median
+    const uint16_t raw_median = samples[2];   // burst median
+
+    // Two-mode temporal filter to suppress transmitter RFI wobble on A0:
+    // - Moving: responsive EMA (alpha 0.55) so slowdown/stop accuracy stays crisp.
+    // - Idle:   spike-clamped slow EMA (alpha 0.15) + 1.5-count deadband so brief
+    //           RF bursts or 1-count jitter do not move the needle while stopped.
+    static bool filter_init = false;
+    static float filtered_counts = 0.0f;
+    const bool is_moving = (MoveRotor != STOP) || (MovetoPreset != OFF);
+    if (!filter_init)
+    {
+        filtered_counts = (float)raw_median;
+        RotorPosCounts_raw = raw_median;
+        filter_init = true;
+    }
+    else if (is_moving)
+    {
+        filtered_counts += 0.55f * ((float)raw_median - filtered_counts);
+        RotorPosCounts_raw = (uint16_t)lroundf(filtered_counts);
+    }
+    else
+    {
+        float delta = (float)raw_median - filtered_counts;
+        if (delta > 4.0f) delta = 4.0f;
+        else if (delta < -4.0f) delta = -4.0f;
+        filtered_counts += 0.15f * delta;
+        if (fabsf(filtered_counts - (float)RotorPosCounts_raw) >= 1.5f)
+            RotorPosCounts_raw = (uint16_t)lroundf(filtered_counts);
+    }
 
     RotorPosCounts = map(RotorPosCounts_raw, map_pos_low_Counts, map_pos_high_Counts, 0, 1023);
     if (DBG==4)

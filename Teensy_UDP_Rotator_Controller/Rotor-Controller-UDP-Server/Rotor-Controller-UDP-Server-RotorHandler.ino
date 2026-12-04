@@ -467,6 +467,89 @@ void stall_detect(void)
     }
 }
 // 
+//____________________________________ rotor_stop_all / rotor_goto_az _________________________________
+//
+void rotor_stop_all(void)
+{
+  MoveRotor = STOP;
+  MovetoPreset = OFF;
+  RotorHasDestination = false;
+  allOff();
+}
+
+// Unified absolute-azimuth move helper for external protocols (rotctld, GS232, EasyComm).
+// Normalizes/unwraps target_deg [0..360) around RotorAZ_StartPos, enforces manual limits and
+// recovery interlock, and uses the non-blocking relay_settle_time deadtime + RotorSpeedControl.
+bool rotor_goto_az(float target_deg)
+{
+  if (!rotor_motion_allowed())
+      return false;
+
+  float unwrapped = target_deg;
+  if (unwrapped < (float)RotorAZ_StartPos)
+      unwrapped += 360.0f;
+
+  float man_lim_tmp_CW = (float)manual_limit_CW;
+  if (man_lim_tmp_CW < (float)RotorAZ_StartPos)
+      man_lim_tmp_CW += 360.0f;
+  float man_lim_tmp_CCW = (float)manual_limit_CCW;
+  if (man_lim_tmp_CCW < (float)RotorAZ_StartPos)
+      man_lim_tmp_CCW += 360.0f;
+
+  if (unwrapped < man_lim_tmp_CCW || unwrapped > man_lim_tmp_CW)
+      return false;
+
+  if (fabsf(unwrapped - RotorAZ_raw) <= (float)Rotor_StopBand)
+  {
+      rotor_stop_all();
+      return true;
+  }
+
+  MoveRotor = (unwrapped > RotorAZ_raw) ? CW : CCW;
+  MovetoPreset = OFF;
+  RotorHasDestination = true;
+  RotorTargetAZ = (uint16_t)lroundf(unwrapped);
+  allOff();
+  stall_detect_timer = millis();
+  RotorAZ_raw_last = RotorAZ_raw;
+  compute_rotor_move();
+  return true;
+}
+
+bool rotor_manual_ccw(void)
+{
+  if (!rotor_motion_allowed())
+      return false;
+  MoveRotor = CCW;
+  MovetoPreset = OFF;
+  RotorHasDestination = false;
+  RotorTargetAZ = manual_limit_CCW;
+  if (RotorTargetAZ < RotorAZ_StartPos)
+      RotorTargetAZ += 360;
+  allOff();
+  stall_detect_timer = millis();
+  RotorAZ_raw_last = RotorAZ_raw;
+  compute_rotor_move();
+  return true;
+}
+
+bool rotor_manual_cw(void)
+{
+  if (!rotor_motion_allowed())
+      return false;
+  MoveRotor = CW;
+  MovetoPreset = OFF;
+  RotorHasDestination = false;
+  RotorTargetAZ = manual_limit_CW;
+  if (RotorTargetAZ < RotorAZ_StartPos)
+      RotorTargetAZ += 360;
+  allOff();
+  stall_detect_timer = millis();
+  RotorAZ_raw_last = RotorAZ_raw;
+  compute_rotor_move();
+  return true;
+}
+
 //____________________________________ compute_rotor_move _________________________________________________
 //   
 // compute what direction needed to take to avoid hard and manual limits.
@@ -497,8 +580,17 @@ void compute_rotor_move(void)
           send_status();
       }
   }
-  if (MovetoPreset) // for preset or MoveTo commands where we need to decide which direction
+  else if (MovetoPreset) // for preset or MoveTo commands where we need to decide which direction
   {                      //    to turn relative to where we are and dead zones blocking path there.
+      if (fabsf((float)RotorTargetAZ - RotorAZ_raw) <= (float)Rotor_StopBand)
+      {
+          allOff();
+          MovetoPreset = OFF;
+          MoveRotor = STOP;
+          sprintf((char*) tx_buffer, "RTR1-Destination Reached");
+          send_status();
+          return;
+      }
       // Start with computing dead zone and adjust target to not go into any dead zone      
       if ((RotorTargetAZ > RotorAZ_raw) && (abs(RotorTargetAZ - RotorAZ_raw) > Rotor_StopBand))
       {   // Test for CW move to target possible   
@@ -517,6 +609,7 @@ void compute_rotor_move(void)
               {
                   if (DBG == 4) Serial.println("RTR1- Moving to Preset CW");
                   MoveRotor = CW;
+                  MovetoPreset = OFF;
                   move_CW();
               }
           }
@@ -541,6 +634,7 @@ void compute_rotor_move(void)
                   {
                       if (DBG == 4) Serial.println("RTR1-Moving to Preset CCW");
                       MoveRotor = CCW;
+                      MovetoPreset = OFF;
                       move_CCW();
                   }
           }
@@ -550,17 +644,6 @@ void compute_rotor_move(void)
               send_status();
               MovetoPreset = OFF;
           }
-      }
-      
-      if (abs(RotorTargetAZ - RotorAZ) <= Rotor_StopBand)   // stop rotor, we have arrived
-      {
-          allOff();
-          MovetoPreset = OFF;
-          MoveRotor = STOP;
-          sprintf((char*) tx_buffer, "RTR1-Destination Reached");
-          send_status();
-          if (DBG == 4) Serial.println("IN STOP BAND AZ="); Serial.println(RotorAZ_raw);    
-          return;
       }
   }
   else

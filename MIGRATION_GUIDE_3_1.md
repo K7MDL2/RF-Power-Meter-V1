@@ -1,9 +1,16 @@
-# Operator's Guide: Migrating to v3.1 from Pre-3.1
+# Operator's Guide: Migrating to v3.1+ from Pre-3.1
 
 This guide walks through upgrading a **Teensy 4.1 RF Wattmeter / Band Decoder**
 or **Teensy 4.1 UDP Rotator Controller** from pre-3.1 firmware (pre-3.0 or
-v3.0.x) to v3.1, including migrating calibration and configuration to the
-versioned LittleFS file store.
+v3.0.x) to **v3.1 or higher (v3.1 / v3.2+)**, including migrating calibration
+and configuration to the versioned LittleFS file store.
+
+> **Already on v3.1.0 and upgrading to v3.2+?**
+> No re-migration is required. Your existing LittleFS active configuration
+> (file `0`), 5 history versions (`1`–`5`), and v3.1 backup JSON files carry
+> forward unchanged. v3.2 runtime feature flags, network ports, and Web UI
+> login credentials are stored separately at EEPROM offset `2048` (defaulting
+> to `admin` / `0000` with a first-login password change prompt).
 
 ---
 

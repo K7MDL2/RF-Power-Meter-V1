@@ -8,6 +8,7 @@ import threading
 import tkinter as tk
 from tkinter import messagebox
 
+import device_features
 import eeprom_restore
 import rotator_backup
 import rotator_file_restore
@@ -63,11 +64,19 @@ def encode_fields(base_image_hex, values):
 def open_editor(parent, host, port, current_az_fn=None):
     window = tk.Toplevel(parent)
     window.title("Remote Rotator Configuration Editor")
-    window.geometry("580x500")
+    window.geometry("620x740")
     window.resizable(False, False)
 
-    state = {"snapshot": None, "busy": False}
+    state = {"snapshot": None, "features": None, "busy": False}
     entries = {}
+    feat_web = tk.IntVar(value=1)
+    feat_serial = tk.IntVar(value=1)
+    feat_rotctld = tk.IntVar(value=1)
+    feat_tci = tk.IntVar(value=0)
+    feat_rotctld_port = tk.StringVar(value=str(device_features.DEFAULT_ROTCTLD_PORT))
+    feat_tci_port = tk.StringVar(value=str(device_features.DEFAULT_TCI_PORT))
+    feat_pwd_var = tk.StringVar(value="Web auth: --")
+    feat_serials_var = tk.StringVar(value="Waiting for device...")
 
     header = tk.Frame(window, padx=14, pady=10)
     header.pack(fill=tk.X)
@@ -90,13 +99,38 @@ def open_editor(parent, host, port, current_az_fn=None):
             row=row, column=2, padx=(10, 0), pady=4, sticky=tk.W)
         entries[key] = var
 
-    buttons = tk.Frame(window, padx=14, pady=12)
+    feat_box = tk.LabelFrame(window, text="Network & Serial Features (Live Apply, No Reboot)", padx=12, pady=6)
+    feat_box.pack(fill=tk.X, padx=14, pady=(4, 4))
+    tk.Checkbutton(feat_box, text="Web Monitor / Control (HTTP Port 80)", variable=feat_web).grid(
+        row=0, column=0, sticky=tk.W, pady=2)
+    tk.Label(feat_box, textvariable=feat_pwd_var, fg="gray35").grid(
+        row=0, column=1, columnspan=2, sticky=tk.W, padx=(10, 0))
+    tk.Checkbutton(feat_box, text="GS232 / EasyComm II (SerialUSB1)", variable=feat_serial).grid(
+        row=1, column=0, columnspan=3, sticky=tk.W, pady=2)
+    tk.Checkbutton(feat_box, text="Hamlib rotctld (TCP)", variable=feat_rotctld).grid(
+        row=2, column=0, sticky=tk.W, pady=2)
+    tk.Label(feat_box, text="Port:").grid(row=2, column=1, sticky=tk.E, padx=(10, 4))
+    tk.Entry(feat_box, textvariable=feat_rotctld_port, width=8).grid(row=2, column=2, sticky=tk.W)
+    tk.Checkbutton(feat_box, text="TCI 2.0+ Interface (Reserved / Planned)", variable=feat_tci).grid(
+        row=3, column=0, sticky=tk.W, pady=2)
+    tk.Label(feat_box, text="Port:").grid(row=3, column=1, sticky=tk.E, padx=(10, 4))
+    tk.Entry(feat_box, textvariable=feat_tci_port, width=8).grid(row=3, column=2, sticky=tk.W)
+    tk.Label(feat_box, text="USB Serial Ports:", font=("Helvetica", 9, "bold")).grid(
+        row=4, column=0, sticky=tk.W, pady=(6, 0))
+    tk.Label(feat_box, textvariable=feat_serials_var, justify=tk.LEFT, anchor=tk.W,
+             font=("Courier", 8)).grid(row=5, column=0, columnspan=3, sticky=tk.W, pady=(2, 2))
+
+    buttons = tk.Frame(window, padx=14, pady=10)
     buttons.pack(fill=tk.X)
-    reload_btn = tk.Button(buttons, text="Reload from Rotator", width=18)
-    save_btn = tk.Button(buttons, text="Save to Rotator", width=18)
-    close_btn = tk.Button(buttons, text="Close", width=10, command=window.destroy)
-    reload_btn.pack(side=tk.LEFT, padx=(0, 8))
-    save_btn.pack(side=tk.LEFT, padx=(0, 8))
+    reload_btn = tk.Button(buttons, text="Reload", width=9)
+    save_btn = tk.Button(buttons, text="Save Cal/Limits", width=14)
+    apply_feat_btn = tk.Button(buttons, text="Apply Features", width=14)
+    reset_pwd_btn = tk.Button(buttons, text="Reset Web Pwd", width=14)
+    close_btn = tk.Button(buttons, text="Close", width=8, command=window.destroy)
+    reload_btn.pack(side=tk.LEFT, padx=(0, 5))
+    save_btn.pack(side=tk.LEFT, padx=(0, 5))
+    apply_feat_btn.pack(side=tk.LEFT, padx=(0, 5))
+    reset_pwd_btn.pack(side=tk.LEFT, padx=(0, 5))
     close_btn.pack(side=tk.RIGHT)
 
     def set_busy(flag, message=None):
@@ -104,14 +138,33 @@ def open_editor(parent, host, port, current_az_fn=None):
         btn_state = tk.DISABLED if flag else tk.NORMAL
         reload_btn.config(state=btn_state)
         save_btn.config(state=btn_state if state["snapshot"] is not None else tk.DISABLED)
+        apply_feat_btn.config(state=btn_state)
+        reset_pwd_btn.config(state=btn_state)
         if message is not None:
             status_var.set(message)
 
-    def populate(snapshot):
+    def populate_features(fdata):
+        state["features"] = fdata
+        if fdata is None:
+            feat_serials_var.set("(feature query unsupported by firmware)")
+            return
+        fl = fdata["flags"]
+        feat_web.set(1 if (fl & device_features.FEAT_WEB_ENABLE) else 0)
+        feat_serial.set(1 if (fl & device_features.FEAT_SERIAL_PROTO_ENABLE) else 0)
+        feat_rotctld.set(1 if (fl & device_features.FEAT_ROTCTLD_ENABLE) else 0)
+        feat_tci.set(1 if (fl & device_features.FEAT_TCI_ENABLE) else 0)
+        feat_rotctld_port.set(str(fdata["rotctld"]))
+        feat_tci_port.set(str(fdata["tci"]))
+        feat_pwd_var.set("Password set" if fdata.get("pwd_changed") else "Default (admin/0000)")
+        feat_serials_var.set("\n".join(fdata["serials"]) if fdata["serials"] else "(none)")
+
+    def populate(bundle):
+        snapshot, fdata = bundle
         state["snapshot"] = snapshot
         decoded = decode_fields(snapshot["eeprom_hex"])
         for key, value in decoded.items():
             entries[key].set(str(value))
+        populate_features(fdata)
         if callable(current_az_fn):
             az_label.config(text=f"Current AZ: {current_az_fn()}   ({host}:{port})")
         set_busy(False, f"Loaded {snapshot['hardware_id']} (firmware {snapshot['firmware']})")
@@ -148,11 +201,19 @@ def open_editor(parent, host, port, current_az_fn=None):
         thread.start()
         window.after(100, poll)
 
+    def load_all():
+        snap = rotator_backup.read_ready_rotator(host, port)
+        try:
+            fdata = device_features.get_features(host, port)
+        except (OSError, ValueError):
+            fdata = None
+        return snap, fdata
+
     def do_reload():
         if state["busy"]:
             return
         run_async(
-            lambda: rotator_backup.read_ready_rotator(host, port),
+            load_all,
             populate,
             lambda error: (
                 set_busy(False, f"Load failed: {error}"),
@@ -163,6 +224,38 @@ def open_editor(parent, host, port, current_az_fn=None):
                 ),
             ),
             f"Reading configuration from {host}:{port}...",
+        )
+
+    def do_apply_features():
+        if state["busy"]:
+            return
+        try:
+            rp = int(feat_rotctld_port.get().strip(), 10)
+            tp = int(feat_tci_port.get().strip(), 10)
+        except ValueError:
+            messagebox.showerror("Invalid port", "Ports must be integers (1024-65535).", parent=window)
+            return
+        op = state["features"]["otrsp"] if state["features"] else device_features.DEFAULT_OTRSP_PORT
+        fl = 0
+        if feat_web.get():
+            fl |= device_features.FEAT_WEB_ENABLE
+        if feat_serial.get():
+            fl |= device_features.FEAT_SERIAL_PROTO_ENABLE
+        if feat_rotctld.get():
+            fl |= device_features.FEAT_ROTCTLD_ENABLE
+        if feat_tci.get():
+            fl |= device_features.FEAT_TCI_ENABLE
+        run_async(
+            lambda: device_features.set_features(host, port, fl, op, rp, tp),
+            lambda res: (
+                populate_features(res),
+                set_busy(False, f"Features updated (rotctld:{res['rotctld']}, TCI:{res['tci']})"),
+            ),
+            lambda error: (
+                set_busy(False, f"Feature update failed: {error}"),
+                messagebox.showerror("Rotator features", str(error), parent=window),
+            ),
+            "Applying rotator features...",
         )
 
     def do_save():
@@ -231,8 +324,32 @@ def open_editor(parent, host, port, current_az_fn=None):
 
         run_async(save_work, save_ok, save_err, "Saving configuration and waiting for reboot...")
 
+    def do_reset_pwd():
+        if state["busy"]:
+            return
+        if not messagebox.askyesno(
+            "Reset Web Password",
+            f"Reset web login on {host} back to admin / 0000 (prompting change on next login)?",
+            parent=window,
+        ):
+            return
+        run_async(
+            lambda: device_features.reset_web_password(host, port),
+            lambda res: (
+                populate_features(res),
+                set_busy(False, "Web password reset to admin / 0000"),
+            ),
+            lambda error: (
+                set_busy(False, f"Password reset failed: {error}"),
+                messagebox.showerror("Reset Web Password", str(error), parent=window),
+            ),
+            "Resetting web password...",
+        )
+
     reload_btn.config(command=do_reload)
     save_btn.config(command=do_save)
+    apply_feat_btn.config(command=do_apply_features)
+    reset_pwd_btn.config(command=do_reset_pwd)
     window_position.track_auxiliary_window(window, "pyRFPowerMeter_rotator_config_window.json")
     do_reload()
     return window
