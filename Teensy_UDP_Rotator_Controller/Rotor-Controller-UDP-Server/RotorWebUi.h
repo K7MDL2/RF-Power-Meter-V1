@@ -147,9 +147,10 @@ body.kiosk .ctrl{display:none}
 <div class="ov" id="pwdOv"><div class="ovb">
   <h3>SET NEW PASSWORD</h3>
   <p>Default password (0000) must be changed on first login.</p>
-  <input id="pCur" type="password" value="0000" placeholder="Current password">
-  <input id="pNew" type="password" placeholder="New password (min 4 chars)">
-  <input id="pCnf" type="password" placeholder="Confirm new password">
+  <label style="font-size:11px;color:var(--dim)">NEW PASSWORD (min 4 chars)</label>
+  <input id="pNew" type="password" autocomplete="new-password" placeholder="Enter new password">
+  <label style="font-size:11px;color:var(--dim)">CONFIRM NEW PASSWORD</label>
+  <input id="pCnf" type="password" autocomplete="new-password" placeholder="Re-enter new password">
   <div id="pwdErr"></div>
   <button class="go" style="width:100%" id="pwdSave">SAVE PASSWORD</button>
 </div></div>
@@ -201,7 +202,7 @@ async function poll(){
     if(d.interlock){st.textContent='RECOVERY INTERLOCK ACTIVE';st.className='stat err';}
     else if(d.moving){st.textContent='MOVING '+d.dir+' ('+d.speed+')';st.className='stat mov';}
     else{st.textContent='READY'+(d.control!=='IDLE'?' \u2022 '+d.control:'');st.className='stat';}
-    if(d.mustChangePwd&&!$('pwdOv').classList.contains('show'))$('pwdOv').classList.add('show');
+    if(d.mustChangePwd&&!$('pwdOv').classList.contains('show')){$('pwdOv').classList.add('show');$('pNew').focus();}
     if(!presetsInit&&Array.isArray(d.presets)){
       presetsInit=true;
       $('preGrid').innerHTML=d.presets.map((p,i)=>`<button onclick="cmd('/api/preset?n=${i+1}','P${i+1}: ${p}&deg;')">P${i+1} ${p}&deg;</button>`).join('');
@@ -210,15 +211,21 @@ async function poll(){
     if(Date.now()-lastOk>2500){$('wrap').classList.add('stale');$('sstat').textContent='CONNECTION LOST';$('sstat').className='stat err';$('ctrlPill').className='pill lost';}
   }
 }
-$('pwdSave').onclick=async()=>{
-  const c=$('pCur').value,n=$('pNew').value,f=$('pCnf').value;
-  if(n.length<4){$('pwdErr').textContent='Min 4 characters';return;}
-  if(n==='0000'){$('pwdErr').textContent='Cannot reuse 0000';return;}
-  if(n!==f){$('pwdErr').textContent='Passwords do not match';return;}
-  const r=await fetch('/api/passwd?cur='+encodeURIComponent(c)+'&new='+encodeURIComponent(n));
-  if(!r.ok){$('pwdErr').textContent=await r.text();return;}
-  $('pwdOv').classList.remove('show');toast('Password updated — please sign in');setTimeout(()=>location.reload(),800);
-};
+async function savePwd(){
+  $('pwdErr').textContent='';
+  const n=$('pNew').value,f=$('pCnf').value;
+  if(n.length<4){$('pwdErr').textContent='New password must be at least 4 characters';$('pNew').focus();return;}
+  if(n==='0000'){$('pwdErr').textContent='Cannot reuse default password 0000';$('pNew').focus();return;}
+  if(n!==f){$('pwdErr').textContent='Passwords do not match';$('pCnf').focus();return;}
+  try{
+    const r=await fetch('/api/passwd?cur=0000&new='+encodeURIComponent(n));
+    if(!r.ok){$('pwdErr').textContent=await r.text()||'Failed';return;}
+    $('pwdOv').classList.remove('show');toast('Password saved — please sign in with new password');setTimeout(()=>location.reload(),800);
+  }catch(e){$('pwdErr').textContent='Network error';}
+}
+$('pwdSave').onclick=savePwd;
+$('pNew').onkeydown=e=>{if(e.key==='Enter')$('pCnf').focus();};
+$('pCnf').onkeydown=e=>{if(e.key==='Enter')savePwd();};
 poll();setInterval(poll,500);
 </script></body></html>
 )HTML";
