@@ -516,6 +516,40 @@ bool rotor_goto_az(float target_deg)
   return true;
 }
 
+bool rotor_manual_ccw(void)
+{
+  if (!rotor_motion_allowed())
+      return false;
+  MoveRotor = CCW;
+  MovetoPreset = OFF;
+  RotorHasDestination = false;
+  RotorTargetAZ = manual_limit_CCW;
+  if (RotorTargetAZ < RotorAZ_StartPos)
+      RotorTargetAZ += 360;
+  allOff();
+  stall_detect_timer = millis();
+  RotorAZ_raw_last = RotorAZ_raw;
+  compute_rotor_move();
+  return true;
+}
+
+bool rotor_manual_cw(void)
+{
+  if (!rotor_motion_allowed())
+      return false;
+  MoveRotor = CW;
+  MovetoPreset = OFF;
+  RotorHasDestination = false;
+  RotorTargetAZ = manual_limit_CW;
+  if (RotorTargetAZ < RotorAZ_StartPos)
+      RotorTargetAZ += 360;
+  allOff();
+  stall_detect_timer = millis();
+  RotorAZ_raw_last = RotorAZ_raw;
+  compute_rotor_move();
+  return true;
+}
+
 //____________________________________ compute_rotor_move _________________________________________________
 //   
 // compute what direction needed to take to avoid hard and manual limits.

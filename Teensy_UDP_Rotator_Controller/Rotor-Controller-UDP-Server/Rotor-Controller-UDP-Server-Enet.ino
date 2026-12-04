@@ -711,8 +711,12 @@ size_t web_cb_status_json(char *buf, size_t cap) {
     const char *dir_str = (MoveRotor == CW) ? "CW" : (MoveRotor == CCW) ? "CCW" : "IDLE";
     const char *spd_str = (MoveRotor == STOP) ? "IDLE"
                         : (last_motion_state == 1 || last_motion_state == 3) ? "FAST" : "SLOW";
+    if (serial_proto_active && (millis() - serial_proto_last_cmd_ms) >= ENET_CALLER_TIMEOUT_MS) {
+        serial_proto_active = false;
+    }
     const char *ctrl_str = rotctld_udp_owner_active() ? "UDP"
-                         : web_rotctld_connected() ? "ROTCTLD" : "IDLE";
+                         : web_rotctld_connected() ? "ROTCTLD"
+                         : serial_proto_active ? "SERIAL" : "IDLE";
     const float taz_norm = (RotorTargetAZ > 360) ? (float)(RotorTargetAZ - 360) : (float)RotorTargetAZ;
     const bool interlock = !rotor_motion_allowed();
 
@@ -911,6 +915,102 @@ void web_server_poll(void) {
                     slot.client.flush();
                     slot.reset();
                 }
+            }
+        }
+    }
+}
+
+//____________________________ Dual Serial Protocol: GS232 + EasyComm II __________________________
+//
+namespace {
+constexpr size_t SERIAL_PROTO_LINE_CAP = 128;
+char serial_proto_line[SERIAL_PROTO_LINE_CAP];
+size_t serial_proto_len = 0;
+bool serial_proto_overflow = false;
+char serial_proto_last_term = '\0';
+
+float sp_cb_get_az(void) {
+    return RotorAZ;
+}
+
+bool sp_cb_goto_az(float az_deg) {
+    if (rotctld_udp_owner_active()) {
+        return false;
+    }
+    serial_proto_active = true;
+    serial_proto_last_cmd_ms = millis();
+    Serial.print("RTR1-serial GOTO ");
+    Serial.println(az_deg, 1);
+    return rotor_goto_az(az_deg);
+}
+
+bool sp_cb_manual_ccw(void) {
+    if (rotctld_udp_owner_active()) {
+        return false;
+    }
+    serial_proto_active = true;
+    serial_proto_last_cmd_ms = millis();
+    Serial.println("RTR1-serial CCW");
+    return rotor_manual_ccw();
+}
+
+bool sp_cb_manual_cw(void) {
+    if (rotctld_udp_owner_active()) {
+        return false;
+    }
+    serial_proto_active = true;
+    serial_proto_last_cmd_ms = millis();
+    Serial.println("RTR1-serial CW");
+    return rotor_manual_cw();
+}
+
+void sp_cb_stop(void) {
+    Serial.println("RTR1-serial STOP");
+    rotor_stop_all();
+}
+
+const RotorSerialProto::Callbacks kSerialProtoCallbacks = {
+    sp_cb_get_az,
+    sp_cb_goto_az,
+    sp_cb_manual_ccw,
+    sp_cb_manual_cw,
+    sp_cb_stop,
+};
+}  // namespace
+
+void serial_proto_poll(void) {
+    int budget = 128;
+    while (ROTOR_PROTO_SERIAL.available() > 0 && budget-- > 0) {
+        const int ch = ROTOR_PROTO_SERIAL.read();
+        if (ch < 0) {
+            break;
+        }
+        if (ch == '\r' || ch == '\n') {
+            // Swallow the \n half of a \r\n pair so a single command is not processed twice.
+            if (ch == '\n' && serial_proto_last_term == '\r' && serial_proto_len == 0 && !serial_proto_overflow) {
+                serial_proto_last_term = '\0';
+                continue;
+            }
+            serial_proto_last_term = (char)ch;
+            if (serial_proto_overflow) {
+                ROTOR_PROTO_SERIAL.write("?>\r\n", 4);
+            } else if (serial_proto_len > 0) {
+                serial_proto_line[serial_proto_len] = '\0';
+                char reply[128];
+                const size_t n = RotorSerialProto::handle_line(
+                    serial_proto_line, kSerialProtoCallbacks, reply, sizeof(reply));
+                if (n > 0) {
+                    ROTOR_PROTO_SERIAL.write(reply, n);
+                }
+            }
+            serial_proto_len = 0;
+            serial_proto_overflow = false;
+        } else {
+            serial_proto_last_term = '\0';
+            if (serial_proto_len + 1 < SERIAL_PROTO_LINE_CAP) {
+                serial_proto_line[serial_proto_len++] = (char)ch;
+            } else {
+                serial_proto_overflow = true;
             }
         }
     }

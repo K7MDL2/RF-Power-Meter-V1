@@ -188,6 +188,7 @@ void setup()
   set_pins();
   // Open serial communications and wait for port to open:
   Serial.begin(115200);
+  ROTOR_PROTO_SERIAL.begin(9600);   // GS232 / EasyComm II on SerialUSB1 (COM43 / ttyACM1)
   analogReadResolution(10);   // position math expects 0-1023 counts
   analogReadAveraging(32);    // hardware-average each analogRead for a quieter position reading
   digitalWrite(LED, OFF);
@@ -350,6 +351,7 @@ void loop()
 #endif
     rotctld_poll();
     web_server_poll();
+    serial_proto_poll();
     if (rx_count!=0)
       get_remote_cmd();       // scan buffer for command strings
     

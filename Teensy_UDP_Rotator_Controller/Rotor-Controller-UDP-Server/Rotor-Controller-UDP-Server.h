@@ -17,6 +17,7 @@ using namespace qindesign::network;
 #include "RotorRotctld.h"
 #include "RotorWebUi.h"
 #include "RotorWebServer.h"
+#include "RotorSerialProto.h"
 // 
 //____________________________________ Defines _________________________________________________
 //
@@ -70,6 +71,11 @@ bool rotctld_started = false;
 #define WEB_SERVER_PORT 80
 EthernetServer web_server(WEB_SERVER_PORT);
 bool web_server_started = false;
+
+// Dual-protocol serial interface (Yaesu GS232 + EasyComm II) on Teensy Triple Serial CDC #2
+#define ROTOR_PROTO_SERIAL SerialUSB1
+unsigned long serial_proto_last_cmd_ms = 0;
+bool serial_proto_active = false;
 // 
 //____________________________________ Variables _________________________________________________
 //
