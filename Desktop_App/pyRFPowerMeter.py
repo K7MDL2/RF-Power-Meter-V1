@@ -1,15 +1,25 @@
 # pyRFPowerMeter.py
 
 from threading import Thread, Timer
+from typing import Dict, Optional, Tuple
 import time
 import math
 import socket
 import select
-import serial
-import serial.tools.list_ports as cports
+import queue
 import sys
 import os
 import json
+import debug_output
+from window_position import read_window_position, remember_window_position, save_window_position
+
+debug_log = debug_output.DebugOutput()
+debug_log.install()
+if debug_output.hide_owned_windows_console() or sys.__stderr__ is None:
+    debug_output.report_unhandled_exceptions()
+
+import serial
+import serial.tools.list_ports as cports
 import tkinter as tk
 import tkinter.font as tkFont
 from tkinter import FALSE
@@ -29,8 +39,7 @@ from tkinter import RIGHT
 from tkinter import ttk
 from tkinter.messagebox import showinfo
 #from tkinter import *
-from tkinter.filedialog import askopenfilename
-from tktable import Table
+from tkinter.filedialog import askopenfilename, asksaveasfilename
 import sys, threading
 thread_names = {t.ident: t.name for t in threading.enumerate()}
 
@@ -43,6 +52,14 @@ print('__file__={0:<35} | __name__={1:<20} | __package__={2:<20}'.format(__file_
 
 import wsjtx_packets as pywsjtx
 import simple_server
+import rotator_backup_gui
+import rotator_config_editor
+import meter_backup_gui
+import eeprom_backup_gui
+import legacy_meter_backup
+import meter_protocol
+import meter_panel
+import station_profiles
 import tkinter.messagebox
 import socket
 
@@ -146,8 +163,8 @@ version_string = "RF Wattmeter Remote\nby K7MDL\nV3.1.0 December 2, 2026"
 myTitle = ("K7MDL Remote Power Meter " + PowerMeterVersionNum)      # Windows Title Bar Text
 
 # edit these to match your meter ID and Rig/Location text for this meter instance
-myRig = "Cabinet"       # Rig name and location - about 10 characters max
-myRig_meter_ID = "100"                 #  Change to set your default meter ID.  Overridden on cmd line or config file
+myRig = "K3 w/2M Amp"       # Rig name and location - about 10 characters max
+myRig_meter_ID = "101"                 #  Change to set your default meter ID.  Overridden on cmd line or config file
                            # --> Always 3 digits, 100 to 119 only allowed.  
 #myWSJTX_ID = "WSJT-X-None"     # "WSJT-X" default as of WSJT-X version V2.1.   Change this to match your WSJT-X instance name. See below.
 #myWSJTX_ID = "WSJT-X - K3-VHF"      #  Personalized example - Change this to match your WSJT-X instance name. 
@@ -168,16 +185,17 @@ myWSJTX_ID = "NONE"  # Ignore WSJTX comms
 #myRig_meter_ID = "105"    # Change to match your power meter ID.
 
 # addressing information of target
-HIDE_POWER_INFO = 2   # set to 0 to show (normal) or 1 to hide Ref and SWR info only, 2 to hide all (Fwd, Ref and SWR)
+HIDE_POWER_INFO = 1   # set to 0 to show (normal) or 1 to hide Ref and SWR info only, 2 to hide all (Fwd, Ref and SWR)
 ROTOR_ENABLE = 1  # 1 is ENABLED, any other value or commented out is DISABLED
 myRotator_meter_ID = "100"        #  Change to match the meterIS in your rotator.
 IPADDR_OF_ROTOR = '192.168.2.189'  # for rotator controller
 PORTNUM_OF_ROTOR_SENDTO = 7946     # rotator's UDP port
-IPADDR_OF_METER = '192.168.2.188'   # for RF Wattmeter/Band Decoder
+IPADDR_OF_METER = '192.168.2.190'   # for RF Wattmeter/Band Decoder
 PORTNUM_OF_METER_SENDTO = 7941      # wattmeter's UDP port
+LEGACY_METER_LISTEN_PORT = 7940     # pre-3.0 meter's fixed reply port
 #MY_UDP_IP = '224.255.0.1'       # multicast address and port alternative
 MY_UDP_IP = "127.0.0.1"        # default local machine address
-WSJTX_UDP_PORT = 2238  #2237 normal            # change to match your WSJTX source of data port number. 2237 is a common WSJTX default port.  See below for more info...
+WSJTX_UDP_PORT = 2239  #2238  #2237 normal            # change to match your WSJTX source of data port number. 2237 is a common WSJTX default port.  See below for more info...
 # I am using 2334 with JTAlert re-broadcasting
 
 #  This program can optionally use WSJT-X UDP reporting broadcasts to automatically track your radio's frequency and send a command
@@ -226,8 +244,14 @@ comms  = None   #  False is off.  App.comm wil then toggle to on state.
 ser = None
 port_name = None
 restart_serial = 0
+meter_protocol_monitor = meter_protocol.MeterProtocol()
 heartbeat_timer = 0
 send_meter_cmd_flag = False   # Boolean to gate Serial thread to send cmd byte to meter.  Cmd comes from USB thread
+meter_command_lock = threading.Lock()
+meter_command_owner = None
+meter_command_inflight = False
+meter_reset_owner = None
+meter_reset_claim_sequence = None
 out = ""
 s_data = ""
 cmd = ""
@@ -237,8 +261,9 @@ meter_data_fl  = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0] # stores the same inf
 meter_data2 = ["","","","","","","","","",""]
 meter_data_fl2  = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0] # stores the same info in same psotion when possible as a float
 cal_flag = 0
-cal_response = (0, "", "", "", ())
+cal_response: Tuple[int, str, str, str, Tuple[str, ...]] = (0, "", "", "", ())
 cmd_flag = 0
+cmd_progress_response: Tuple[int, str] = (0, "")
 FwdVal_Hi = ""
 FwdVal_Lo = ""
 RefVal_Hi = ""
@@ -263,9 +288,7 @@ my_git_site = "https://github.com/K7MDL2/RF-Power-Meter-V1"
 pywsjtx_git_site = "https://github.com/bmo/py-wsjtx"
 nextion_git_site = "https://github.com/itead/ITEADLIB_Arduino_Nextion"
 update_cfg_win_callback = None
-meter_sock = None
 rotor_action = ["",""]
-rotor_sock = None
 rotor_busy = False
 rotor_data = ["","","","","","","","","","",""]
 send_rotor_cmd_flag = False
@@ -280,6 +303,89 @@ TX_Status = "0"  # 0 is RX, 1 is TX state, updated by message 173 from meer for 
 APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 STATE_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_state.json")
 DEFAULT_CONFIG_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_config.json")
+STARTUP_WINDOW_POSITION_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_startup_window.json")
+METER_CONFIG_POSITION_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_meter_config_window.json")
+CAL_PREFS_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_cal_prefs.json")
+DEFAULT_CAL_PREFS = {"units": "Watts", "pwr_hi": "100", "pwr_lo": "10"}
+
+
+def load_cal_power_prefs(path=None):
+    prefs = dict(DEFAULT_CAL_PREFS)
+    target = path or CAL_PREFS_FILE
+    try:
+        with open(target, "r", encoding="utf-8") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError):
+        return prefs
+    if not isinstance(data, dict):
+        return prefs
+    units = data.get("units")
+    if units in ("Watts", "dBm"):
+        prefs["units"] = units
+    for key in ("pwr_hi", "pwr_lo"):
+        value = data.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = str(value)
+        if isinstance(value, str) and value.strip():
+            prefs[key] = value.strip()
+    return prefs
+
+
+def save_cal_power_prefs(units, pwr_hi, pwr_lo, path=None):
+    target = path or CAL_PREFS_FILE
+    payload = {
+        "units": units if units in ("Watts", "dBm") else DEFAULT_CAL_PREFS["units"],
+        "pwr_hi": str(pwr_hi).strip() or DEFAULT_CAL_PREFS["pwr_hi"],
+        "pwr_lo": str(pwr_lo).strip() or DEFAULT_CAL_PREFS["pwr_lo"],
+    }
+    try:
+        with open(target, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2)
+    except OSError as error:
+        print("Could not save calibration power preferences {}: {}".format(target, error))
+METER_TABLE_POSITION_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_meter_table_window.json")
+ROTATOR_CONFIG_POSITION_FILE = os.path.join(APP_DIR, "pyRFPowerMeter_rotator_config_window.json")
+ACTIVE_PROFILE_PATH = None
+
+
+def current_station_profile():
+    return {
+        "profile_name": myRig,
+        "port": port_name or ("UDP" if comms is None else ""),
+        "meter_id": str(myRig_meter_ID),
+        "meter_ip": IPADDR_OF_METER,
+        "meter_port": PORTNUM_OF_METER_SENDTO,
+        "hide_power_info": HIDE_POWER_INFO,
+        "hide_titlebar": bool(hide_titlebar),
+        "wsjtx_port": WSJTX_UDP_PORT,
+        "rotor_enable": bool(ROTOR_ENABLE == 1),
+        "rotor_ip": IPADDR_OF_ROTOR,
+        "rotor_port": PORTNUM_OF_ROTOR_SENDTO,
+        "rotor_id": str(myRotator_meter_ID),
+    }
+
+
+def apply_station_profile(profile, profile_path=None):
+    global myRig, myTitle, myRig_meter_ID, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO
+    global HIDE_POWER_INFO, hide_titlebar, WSJTX_UDP_PORT, ROTOR_ENABLE
+    global IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO, myRotator_meter_ID
+    global ACTIVE_PROFILE_PATH, WINDOW_POSITION_FILE
+    prof = station_profiles.normalize_profile(profile)
+    myRig = prof["profile_name"]
+    myTitle = "RF Power Meter & Band Decoder - " + myRig
+    myRig_meter_ID = prof["meter_id"]
+    IPADDR_OF_METER = prof["meter_ip"]
+    PORTNUM_OF_METER_SENDTO = prof["meter_port"]
+    HIDE_POWER_INFO = prof["hide_power_info"]
+    hide_titlebar = bool(prof["hide_titlebar"])
+    WSJTX_UDP_PORT = prof["wsjtx_port"]
+    ROTOR_ENABLE = 1 if prof["rotor_enable"] else 0
+    IPADDR_OF_ROTOR = prof["rotor_ip"]
+    PORTNUM_OF_ROTOR_SENDTO = prof["rotor_port"]
+    myRotator_meter_ID = prof["rotor_id"]
+    ACTIVE_PROFILE_PATH = profile_path
+    WINDOW_POSITION_FILE = station_profiles.profile_window_position_path(APP_DIR, profile_path)
+    return prof
 
 def read_last_config_path():
     try:
@@ -326,6 +432,148 @@ def valid_ip_address(text):
         return all(part.isdigit() and 0 <= int(part) <= 255 for part in parts)
     except ValueError:
         return False
+
+def cancel_subwindow_afters(window):
+    after_ids = getattr(window, "_after_ids", None)
+    if not after_ids:
+        return
+    for after_id in list(after_ids):
+        try:
+            window.after_cancel(after_id)
+        except tk.TclError:
+            pass
+    after_ids.clear()
+
+
+def schedule_subwindow_after(window, delay_ms, callback):
+    if window is None or getattr(window, "_closing", False):
+        return None
+    try:
+        if not window.winfo_exists():
+            return None
+    except tk.TclError:
+        return None
+    if not hasattr(window, "_after_ids"):
+        window._after_ids = set()
+    holder = [None]
+
+    def runner():
+        if holder[0] is not None:
+            window._after_ids.discard(holder[0])
+        if getattr(window, "_closing", False):
+            return
+        try:
+            if not window.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        callback()
+
+    try:
+        after_id = window.after(delay_ms, runner)
+    except tk.TclError:
+        return None
+    holder[0] = after_id
+    window._after_ids.add(after_id)
+    return after_id
+
+
+def configure_editor_position(window, path, width, height, x, y, on_close=None):
+    position = read_window_position(window, path)
+    if position is not None:
+        x, y = position
+    window.geometry('%dx%d+%d+%d' % (width, height, x, y))
+    window.update_idletasks()
+    last_position = [window.winfo_x(), window.winfo_y()]
+    window.bind("<Configure>", lambda event: remember_window_position(
+        window, event, last_position), add="+")
+
+    def cancel_afters():
+        after_ids = getattr(window, "_after_ids", None)
+        if not after_ids:
+            return
+        for after_id in list(after_ids):
+            try:
+                window.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        after_ids.clear()
+
+    def close():
+        if getattr(window, "_closing", False):
+            return
+        window._closing = True
+        cancel_afters()
+        if callable(on_close):
+            try:
+                on_close()
+            except Exception as error:
+                print("Error in subwindow close handler: {}".format(error))
+        save_window_position(window, last_position, path)
+        try:
+            if window.winfo_exists():
+                window.destroy()
+        except tk.TclError:
+            pass
+
+    window.protocol("WM_DELETE_WINDOW", close)
+    window.bind("<Destroy>", lambda event: cancel_afters() if event.widget is window else None, add="+")
+    return close
+
+
+def create_subwindow(parent, title, position_file=None, width=None, height=None, x=None, y=None, on_close=None):
+    window = tk.Toplevel(parent) if parent is not None else tk.Toplevel()
+    window._after_ids = set()
+    window._closing = False
+    window.title(title)
+    if position_file and width is not None and height is not None:
+        if x is None:
+            x = int(window.winfo_screenwidth() / 3)
+        if y is None:
+            y = int(window.winfo_screenheight() / 30)
+        configure_editor_position(window, position_file, width, height, x, y, on_close=on_close)
+    else:
+        if width is not None and height is not None:
+            if x is None:
+                x = int(window.winfo_screenwidth() / 3)
+            if y is None:
+                y = int(window.winfo_screenheight() / 30)
+            window.geometry('%dx%d+%d+%d' % (width, height, x, y))
+
+        def close():
+            if getattr(window, "_closing", False):
+                return
+            window._closing = True
+            cancel_subwindow_afters(window)
+            if callable(on_close):
+                try:
+                    on_close()
+                except Exception as error:
+                    print("Error in subwindow close handler: {}".format(error))
+            try:
+                if window.winfo_exists():
+                    window.destroy()
+            except tk.TclError:
+                pass
+
+        window.protocol("WM_DELETE_WINDOW", close)
+        window.bind("<Destroy>", lambda event: cancel_subwindow_afters(window) if event.widget is window else None, add="+")
+    return window
+
+def enable_window_drag(root, handle):
+    drag_offset = [0, 0]
+
+    def start_drag(event):
+        drag_offset[:] = [event.x_root - root.winfo_x(), event.y_root - root.winfo_y()]
+
+    def drag(event):
+        x = event.x_root - drag_offset[0]
+        y = event.y_root - drag_offset[1]
+        root.geometry("+{}+{}".format(x, y))
+
+    handle.configure(cursor="fleur")
+    handle.bind("<ButtonPress-1>", start_drag)
+    handle.bind("<B1-Motion>", drag)
 # ---------- end startup config handling ----------
 
 
@@ -339,15 +587,26 @@ def isfloat(x):
 #
 #__________  UDP Rotator Network handler in its own thread.  ________________________________________________________________
 #               Monitors and Commands Rotator controller
-#   
+#
+def open_udp_socket(port=0):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("", port))
+        sock.settimeout(0.2)
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
 class UDP_Rotor(Thread):
     def __init__(self):
         #self.setDaemon(True)
         # Call Thread constructor
         super().__init__()
         if ROTOR_ENABLE == 0:
-            print("Rotator Feature not enabled")
-            return
+            raise RuntimeError("Rotator feature is not enabled")
+        self.sock = open_udp_socket()
         self.keep_running_UDP_Rotor = True
         print(" UDP Rotor Network Thread Startup ^^^^^^^^^^")
 
@@ -362,7 +621,7 @@ class UDP_Rotor(Thread):
             while self.keep_running_UDP_Rotor:
                 if time.monotonic() >= next_keepalive:
                     try:
-                        rotor_sock.sendto(b"RFPM_KEEPALIVE", (IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+                        self.sock.sendto(b"RFPM_KEEPALIVE", (IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
                     except OSError as e:
                         print("Rotator keepalive failed: {}".format(e))
                     next_keepalive = time.monotonic() + 2
@@ -371,10 +630,10 @@ class UDP_Rotor(Thread):
                 time.sleep(0.05)
         finally:
             try:
-                rotor_sock.sendto(b"RFPM_RELEASE", (IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+                self.sock.sendto(b"RFPM_RELEASE", (IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
             except OSError as e:
                 print("Rotator release failed: {}".format(e))
-            rotor_sock.close()
+            self.sock.close()
 
     def UDP_Rotor_Tx(self):
         global rotor_cmd
@@ -388,14 +647,13 @@ class UDP_Rotor(Thread):
             try:
                 # send the command
                 m = "{},120,{},{},{}" .format(myRotator_meter_ID,rotor_cmd,rotor_cmd_data,'\n').encode()
-                rotor_sock.sendto(m, (IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+                self.sock.sendto(m, (IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
                 print("TX to Rotator Controller Msg = {}" .format(m)) 
             except OSError as e:
                 print("TX to Rotator Controller FAILED Error = {}" .format(e)) 
         #time.sleep(0.1) 
            
     def UDP_Rotor_Rx(self):
-        global rotor_sock
         global rotor_data
         global rotor_action
         global rotor_busy
@@ -405,7 +663,7 @@ class UDP_Rotor(Thread):
         if (ROTOR_ENABLE == 1):          
             #print(" Listening for UDP Rotator Controller messages")        
             try:                
-                buf, sender = rotor_sock.recvfrom(1024)
+                buf, sender = self.sock.recvfrom(1024)
                 #if sender > 1000: print(sender)    # just gets rid of unused var error, does nothing for us here.
                 #print("Received message before decode: {}" .format(buf))
                 r_data = buf.decode()
@@ -463,8 +721,24 @@ class UDP_Meter(Thread):
         self.keep_running_UDP = True
         print(" UDP Network Thread Startup ^^^^^^^^^^")
         if comms != None:
-            print("Should not be here in UDP_Meter thread right now")
-            return
+            raise RuntimeError("Cannot start meter UDP while serial communication is selected")
+        self.sock = open_udp_socket()
+        self.maintenance_commands = queue.Queue()
+        self.legacy_sock = None
+        self.legacy_socket_error = None
+        try:
+            self.legacy_sock = open_udp_socket(LEGACY_METER_LISTEN_PORT)
+            self.legacy_sock.setblocking(False)
+        except OSError as error:
+            if self.legacy_sock is not None:
+                self.legacy_sock.close()
+                self.legacy_sock = None
+            self.legacy_socket_error = str(error)
+            print(f"Legacy meter UDP port {LEGACY_METER_LISTEN_PORT} unavailable: {error}")
+
+    def request_legacy_capture(self, token):
+        self.maintenance_commands.put((token, "252"))
+        self.maintenance_commands.put((token, "60"))
 
     def stop(self):
         # Call this from another thread to stop the serial handling process
@@ -479,71 +753,108 @@ class UDP_Meter(Thread):
                 if time.monotonic() >= next_keepalive:
                     try:
                         message = b"RFPM_KEEPALIVE" if subscribed else b"RFPM_SUBSCRIBE"
-                        meter_sock.sendto(message, (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+                        self.sock.sendto(message, (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+                        if not subscribed:
+                            request = f"{myRig_meter_ID},120,{meter_protocol.VERSION_COMMAND},,\n"
+                            self.sock.sendto(request.encode("ascii"), (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
                         subscribed = True
                     except OSError as e:
                         print("Meter subscription/keepalive failed: {}".format(e))
                     next_keepalive = time.monotonic() + 2
                 self.UDP_Rx()
+                self.UDP_Rx_legacy()
                 self.UDP_Tx()
-                time.sleep(0.05)
+                time.sleep(0.01)
         finally:
-            meter_sock.close()
+            meter_protocol_monitor.fail_capture("Meter UDP connection stopped during legacy capture")
+            self.sock.close()
+            if self.legacy_sock is not None:
+                self.legacy_sock.close()
     
     def UDP_Tx(self):
-        global send_meter_cmd_flag
         global comms
-        global cmd_data
-        global cmd
         global myRig_meter_ID
        
-        if (comms == None and send_meter_cmd_flag == True):  
+        if comms is None:
+            try:
+                token, maintenance_command = self.maintenance_commands.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                if not meter_protocol_monitor.capture_is_active(token):
+                    return
+                if discard_meter_command():
+                    meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
+                    return
+                try:
+                    request = f"{myRig_meter_ID},120,{maintenance_command},,\n".encode("ascii")
+                    if self.sock.sendto(request, (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO)) != len(request):
+                        meter_protocol_monitor.fail_capture("Legacy capture command had a short UDP write")
+                except OSError as error:
+                    meter_protocol_monitor.fail_capture(f"Legacy capture UDP command failed: {error}")
+                return
+            if meter_protocol_monitor.is_capturing():
+                if discard_meter_command():
+                    meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
+                return
+            command = claim_meter_command()
+            if command is None:
+                return
+            command_name, command_data, _owner = command
             print("send commands")
-            send_meter_cmd_flag = False  
             try:
                 # send the command
-                m = "{},120,{},{},{}" .format(myRig_meter_ID,cmd,cmd_data,'\n').encode()
-                meter_sock.sendto(m, (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+                m = "{},120,{},{},{}" .format(myRig_meter_ID,command_name,command_data,'\n').encode()
+                self.sock.sendto(m, (IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
                 print("TX to CPU Msg = {}" .format(m)) 
             except OSError as e:
                 print("TX to CPU FAILED Error = {}" .format(e)) 
+            finally:
+                finish_meter_command(command)
         #time.sleep(0.1) 
+
+    def UDP_Rx_legacy(self):
+        if self.legacy_sock is None or comms is not None:
+            return
+        for _ in range(64):
+            try:
+                data, sender = self.legacy_sock.recvfrom(4096)
+            except BlockingIOError:
+                return
+            except OSError as error:
+                meter_protocol_monitor.fail_capture(f"Legacy meter UDP receive failed: {error}")
+                print(f"Legacy meter UDP receive failed: {error}")
+                self.legacy_sock.close()
+                self.legacy_sock = None
+                self.legacy_socket_error = str(error)
+                return
+            if sender[0] != IPADDR_OF_METER:
+                continue
+            text = data.decode("utf-8", errors="ignore")
+            if text:
+                meter_protocol_monitor.feed(text)
+                Power_Data().get_power_data(text)
            
     def UDP_Rx(self):
         global s_data
         global comms
-        global meter_sock
-        pd = Power_Data
-        buf = {}
-        
-        if (comms == None):          
-            #print(" listening for UDP messages")
-            try:                
-                buf, sender = meter_sock.recvfrom(4096)
-                #if sender > 1000: print(sender)    # just gets rid of unused var error, does nothing for us here.
-                #print("Received message before decode: {}" .format(buf))
-                #s_data = buf.decode()
-                #print(s_data)
-                #try:
+        pd = Power_Data()
+        if (comms == None):
+            try:
+                buf, sender = self.sock.recvfrom(4096)
                 s_data = buf.decode(encoding="utf-8", errors='ignore')
                 if not s_data:
                     return
-                #except:
-                #    s_data = buf.decode("ascii", errors='ignore')
+                meter_protocol_monitor.feed(s_data)
                 if s_data[0] == ">":
                     print("CMD received message echo: {}" .format(s_data))
-                #else:
-                #print("Rcvd: {}" .format(s_data))
-                pd.get_power_data(pd, str(s_data))
-            except UnicodeDecodeError: # catch error and ignore it
-                print("Unicode decode error caught")  # will get this on CPU resets
-            except socket.timeout:
+                pd.get_power_data(str(s_data))
+            except UnicodeDecodeError:
+                print("Unicode decode error caught")
+            except (BlockingIOError, socket.timeout):
                 pass
-                #print("Timeout on data received from UDP")
             except socket.error:
-                #print("No data received from UDP")    
-                pass  
-        #time.sleep(0.1)
+                pass
 #
 #__________  Network handler in its own thread.  ________________________________________________________________
 #               Monitors WSJT-X broadcast packets to extract frequency for band changing
@@ -608,7 +919,7 @@ class WSJTX_Decode(Thread):   # WSJTX and UDP rx thread
                             band = str(band[:-3])
                             if band != freq or freq != last_freq:
                                 #print(" Meter band not matched to radio: Meter: {}  Radio: {}" .format(band, freq))                    
-                                Send_Mtr_Cmds.send_meter_cmd(self, int(freq), "", False)
+                                Send_Mtr_Cmds().send_meter_cmd(int(freq), "", False)
                                 print('{} {} {} {} {} {}' .format("Dial Frequency is : ", freq, "    Was : ", last_freq, "   Meter Band : ", band))                            
                                 last_freq = freq                                
                             else:
@@ -619,9 +930,11 @@ class WSJTX_Decode(Thread):   # WSJTX and UDP rx thread
 #  Handles the Serial Port Rx and TX duties
 #
 class Serial_RxTx(Thread):
-    def __init__(self):
+    def __init__(self, port: serial.Serial):
         # Call Thread constructor
         super().__init__()
+        self.port = port
+        self.maintenance_commands = queue.Queue()
         self.open_serial_port()        
         self.keep_running = True
         print(" ^^^^^^^^^^^^^serial thread startup ^^^^^^^^^^")
@@ -633,44 +946,91 @@ class Serial_RxTx(Thread):
 
     def run(self):
         # This will run when you call .start method
+        if self.port.is_open:
+            try:
+                request = f"{myRig_meter_ID},120,{meter_protocol.VERSION_COMMAND},,\n".encode("ascii")
+                if self.port.write(request) != len(request):
+                    print("Meter protocol query failed: short serial write")
+            except serial.SerialException as error:
+                print("Meter protocol query failed: {}".format(error))
         while self.keep_running:
             self.meter_reader()
             self.ser_meter_cmd()
 
     def open_serial_port(self):
         print(" Attempting to open Serial port in Thread^^^^^^^^^^")
-        if ser.isOpen() == False:        
+        if not self.port.is_open:
             try:
-                ser.open()
-                ser.flushInput()
+                self.port.open()
+                self.port.reset_input_buffer()
             except serial.SerialException:
                 print ("error communicating...: " + str(port_name))
         else:
             print("Cannot open serial port "  + str(port_name))
 
     def close_serial_port(self):
-        if ser.isOpen():        
+        if self.port.is_open:
             try:
-                ser.close()                
+                self.port.close()
             except serial.SerialException:
                 print ("error communicating while closing serial port: " + str(port_name))
         else:
             print("Serial port already closed:  "  + str(port_name))
 
+    def request_legacy_capture(self, token):
+        self.maintenance_commands.put((token, "252"))
+        self.maintenance_commands.put((token, "60"))
+
     def ser_meter_cmd(self):
         global send_meter_cmd_flag
-        global cmd
-        global cmd_data        
-        if send_meter_cmd_flag == True and comms != None:   # if True then the UDP thread has a cmd waiting to send out.       
-            if ser.isOpen():
-                try:              
-                    print("---> Write Cmd:{}  Cmd2:{}" .format(str(cmd), str(cmd_data)))                    
-                    ser.write("{},120,{},{},{}" .format(myRig_meter_ID,cmd,cmd_data,'\n').encode())
+        try:
+            maintenance = self.maintenance_commands.get_nowait()
+        except queue.Empty:
+            maintenance = None
+        if maintenance is not None:
+            token, maintenance_command = maintenance
+            if not meter_protocol_monitor.capture_is_active(token):
+                return
+            if discard_meter_command():
+                meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
+                print("Meter command rejected during legacy capture")
+                return
+            if not self.port.is_open:
+                meter_protocol_monitor.fail_capture("Serial port closed during legacy capture")
+                return
+            try:
+                request = f"{myRig_meter_ID},120,{maintenance_command},,\n".encode("ascii")
+                if self.port.write(request) != len(request):
+                    meter_protocol_monitor.fail_capture("Legacy capture command had a short serial write")
+            except serial.SerialException as error:
+                meter_protocol_monitor.fail_capture(f"Legacy capture command failed: {error}")
+            return
+        if meter_protocol_monitor.is_capturing():
+            if discard_meter_command():
+                meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
+                print("Meter command rejected during legacy capture")
+            return
+        if comms != None:
+            if self.port.is_open:
+                command = claim_meter_command()
+                if command is None:
+                    return
+                command_name, command_data, owner = command
+                retry = False
+                try:
+                    print("---> Write Cmd:{}  Cmd2:{}" .format(str(command_name), str(command_data)))
+                    request = "{},120,{},{},{}" .format(myRig_meter_ID,command_name,command_data,'\n').encode()
+                    written = self.port.write(request)
+                    if written != len(request):
+                        print("Meter command had a short serial write; outcome is unknown")
+                        return
                     print("---> Write Completed")
-                    send_meter_cmd_flag = False                             
                 except serial.SerialException:
                     print ("error communicating while writing serial port: " + str(port_name))
-            else:
+                    retry = owner is None
+                finally:
+                    finish_meter_command(command, retry)
+            elif send_meter_cmd_flag:
                 print("cannot access serial port to send commands")    
         #time.sleep(0.1) 
         
@@ -680,23 +1040,25 @@ class Serial_RxTx(Thread):
         out = ""  # Preparing the out variable 
         try:
             if restart_serial == 0:                             
-                if ser.isOpen():                                
+                if self.port.is_open:
                     try:                           
-                        waiting = ser.inWaiting()
+                        waiting = self.port.in_waiting
                         if waiting == 0:
                             time.sleep(0.05)
                             return
-                        out = ser.read(waiting).decode()
+                        out = self.port.read(waiting).decode()
                         if len(out) < 1:
                             time.sleep(0.05)
                             return    
+                        meter_protocol_monitor.feed(out)
                         #print(out)
-                        Power_Data.get_power_data(self, out)                                           
+                        Power_Data().get_power_data(out)
                     except UnicodeDecodeError: # catch error and ignore it
                         print("Unicode decode error caught")  # will get this on CPU resets
                     except serial.SerialException:
                         # There is nothing
                         print("No Data waiting at serial port: " + str(port_name))
+                        meter_protocol_monitor.fail_capture("Serial read failed during legacy capture")
                         restart_serial = 1      # restart serial_Rx thread to recover
                         return None
                     except TypeError as e:
@@ -735,6 +1097,7 @@ class Power_Data():
         global cal_flag
         global cal_response
         global cmd_flag
+        global cmd_progress_response
         global FwdVal_Hi
         global FwdVal_Lo
         global RefVal_Hi
@@ -754,6 +1117,7 @@ class Power_Data():
         global PORTA_IS_PTT_Val
         global PORTB_IS_PTT_Val
         global PORTC_IS_PTT_Val
+        global decoder_update_seq
         global TX_Status
         global TX_Status_Last
 
@@ -773,6 +1137,8 @@ class Power_Data():
                         if meter_data_tmp[1] == "150":   # Cal Table Dump Messages
                             #print("Cal Dump")
                             print("{}" .format(meter_data_tmp))
+                        elif meter_data_tmp[1] == meter_protocol.VERSION_MESSAGE:
+                            pass
                         elif meter_data_tmp[1] == "161":   # Cal progress message start
                             cal_flag = 1
                             FwdVal_Hi = meter_data_tmp[3]
@@ -792,6 +1158,9 @@ class Power_Data():
                             cmd_flag = 1       
                             print(" -------------cmd flag = 1 -------------")                            
                         elif meter_data_tmp[1] == "162":   # Cmd progress message end
+                            result = meter_data_tmp[7] if len(meter_data_tmp) == 8 else (
+                                "" if len(meter_data_tmp) <= 7 else "INVALID_RESPONSE")
+                            cmd_progress_response = (cmd_progress_response[0] + 1, result)
                             cmd_flag = 0                            
                             print(" -------------cmd flag = 0 -------------")
                         elif meter_data_tmp[1] == "173":   # real time PTT status
@@ -802,21 +1171,18 @@ class Power_Data():
                                 else:
                                     print(" -------------Changed to RX State  {}" .format(TX_Status))                            
                         elif meter_data_tmp[1] == "172":   # Get Band Decoder Translation Mode Values resulting from Message to CPU #60
-                            Dis_OTRPS_Ch_flag = meter_data_tmp[2]   # Get OTRSP band change enable state
-                            Inp_Val = meter_data_tmp[3]             # Band Decoder Input Port Translation Value
-                            PortA_Val = meter_data_tmp[4]           # Band Decoder Port A Translation Value
-                            PortB_Val = meter_data_tmp[5]           # Band Decoder Port B Translation Value
-                            PortC_Val = meter_data_tmp[6]           # Band Decoder Port C Translation Value
-                            InputPort_pattern = meter_data_tmp[7]   # Band Decoder Input Port Custom Pattern Value
-                            PortA_pattern = meter_data_tmp[8]       # Band Decoder Port A Custom Pattern Value
-                            PortB_pattern = meter_data_tmp[9]      # Band Decoder Port B Custom Pattern Value
-                            PortC_pattern = meter_data_tmp[10]      # Band Decoder Port C Custom Pattern Value
-                            PTT_IN_POLARITY_Val = meter_data_tmp[11]     # Band Decoder PTT input Active HI/LO
-                            PTT_OUT_POLARITY_Val = meter_data_tmp[12]    # Band Decoder PTT output Active HI/LO
-                            CW_KEY_OUT_POLARITY_val = meter_data_tmp[13]    # Band Decoder CW_KET from OTRSP Active HI/LO
-                            PORTA_IS_PTT_Val = meter_data_tmp[14]    # Band Decoder PortA follow PTT Active HI/LO
-                            PORTB_IS_PTT_Val = meter_data_tmp[15]    # Band Decoder PortB follow PTT Active HI/LO
-                            PORTC_IS_PTT_Val = meter_data_tmp[16]    # Band Decoder PortC follow PTT Active HI/LO
+                            try:
+                                decoder_values = [int(meter_data_tmp[i]) for i in
+                                                  (2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16)]
+                            except (IndexError, ValueError) as error:
+                                print("Invalid band decoder response: {}".format(error))
+                                return
+                            (Dis_OTRPS_Ch_flag, Inp_Val, PortA_Val, PortB_Val, PortC_Val,
+                             PTT_IN_POLARITY_Val, PTT_OUT_POLARITY_Val, CW_KEY_OUT_POLARITY_val,
+                             PORTA_IS_PTT_Val, PORTB_IS_PTT_Val, PORTC_IS_PTT_Val) = decoder_values
+                            InputPort_pattern, PortA_pattern, PortB_pattern, PortC_pattern = meter_data_tmp[7:11]
+                            with meter_command_lock:
+                                decoder_update_seq += 1
                             print("Band Decoder Translation Mode Values from CPU = ", meter_data_tmp)
                         elif meter_data_tmp[1] == "171":   # voltage, current and temperature data
                             meter_data2 = meter_data_tmp  
@@ -841,7 +1207,7 @@ class Power_Data():
                             #print("{0:} FLT= {1:}" .format("3 ID Match Data ", meter_data_fl))
                         else:                            
                             print(" Msg from meter = {}" .format(meter_data_tmp))
-                            for i in len(meter_data):
+                            for i in range(len(meter_data)):
                                 meter_data[i] = ""
                                 meter_data_fl[i] = 0.0
                     else:  # No ID Match
@@ -871,8 +1237,120 @@ class Power_Data():
 #_____________________________________________________________________________________________________________
 # Used by the app to queue up a command to be sent the meter via either of the Network and Serial threads.
 #
+def claim_meter_command():
+    global send_meter_cmd_flag, meter_command_owner, meter_command_inflight, meter_reset_claim_sequence
+    with meter_command_lock:
+        if not send_meter_cmd_flag or meter_command_inflight:
+            return None
+        command = (cmd, cmd_data, meter_command_owner)
+        if cmd == "194" and meter_command_owner is not None and meter_command_owner is meter_reset_owner:
+            meter_reset_claim_sequence = cmd_progress_response[0]
+        send_meter_cmd_flag = False
+        meter_command_owner = None
+        meter_command_inflight = True
+        return command
+
+
+def discard_meter_command():
+    global send_meter_cmd_flag, meter_command_owner
+    with meter_command_lock:
+        pending = send_meter_cmd_flag
+        send_meter_cmd_flag = False
+        meter_command_owner = None
+        return pending
+
+
+def finish_meter_command(command, retry=False):
+    global send_meter_cmd_flag, cmd, cmd_data, meter_command_owner, meter_command_inflight
+    name, data, owner = command
+    with meter_command_lock:
+        meter_command_inflight = False
+        if retry and not send_meter_cmd_flag and owner is None and meter_reset_owner is None:
+            cmd, cmd_data, meter_command_owner = name, data, owner
+            send_meter_cmd_flag = True
+
+
+decoder_update_seq = 0
+
+
+def wait_meter_command_idle(timeout=0.5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with meter_command_lock:
+            if not send_meter_cmd_flag and not meter_command_inflight:
+                return True
+        time.sleep(0.01)
+    return False
+
+
+def send_meter_cmd_reliable(cmd_str, cmd_data_str, timeout=0.5):
+    wait_meter_command_idle(timeout)
+    if not Send_Mtr_Cmds().send_meter_cmd(cmd_str, cmd_data_str, True):
+        return False
+    wait_meter_command_idle(timeout)
+    return True
+
+
+def request_decoder_values(timeout=0.6, retries=3):
+    for _ in range(retries):
+        with meter_command_lock:
+            seq_before = decoder_update_seq
+        if not send_meter_cmd_reliable("60", "", timeout=0.5):
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with meter_command_lock:
+                if decoder_update_seq > seq_before:
+                    return True
+            time.sleep(0.02)
+    print("Timed out waiting for band decoder values (msg 172) from meter")
+    return False
+
+
+def parse_custom_pattern(raw_text, label):
+    text = str(raw_text).strip()
+    if not text:
+        raise ValueError(f"{label} custom pattern cannot be blank (enter 0-255)")
+    try:
+        value = int(text, 10)
+    except ValueError as error:
+        raise ValueError(f"{label} custom pattern must be a decimal integer (0-255)") from error
+    if not 0 <= value <= 255:
+        raise ValueError(f"{label} custom pattern must be between 0 and 255")
+    return str(value)
+
+
+def apply_decoder_globals_to_editor(editor):
+    editor.CustomInp.set(str(InputPort_pattern))
+    editor.CustomA.set(str(PortA_pattern))
+    editor.CustomB.set(str(PortB_pattern))
+    editor.CustomC.set(str(PortC_pattern))
+    editor.BDec_In.set(Inp_Val)
+    editor.BDec_A.set(PortA_Val)
+    editor.BDec_B.set(PortB_Val)
+    editor.BDec_C.set(PortC_Val)
+    editor.Dis_OTRPS_Ch.set(Dis_OTRPS_Ch_flag)
+    editor.PTT_IN_pol.set(PTT_IN_POLARITY_Val)
+    editor.PTT_OUT_pol.set(PTT_OUT_POLARITY_Val)
+    editor.CW_KEY_OUT_pol.set(CW_KEY_OUT_POLARITY_val)
+    editor.PORTA_IS_PTT_var.set(PORTA_IS_PTT_Val)
+    editor.PORTB_IS_PTT_var.set(PORTB_IS_PTT_Val)
+    editor.PORTC_IS_PTT_var.set(PORTC_IS_PTT_Val)
+    with meter_command_lock:
+        editor._last_decoder_seq = decoder_update_seq
+
+
 class Send_Mtr_Cmds():
-    def send_meter_cmd(self, cmd_str, cmd_data_str, direct_cmd):
+    def send_meter_cmd(self, cmd_str, cmd_data_str, direct_cmd, reset_owner=None):
+        with meter_command_lock:
+            if ((meter_reset_owner is not None and meter_reset_owner is not reset_owner) or
+                    (reset_owner is not None and
+                     (meter_reset_owner is not reset_owner or send_meter_cmd_flag or meter_command_inflight))):
+                print("Meter command rejected while factory reset is active or the command slot is busy")
+                return False
+            return self._send_meter_cmd(cmd_str, cmd_data_str, direct_cmd, reset_owner)
+
+    def _send_meter_cmd(self, cmd_str, cmd_data_str, direct_cmd, reset_owner):
         # cmd is type chr to be converted to byte
         # direct_cmd is BOOL to specify if it is a direct command such as button push for 144 
         #    vs a UDP freqwuency which can vary in a range
@@ -883,7 +1361,12 @@ class Send_Mtr_Cmds():
         global send_meter_cmd_flag
         global cmd
         global cmd_data
- 
+        global meter_command_owner
+        if meter_protocol_monitor.is_capturing():
+            meter_protocol_monitor.fail_capture("A meter command was requested during legacy capture")
+            print("Meter command rejected during legacy capture")
+            return False
+
         # parse the frequency passed to call specific band command byte to be sent by another function
         #print("Meter Cmd Order is to " + str(cmd))
         if direct_cmd == True:              
@@ -939,6 +1422,8 @@ class Send_Mtr_Cmds():
             else: 
                 pass                    # in case we add more
         send_meter_cmd_flag = True
+        meter_command_owner = reset_owner
+        return True
         #time.sleep(0.0001)
 
 # # # _____________________Window Frame Handler for the GUI and managing starting and stopping._____________________________
@@ -947,7 +1432,7 @@ class App(tk.Frame):
     STRIDE = 8
     DELAY = 100
 
-    def __init__(self, master=None):
+    def __init__(self, master: tk.Tk):
         # Call superclass constructor
         super().__init__(master)
         self.serial_rx = None
@@ -956,12 +1441,111 @@ class App(tk.Frame):
         self.udp_meter = None
         self.udp_rotor = None
         #self.grid()
-        self.pack_propagate(0) # don't shrink
+        self.pack_propagate(False) # don't shrink
         self.pack(fill=BOTH, expand=1)
         self.createWidgets()
         self.update()
-        self.master.protocol("WM_DELETE_WINDOW", self.exit_protocol)
+        self.last_window_position = [self.master.winfo_x(), self.master.winfo_y()]
+        master.protocol("WM_DELETE_WINDOW", self.exit_protocol)
+        self.protocol_started_at = time.monotonic()
+        self.protocol_notice = None
+        master.after(1000, self.check_meter_protocol)
         print(threading.enumerate())
+
+    def check_meter_protocol(self):
+        state, version, firmware, seen = meter_protocol_monitor.status()
+        notice = (state, version, firmware, seen)
+        if state == "mismatch" and notice != self.protocol_notice:
+            self.protocol_notice = notice
+            tkinter.messagebox.showerror(
+                "Meter protocol mismatch",
+                f"Meter firmware {firmware} uses protocol {version}; this desktop expects "
+                f"protocol {meter_protocol.PROTOCOL_VERSION}. Verify compatibility before using controls.",
+                parent=self.master)
+        elif state == "invalid" and notice != self.protocol_notice:
+            self.protocol_notice = notice
+            tkinter.messagebox.showerror("Meter protocol", "The meter sent an invalid protocol response.",
+                                         parent=self.master)
+        elif (state == "unknown" and seen and time.monotonic() - self.protocol_started_at >= 5
+              and notice != self.protocol_notice):
+            self.protocol_notice = notice
+            if tkinter.messagebox.askyesno(
+                    "Meter version unknown",
+                    "The meter did not report a protocol version. It may be pre-3.0, released 3.0, "
+                    "or the response may have been lost. If you have independently confirmed it is "
+                    "pre-3.0, capture its available settings before upgrading?",
+                    parent=self.master):
+                self.backup_legacy_meter()
+        elif (state == "unknown" and not seen and time.monotonic() - self.protocol_started_at >= 5
+              and notice != self.protocol_notice and
+              ((self.serial_rx is not None and self.serial_rx.is_alive()) or
+               (self.udp_meter is not None and self.udp_meter.is_alive()))):
+            self.protocol_notice = notice
+            tkinter.messagebox.showwarning(
+                "Meter version unknown",
+                "No meter response was received. The firmware version is unknown; "
+                "check the connection and meter ID.", parent=self.master)
+        self.master.after(1000, self.check_meter_protocol)
+
+    def backup_legacy_meter(self):
+        title = "Legacy meter capture"
+        state, _, _, seen = meter_protocol_monitor.status()
+        worker = self.serial_rx if comms is True else self.udp_meter if comms is None else None
+        if worker is None or not worker.is_alive():
+            tkinter.messagebox.showerror(title, "Start the meter connection (UDP or USB) first.",
+                                         parent=self.master)
+            return
+        if comms is None and worker.legacy_sock is None:
+            tkinter.messagebox.showerror(
+                title, f"Cannot listen for older meter replies on UDP port {LEGACY_METER_LISTEN_PORT}: "
+                f"{worker.legacy_socket_error}. Close the application using that port and restart UDP.",
+                parent=self.master)
+            return
+        if state != "unknown" or not seen or time.monotonic() - self.protocol_started_at < 5:
+            tkinter.messagebox.showerror(title, "Legacy capture requires a responding meter with an unknown version.",
+                                         parent=self.master)
+            return
+        if not tkinter.messagebox.askyesno(
+                title, "Have you independently confirmed this meter has pre-3.0 firmware?\n\n"
+                "This reads its live calibration table and current-band decoder report. Values are "
+                "rounded; other settings and band patterns are missing. It is not a full EEPROM backup.",
+                parent=self.master):
+            return
+        path = asksaveasfilename(parent=self.master, title="Save partial legacy meter report",
+                                 defaultextension=".json",
+                                 filetypes=[("JSON files", "*.json"), ("All files", "*")],
+                                 confirmoverwrite=False)
+        if not path:
+            return
+        with meter_command_lock:
+            started = (meter_reset_owner is None and not send_meter_cmd_flag and
+                       not meter_command_inflight and meter_protocol_monitor.begin_capture())
+        if not started:
+            tkinter.messagebox.showerror(title, "Meter is busy or its version changed; retry.",
+                                         parent=self.master)
+            return
+        worker.request_legacy_capture(meter_protocol_monitor.capture_token())
+        self.master.after(100, self._poll_legacy_capture, path, time.monotonic() + 15, worker)
+
+    def _poll_legacy_capture(self, path, deadline, worker):
+        title = "Legacy meter capture"
+        try:
+            report = meter_protocol_monitor.capture_result()
+            if report is None:
+                if not worker.is_alive() or time.monotonic() >= deadline:
+                    raise ValueError("Incomplete report or meter connection lost")
+                self.master.after(100, self._poll_legacy_capture, path, deadline, worker)
+                return
+            legacy_meter_backup.save(path, myRig_meter_ID, report)
+        except (OSError, ValueError) as error:
+            meter_protocol_monitor.end_capture()
+            tkinter.messagebox.showerror(title, f"Capture failed: {error}\n\n"
+                                         "Any new file may be incomplete or unverified.", parent=self.master)
+            return
+        meter_protocol_monitor.end_capture()
+        tkinter.messagebox.showinfo(title, f"Partial legacy report saved to:\n{path}\n\n"
+                                    "It is not a full backup and cannot yet be restored automatically.",
+                                    parent=self.master)
 
     def exit_protocol(self):
         # Will be called when the main window is closed
@@ -971,6 +1555,9 @@ class App(tk.Frame):
 
         #if comms:
         #if ser.isOpen() == True:                
+        if cancel_factory_reset():
+            print("Factory reset cancelled on exit; any transmitted command has an unknown outcome")
+        save_window_position(self.master, self.last_window_position)
         if self.serial_rx:
             self.serial_rx.stop()
         #if self.wsjtx_decode:
@@ -1394,7 +1981,7 @@ class App(tk.Frame):
             self.QUIT.configure(fg='white', bg="red")             
             restart_serial = 0   
 
-        self.meter_id_f.after(200, self.update_label)  # refresh the live data display in the GUI window
+        self.meter_id_f.after(50, self.update_label)  # refresh the live data display in the GUI window
     
     # These functions are called by a button to do something with the power meter such as change cal sets for a new band
 
@@ -1611,9 +2198,12 @@ class App(tk.Frame):
         global comms
         global meter_data
         global meter_data_fl
-        global meter_sock
-
         if comms == True:
+            if self.serial_rx is None:
+                comms = False
+                self.QUIT.configure(text="Off", fg='black', bg="light grey")
+                tkinter.messagebox.showerror("Serial communication", "Serial worker is unavailable.")
+                return
             # Closing comms   - do not call this if they are already off!
             comms = False
             self.QUIT.configure(text = format("Off"))
@@ -1627,19 +2217,40 @@ class App(tk.Frame):
                 meter_data_fl[i] = 0
             print(" Serial thread stopped ")
         elif comms == False:
+            if ser is None:
+                tkinter.messagebox.showerror("Serial communication", "Serial port is unavailable.")
+                return
+            meter_protocol_monitor.reset(myRig_meter_ID)
+            self.protocol_started_at = time.monotonic()
+            self.protocol_notice = None
             comms = True
             self.QUIT.configure(text = format("On"))
             self.QUIT.configure(fg="black", bg="green")
-            self.serial_rx = Serial_RxTx()
-            self.serial_rx.start() 
+            self.serial_rx = Serial_RxTx(ser)
+            try:
+                self.serial_rx.start()
+            except RuntimeError:
+                self.serial_rx.stop()
+                self.serial_rx = None
+                comms = False
+                self.QUIT.configure(text="Off", fg='black', bg="light grey")
+                raise
             print(" Serial thread started ")
         elif comms == None:         # ethernet option to serial.  UDP_Meter or Serial, only one should be enabled at a time.
             print(" main loop starting up UDP!")
-            self.udp_meter = UDP_Meter()            
-            meter_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  #UDP
-            meter_sock.bind(("", 0))
-            meter_sock.settimeout(0.2)
-            self.udp_meter.start()
+            if not self.udp_meter or not self.udp_meter.is_alive():
+                meter_protocol_monitor.reset(myRig_meter_ID)
+                self.protocol_started_at = time.monotonic()
+                self.protocol_notice = None
+                self.udp_meter = UDP_Meter()
+                try:
+                    self.udp_meter.start()
+                except RuntimeError:
+                    self.udp_meter.sock.close()
+                    if self.udp_meter.legacy_sock is not None:
+                        self.udp_meter.legacy_sock.close()
+                    self.udp_meter = None
+                    raise
             #pass 
         else:
             print("Serial thread not started")
@@ -1652,16 +2263,16 @@ class App(tk.Frame):
             self.start_UDP_rotor()      # start up Rotator controller thread.
     
     def start_UDP_rotor(self):
-        global rotor_sock
-
         if self.udp_rotor and self.udp_rotor.is_alive():
             return
         print(" main loop starting up UDP Rotor!")
-        self.udp_rotor = UDP_Rotor()            
-        rotor_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)  #UDP
-        rotor_sock.bind(("", 0))
-        rotor_sock.settimeout(0.2)
-        self.udp_rotor.start()
+        self.udp_rotor = UDP_Rotor()
+        try:
+            self.udp_rotor.start()
+        except RuntimeError:
+            self.udp_rotor.sock.close()
+            self.udp_rotor = None
+            raise
 
     def NewFile(self):
         print("New File!")
@@ -1672,8 +2283,7 @@ class App(tk.Frame):
 
     def About(self):
         print(version_string)
-        abt = tk.Tk()      
-        #   Later improve to save config file and remember the last position 
+        abt = create_subwindow(self.master, "About RF Power Meter & Band Decoder", width=700, height=400)
         screen_width = abt.winfo_screenwidth()
         screen_height = abt.winfo_screenheight()                
         w = 700   # width of our app window
@@ -1706,16 +2316,54 @@ class App(tk.Frame):
             self.udp_rotor.join(timeout=0.5)
             print("Stopping UDP Rotator Network Thread")
 
+    def open_station_profiles(self):
+        def apply_live(prof, path):
+            global port_name, comms, ser
+            was_udp_meter = self.udp_meter is not None and self.udp_meter.is_alive()
+            was_serial = self.serial_rx is not None and self.serial_rx.is_alive()
+            was_rotor = self.udp_rotor is not None and self.udp_rotor.is_alive()
+            if was_udp_meter:
+                self.udp_meter.stop()
+            if was_serial:
+                self.serial_rx.stop()
+            if was_rotor:
+                self.udp_rotor.stop()
+                self.udp_rotor.join(timeout=0.5)
+                self.udp_rotor = None
+
+            apply_station_profile(prof, path)
+            port_name = prof["port"]
+            meter_protocol_monitor.reset()
+            self.master.title(myTitle)
+            if hasattr(self, "RIG_label"):
+                self.RIG_label.config(text=myRig)
+            if port_name == "UDP":
+                comms = None
+                ser = None
+                self.start_UDP_meter()
+            elif port_name:
+                comms = True
+                self.start_serial_rx()
+            if ROTOR_ENABLE == 1:
+                self.start_UDP_rotor()
+
+        station_profiles.open_profile_manager(
+            self.master, APP_DIR, ACTIVE_PROFILE_PATH, current_station_profile(),
+            on_apply=apply_live,
+        )
+
     def start_cfg(self):
-        Cfg_Mtr()
+        Cfg_Mtr(self.master)
         print(" ---->  Started Config Window")    
         
     def start_table_cfg(self):
-        Table_Cfg_Mtr()
+        Table_Cfg_Mtr(self.master)
         print(" ---->  Started Table Config Window")
 
     def start_cfg_rtr(self):
-        Cfg_Rtr()
+        rotator_config_editor.open_editor(
+            self.master, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO,
+            lambda: rotor_data[0])
         print(" ---->  Started Rotator Config Window")   
 #
 #
@@ -1729,20 +2377,12 @@ class Cfg_Rtr(tk.Frame):
         # Call superclass constructor
         super().__init__(master) 
         self.Cfg_Rtr_Window()
-        self.master.protocol("WM_DELETE_WINDOW", self.exit_protocol) 
-
-    def exit_protocol(self):
-        # Will be called when the main window is closed
-        #self.after_cancel(update_cfg_win_callback)  
-        self.master.destroy()  # Destroy root window
-        self.master.quit()  # Exiting the main loop
 
     def Cfg_Rtr_Window(self):   
         #global xxx
                
         print("Config Screen Goes Here")
-        rtr_cfg = tk.Tk()      
-        #   Later improve to save config file and remember the last position 
+        rtr_cfg = tk.Toplevel(getattr(self, "master", None))
         screen_width = rtr_cfg.winfo_screenwidth()
         screen_height = rtr_cfg.winfo_screenheight()                
         w = 1000   # width of our app window
@@ -1751,7 +2391,8 @@ class Cfg_Rtr(tk.Frame):
         y = screen_height/30
         print('Window size and placement is %dx%d+%d+%d' % (w, h, x, y))
         rtr_cfg.title("Remote Rotator Configuration Editor")
-        rtr_cfg.geometry('%dx%d+%d+%d' % (w, h, x, y))
+        configure_editor_position(rtr_cfg, ROTATOR_CONFIG_POSITION_FILE, w, h, x, y)
+        self.rtr_cfg_win = rtr_cfg
         self.Rtr_Cfg_Band_label = tk.Label(rtr_cfg, text="Current AZ Rotor position is {}" .format(rotor_data[0]),font=('Helvetica', 18, 'bold'), bg="grey94", fg="black")
         self.Rtr_Cfg_Band_label.place(x=310, y=0)
         #time.sleep(0.1)
@@ -1760,6 +2401,21 @@ class Cfg_Rtr(tk.Frame):
 #---------------------------  Wattmeter and Band Decoder Configuration Table Editor Window----------------------------------------
 #
 class PowerCalibration:
+    P_Units: tk.StringVar
+    Pwr_Hi: tk.StringVar
+    Pwr_Lo: tk.StringVar
+    Cal_Hi_btn: tk.Button
+    Cal_Lo_btn: tk.Button
+    Cal_Fwd_btn: tk.Button
+    Cal_Ref_btn: tk.Button
+    Cal_HiV_F_Text: tk.Label
+    Cal_HiV_R_Text: tk.Label
+    Cal_LoV_F_Text: tk.Label
+    Cal_LoV_R_Text: tk.Label
+    Cfg_Band_label: tk.Label
+    cal_band: Optional[str]
+    cal_points: Dict[bool, Tuple[float, float, float]]
+
     def measure_power(self, high):
         units = self.P_Units.get()
         text = (self.Pwr_Hi if high else self.Pwr_Lo).get().strip()
@@ -1771,6 +2427,8 @@ class PowerCalibration:
         if not math.isfinite(target) or (units == "Watts" and target <= 0):
             tkinter.messagebox.showerror("Calibration", "Enter a finite level; Watts must be positive.")
             return
+        if "save_cal_power_prefs" in globals():
+            save_cal_power_prefs(units, self.Pwr_Hi.get(), self.Pwr_Lo.get())
         dbm = 10 * math.log10(target) + 30 if units == "Watts" else target
         command = str((78 if high else 76) + (units == "Watts"))
         band = meter_data[2]
@@ -1842,7 +2500,85 @@ class PowerCalibration:
         self.calculate_power(False)
 
 
-class Table_Cfg_Mtr(PowerCalibration, tk.Frame):
+def cancel_factory_reset(owner=None):
+    global meter_reset_owner, meter_command_owner, meter_reset_claim_sequence, send_meter_cmd_flag
+    with meter_command_lock:
+        if meter_reset_owner is None or (owner is not None and owner is not meter_reset_owner):
+            return False
+        if send_meter_cmd_flag and meter_command_owner is meter_reset_owner:
+            send_meter_cmd_flag = False
+            meter_command_owner = None
+        meter_reset_owner = None
+        meter_reset_claim_sequence = None
+        return True
+
+
+def finish_factory_reset(window, owner, error=None):
+    if not cancel_factory_reset(owner):
+        return
+    if not window.Reset_btn.winfo_exists():
+        print("Factory reset window closed; any transmitted command has an unknown outcome")
+        return
+    window.Reset_btn.configure(state="normal", font=('Helvetica', 12, 'bold'), bg="grey94")
+    if error:
+        tkinter.messagebox.showerror("Factory reset", error)
+
+
+def poll_factory_reset(window, owner, stage, deadline, previous_response):
+    if meter_reset_owner is not owner:
+        return
+    if not window.Reset_btn.winfo_exists():
+        finish_factory_reset(window, owner)
+        return
+    if time.monotonic() >= deadline:
+        message = ("The meter did not respond; the reset start timed out." if stage == "start" else
+                   "The reset response timed out. Its outcome is unknown; check the meter before retrying.")
+        finish_factory_reset(window, owner, message)
+        return
+    if stage == "start" and cmd_flag == 1:
+        previous_response = cmd_progress_response[0]
+        if not Send_Mtr_Cmds().send_meter_cmd("194", "", True, owner):
+            finish_factory_reset(window, owner, "Could not queue the reset command; its outcome is unknown.")
+            return
+        stage = "end"
+        deadline = time.monotonic() + 5.0
+    elif stage == "end" and cmd_flag == 0:
+        sequence, result = cmd_progress_response
+        if meter_reset_claim_sequence is None or sequence <= max(previous_response, meter_reset_claim_sequence):
+            window._root().after(100, poll_factory_reset, window, owner, stage, deadline, previous_response)
+            return
+        if result == "EEPROM_WRITE_BLOCKED":
+            finish_factory_reset(window, owner,
+                "An EEPROM write was blocked during reset. Its outcome is unknown; check the meter before retrying.")
+        elif result:
+            finish_factory_reset(window, owner,
+                "The meter returned an unrecognized reset response; its outcome is unknown.")
+        else:
+            finish_factory_reset(window, owner)
+        return
+    window._root().after(100, poll_factory_reset, window, owner, stage, deadline, previous_response)
+
+
+def factory_reset(window):
+    global meter_reset_owner
+    owner = object()
+    with meter_command_lock:
+        busy = (meter_reset_owner is not None or meter_command_inflight or
+                send_meter_cmd_flag or cmd_flag or meter_protocol_monitor.is_capturing())
+        if not busy:
+            meter_reset_owner = owner
+    if busy:
+        tkinter.messagebox.showerror("Factory reset", "Another meter command is still in progress.")
+        return
+    window.Reset_btn.configure(state="disabled")
+    print("Sending part 1 of 2 commands for Factory Reset")
+    if not Send_Mtr_Cmds().send_meter_cmd("193", "", True, owner):
+        finish_factory_reset(window, owner, "Could not queue the factory reset request.")
+        return
+    window._root().after(100, poll_factory_reset, window, owner, "start", time.monotonic() + 5.0, 0)
+
+
+class Table_Cfg_Mtr(tk.Frame):
     global update_table_cfg_win_callback
 #    def __init__(self):
         # Call superclass constructor
@@ -1853,16 +2589,7 @@ class Table_Cfg_Mtr(PowerCalibration, tk.Frame):
         self.Hi_Flag = 0
         self.Lo_Flag = 0
         self.Old_Band = 0
-        self.cal_band = None
-        self.cal_points = {}
         self.Table_Cfg_Window()
-        self.master.protocol("WM_DELETE_WINDOW", self.exit_protocol) 
-
-    def exit_protocol(self):
-        # Will be called when the main window is closed
-        #self.after_cancel(update_cfg_win_callback)  
-        self.master.destroy()  # Destroy root window
-        self.master.quit()  # Exiting the main loop
         
     def NexProgram(self):
         m_cmd = Send_Mtr_Cmds()
@@ -1905,151 +2632,116 @@ class Table_Cfg_Mtr(PowerCalibration, tk.Frame):
         m_cmd.send_meter_cmd("85",self.Curr0.get(), True)
 
     def Set_B_Dec_In_Mode(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Applying Translation Mode {} to Band Decode Input Port".format(self.BDec_In.get()))
-        m_cmd.send_meter_cmd("65",self.BDec_In.get(), True)    
-        if self.BDec_In.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Applying Custom Pattern to Band Decode Input Port using {}".format(self.CustomInp.get()))
-            time.sleep(0.1)
-            m_cmd.send_meter_cmd("69",self.CustomInp.get(), True)  
-        time.sleep(0.1)
-        self.GetDecoderValues()  
-        time.sleep(0.1)           
+        mode = self.BDec_In.get()
+        pattern = None
+        if mode == 2:
+            try:
+                pattern = parse_custom_pattern(self.CustomInp.get(), "Input Port")
+                self.CustomInp.set(pattern)
+            except ValueError as error:
+                tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+                return
+        if mode != Inp_Val or mode != 2:
+            print("Applying Translation Mode {} to Band Decode Input Port".format(mode))
+            send_meter_cmd_reliable("65", mode)
+        if mode == 2 and pattern is not None:
+            print("Applying Custom Pattern to Band Decode Input Port using {}".format(pattern))
+            send_meter_cmd_reliable("69", pattern)
+        self.Update_table_cfg_Decoder()
 
     def Set_B_Dec_A_Mode(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Applying Translation Mode {} to Band Decode Output Port A".format(self.BDec_A.get()))
-        m_cmd.send_meter_cmd("64",self.BDec_A.get(), True)    
-        if self.BDec_A.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Applying Custom Pattern to Band Decode Output Port A using {}".format(self.CustomA.get()))
-            time.sleep(0.1)
-            m_cmd.send_meter_cmd("68",self.CustomA.get(), True)
-        time.sleep(0.1)
-        self.GetDecoderValues()  
-        time.sleep(0.1)           
+        mode = self.BDec_A.get()
+        pattern = None
+        if mode == 2:
+            try:
+                pattern = parse_custom_pattern(self.CustomA.get(), "Port A")
+                self.CustomA.set(pattern)
+            except ValueError as error:
+                tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+                return
+        if mode != PortA_Val or mode != 2:
+            print("Applying Translation Mode {} to Band Decode Output Port A".format(mode))
+            send_meter_cmd_reliable("64", mode)
+        if mode == 2 and pattern is not None:
+            print("Applying Custom Pattern to Band Decode Output Port A using {}".format(pattern))
+            send_meter_cmd_reliable("68", pattern)
+        self.Update_table_cfg_Decoder()
 
     def Set_B_Dec_B_Mode(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Applying Translation Mode {} to Band Decode Output Port B".format(self.BDec_B.get()))
-        m_cmd.send_meter_cmd("63",self.BDec_B.get(), True)    
-        if self.BDec_B.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Applying Custom Pattern to Band Decode Output Port B using {}".format(self.CustomB.get()))
-            time.sleep(0.1)
-            m_cmd.send_meter_cmd("67",self.CustomB.get(), True)
-        time.sleep(0.1)
-        self.GetDecoderValues()              
-        time.sleep(0.1)
+        mode = self.BDec_B.get()
+        pattern = None
+        if mode == 2:
+            try:
+                pattern = parse_custom_pattern(self.CustomB.get(), "Port B")
+                self.CustomB.set(pattern)
+            except ValueError as error:
+                tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+                return
+        if mode != PortB_Val or mode != 2:
+            print("Applying Translation Mode {} to Band Decode Output Port B".format(mode))
+            send_meter_cmd_reliable("63", mode)
+        if mode == 2 and pattern is not None:
+            print("Applying Custom Pattern to Band Decode Output Port B using {}".format(pattern))
+            send_meter_cmd_reliable("67", pattern)
+        self.Update_table_cfg_Decoder()
 
     def Set_B_Dec_C_Mode(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Applying Translation Mode {} to Band Decode Output Port C".format(self.BDec_C.get()))
-        m_cmd.send_meter_cmd("62",self.BDec_C.get(), True)    
-        if self.BDec_C.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Applying Custom Pattern to Band Decode Output Port C using {}".format(self.CustomC.get()))
-            time.sleep(0.1)
-            m_cmd.send_meter_cmd("66",self.CustomC.get(), True)
-        time.sleep(0.1)  
-        self.GetDecoderValues()
-        time.sleep(0.1)
+        mode = self.BDec_C.get()
+        pattern = None
+        if mode == 2:
+            try:
+                pattern = parse_custom_pattern(self.CustomC.get(), "Port C")
+                self.CustomC.set(pattern)
+            except ValueError as error:
+                tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+                return
+        if mode != PortC_Val or mode != 2:
+            print("Applying Translation Mode {} to Band Decode Output Port C".format(mode))
+            send_meter_cmd_reliable("62", mode)
+        if mode == 2 and pattern is not None:
+            print("Applying Custom Pattern to Band Decode Output Port C using {}".format(pattern))
+            send_meter_cmd_reliable("66", pattern)
+        self.Update_table_cfg_Decoder()
 
     def Dis_OTRSP_Band_Change(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.Dis_OTRPS_Ch.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("DISABLE Band Change by OTRSP AUX1 Command")  
-            m_cmd.send_meter_cmd("61","1", True)  
-        else:
-            print("ENABLE Band Change by OTRSP AUX1 Command")  
-            m_cmd.send_meter_cmd("61","0", True) 
-        time.sleep(0.1)
-        self.GetDecoderValues()
-        time.sleep(0.1)
+        val = "1" if self.Dis_OTRPS_Ch.get() == 1 else "0"
+        print(("DISABLE" if val == "1" else "ENABLE") + " Band Change by OTRSP AUX1 Command")
+        send_meter_cmd_reliable("61", val)
+        self.Update_table_cfg_Decoder()
 
     def PTT_Input_Polarity(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.PTT_IN_pol.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set PTT Input to Active HI mode")  
-            m_cmd.send_meter_cmd("59","1", True)  
-        else:
-            print("Set PTT Input to Active LOW mode")  
-            m_cmd.send_meter_cmd("59","0", True) 
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        val = "1" if self.PTT_IN_pol.get() == 1 else "0"
+        print("Set PTT Input to Active {} mode".format("HI" if val == "1" else "LOW"))
+        send_meter_cmd_reliable("59", val)
+        self.Update_table_cfg_Decoder()
     
     def PTT_Ouput_Polarity(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.PTT_OUT_pol.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set PTT Output to Active HI mode")  
-            m_cmd.send_meter_cmd("58","1", True)  
-        else:
-            print("Set PTT Output to Active LOW mode")  
-            m_cmd.send_meter_cmd("58","0", True) 
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        val = "1" if self.PTT_OUT_pol.get() == 1 else "0"
+        print("Set PTT Output to Active {} mode".format("HI" if val == "1" else "LOW"))
+        send_meter_cmd_reliable("58", val)
+        self.Update_table_cfg_Decoder()
     
     def CW_Key_Polarity(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.CW_KEY_OUT_pol.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set CW Key Out to Active HI mode")  
-            m_cmd.send_meter_cmd("57","1", True)  
-        else:
-            print("Set CW Key Out to Active LOW mode")  
-            m_cmd.send_meter_cmd("57","0", True) 
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        val = "1" if self.CW_KEY_OUT_pol.get() == 1 else "0"
+        print("Set CW Key Out to Active {} mode".format("HI" if val == "1" else "LOW"))
+        send_meter_cmd_reliable("57", val)
+        self.Update_table_cfg_Decoder()
 
     def PortA_is_PTT(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.PORTA_IS_PTT_var.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Set Port A PTT Mode to Active HI mode")  
-            m_cmd.send_meter_cmd("56","2", True)  
-        elif self.PORTA_IS_PTT_var.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set Port A PTT Mode to Active LOW mode")  
-            m_cmd.send_meter_cmd("56","1", True)  
-        else:
-            print("Set Port A PTT Mode OFF")  
-            m_cmd.send_meter_cmd("56","0", True) 
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        send_meter_cmd_reliable("56", str(self.PORTA_IS_PTT_var.get()))
+        self.Update_table_cfg_Decoder()
 
     def PortB_is_PTT(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.PORTB_IS_PTT_var.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Set Port B PTT Mode to Active HI mode")  
-            m_cmd.send_meter_cmd("55","2", True)  
-        elif self.PORTB_IS_PTT_var.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set Port B PTT Mode to Active LOW mode")  
-            m_cmd.send_meter_cmd("55","1", True)  
-        else:
-            print("Set Port B PTT Mode to OFF")
-            m_cmd.send_meter_cmd("55","0", True)   
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        send_meter_cmd_reliable("55", str(self.PORTB_IS_PTT_var.get()))
+        self.Update_table_cfg_Decoder()
 
     def PortC_is_PTT(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.PORTC_IS_PTT_var.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Set Port C PTT Mode to Active HI mode")  
-            m_cmd.send_meter_cmd("54","2", True)  
-        elif self.PORTC_IS_PTT_var.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set Port C PTT Mode to Active LOW mode")  
-            m_cmd.send_meter_cmd("54","1", True)  
-        else:
-            print("Set Port C PTT Mode to OFF")  
-            m_cmd.send_meter_cmd("54","0", True) 
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        send_meter_cmd_reliable("54", str(self.PORTC_IS_PTT_var.get()))
+        self.Update_table_cfg_Decoder()
     
-    def GetDecoderValues(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        print("Retrieve Band Decoder Translation Modes and current band custom patterns")    # Used to prepopulate the Config Screen Band Decoder section to reflect current vlaues
-        m_cmd.send_meter_cmd("60","", True)    # Will result in a reply message from CPU in message type 172 which will stash values into global variable
-        time.sleep(0.1)
+    def GetDecoderValues(self):   # Query msg 172 and wait for fresh reply
+        print("Retrieve Band Decoder Translation Modes and current band custom patterns")
+        return request_decoder_values()
 
     def Save_to_Meter(self):   # Commit to EEPROM
         m_cmd = Send_Mtr_Cmds()
@@ -2087,8 +2779,7 @@ class Table_Cfg_Mtr(PowerCalibration, tk.Frame):
         global PORTB_IS_PTT_Val
         global PORTC_IS_PTT_Val                
         print("Table Config Screen Goes Here")
-        table_cfg = tk.Tk()      
-        #   Later improve to save config file and remember the last position 
+        table_cfg = tk.Toplevel(getattr(self, "master", None))
         screen_width = table_cfg.winfo_screenwidth()
         screen_height = table_cfg.winfo_screenheight()                
         w = 1000   # width of our app window
@@ -2097,7 +2788,8 @@ class Table_Cfg_Mtr(PowerCalibration, tk.Frame):
         y = screen_height/30
         print('Window size and placement is %dx%d+%d+%d' % (w, h, x, y))
         table_cfg.title("Remote Wattmeter Configuration Table Editor")
-        table_cfg.geometry('%dx%d+%d+%d' % (w, h, x, y))
+        configure_editor_position(table_cfg, METER_TABLE_POSITION_FILE, w, h, x, y)
+        self.table_cfg_win = table_cfg
         
         self.Table_Cfg_Band_label = tk.Label(table_cfg, text="Current Band for Edit is {}" .format(meter_data[2]),font=('Helvetica', 18, 'bold'), bg="grey94", fg="black")
         self.Table_Cfg_Band_label.place(x=330, y=10) 
@@ -2230,15 +2922,15 @@ class Table_Cfg_Mtr(PowerCalibration, tk.Frame):
         #  Cal Temp, Voltage and Current
         #
         self.Temp = StringVar(table_cfg)
-        self.Temp.set(0)  # default entry
+        self.Temp.set("0")  # default entry
         self.HVDC = StringVar(table_cfg)
-        self.HVDC.set(28.0)  # default entry
+        self.HVDC.set("28.0")  # default entry
         self.V14 = StringVar(table_cfg)
-        self.V14.set(13.6)  # default entry
+        self.V14.set("13.6")  # default entry
         self.Curr = StringVar(table_cfg)
-        self.Curr.set(10.0)  # default entry
+        self.Curr.set("10.0")  # default entry
         self.Curr0 = StringVar(table_cfg)
-        self.Curr0.set(0.0)  # default entry
+        self.Curr0.set("0.0")  # default entry
 
         self.Cal_VText = tk.Label(table_cfg,text='--------Calibrate Temp Volts and Current--------', font=('Helvetica', 12, 'bold'), justify=LEFT)
         self.Cal_VText.place(x=560, y=140, height=20)
@@ -2307,10 +2999,10 @@ class Table_Cfg_Mtr(PowerCalibration, tk.Frame):
         self.PORTC_IS_PTT_var = IntVar(table_cfg)
 
         self.Update_table_cfg_Decoder()
-        self.CustomInp.set(InputPort_pattern)  # default entry
-        self.CustomA.set(PortA_pattern)  # default entry
-        self.CustomB.set(PortB_pattern)  # default entry
-        self.CustomC.set(PortC_pattern)  # default entry
+        self.CustomInp.set(str(InputPort_pattern))  # default entry
+        self.CustomA.set(str(PortA_pattern))  # default entry
+        self.CustomB.set(str(PortB_pattern))  # default entry
+        self.CustomC.set(str(PortC_pattern))  # default entry
         self.BDec_In.set(Inp_Val)
         self.BDec_A.set(PortA_Val)
         self.BDec_B.set(PortB_Val)
@@ -2446,123 +3138,92 @@ class Table_Cfg_Mtr(PowerCalibration, tk.Frame):
         time.sleep(0.1)
 
     def update_table_cfg_win(self):
-        #self.Table_Cfg_Band_label.config(text="Edit Band Table Data", font=('Helvetica', 18, 'bold'), bg="grey94", fg="black")
+        win = getattr(self, "table_cfg_win", None)
+        if win is None or getattr(win, "_closing", False) or not win.winfo_exists():
+            return
         self.Table_Cfg_Band_label.config(text="Current Band for Edit is {}" .format(meter_data[2]),font=('Helvetica', 18, 'bold'), bg="grey94", fg="black")
         if meter_data[2] != self.Old_Band:
+            self.Old_Band = meter_data[2]
             self.Update_table_cfg_Decoder()
-        self.Old_Band = meter_data[2]
-        #update_cfg_win_callback = self.Table_Cfg_Band_label.after(500, self.update_cfg_win)   
-        self.Table_Cfg_Band_label.after(500, self.update_table_cfg_win)
+        elif decoder_update_seq != getattr(self, "_last_decoder_seq", -1):
+            apply_decoder_globals_to_editor(self)
+        schedule_subwindow_after(win, 100, self.update_table_cfg_win)
 
-    def Update_table_cfg_Decoder(self):  
-        self.GetDecoderValues()
-        time.sleep(0.1)
-        self.CustomInp.set(InputPort_pattern)
-        self.CustomA.set(PortA_pattern)
-        self.CustomB.set(PortB_pattern)
-        self.CustomC.set(PortC_pattern)
-        self.BDec_In.set(Inp_Val)
-        self.BDec_A.set(PortA_Val)
-        self.BDec_B.set(PortB_Val)
-        self.BDec_C.set(PortC_Val)
-        self.Dis_OTRPS_Ch.set(Dis_OTRPS_Ch_flag)
+    def Update_table_cfg_Decoder(self):
+        if self.GetDecoderValues():
+            apply_decoder_globals_to_editor(self)
+        else:
+            apply_decoder_globals_to_editor(self)
       
-    def Choice_Units(self):
-        #print(self.Measure_Units.get())
-        print(self.P_Units.get())
-
-    def get_Hi_Watts(self, event):
-        #global FwdVal_Hi
-        temp_val = self.Cal_Hi_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.Pwr_Hi.set(temp_val)             
-        print(self.Pwr_Hi.get())
-
-    def get_Lo_Watts(self, event):
-        temp_val = self.Cal_Lo_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.Pwr_Lo.set(temp_val)
-        print(self.Pwr_Lo.get())
-
     def get_Temp(self, event):
         temp_val = self.Cal_Temp_Entry.get()
         if temp_val == "":
-            temp_val = 1
+            temp_val = "1"
         self.Temp.set(temp_val)             
         print(self.Temp.get())
 
     def get_HVDC(self, event):
         temp_val = self.Cal_HVDC_Entry.get()
         if temp_val == "":
-            temp_val = 1
+            temp_val = "1"
         self.HVDC.set(temp_val)             
         print(self.HVDC.get())
 
     def get_V14(self, event):
         temp_val = self.Cal_V14_Entry.get()
         if temp_val == "":
-            temp_val = 1
+            temp_val = "1"
         self.V14.set(temp_val)             
         print(self.V14.get())
 
     def get_Curr(self, event):
         temp_val = self.Cal_Curr_Entry.get()
         if temp_val == "":
-            temp_val = 1
+            temp_val = "1"
         self.Curr.set(temp_val)             
         print(self.Curr.get())
         
     def get_Curr0(self, event):
         temp_val = self.Cal_Curr0_Entry.get()
         if temp_val == "":
-            temp_val = 1
+            temp_val = "1"
         self.Curr0.set(temp_val)             
         print(self.Curr0.get())
 
     def get_CustomInp(self, event):
-        temp_val = self.B_Dec_In_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.CustomInp.set(temp_val)             
+        try:
+            self.CustomInp.set(parse_custom_pattern(self.B_Dec_In_Entry.get(), "Input Port"))
+        except ValueError as error:
+            tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+            return
         print(self.CustomInp.get())
-        self.Update_table_cfg_Decoder()
 
     def get_CustomA(self, event):
-        temp_val = self.B_Dec_A_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.CustomA.set(temp_val)             
+        try:
+            self.CustomA.set(parse_custom_pattern(self.B_Dec_A_Entry.get(), "Port A"))
+        except ValueError as error:
+            tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+            return
         print(self.CustomA.get())
-        self.Update_table_cfg_Decoder()        
 
     def get_CustomB(self, event):
-        temp_val = self.B_Dec_B_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.CustomB.set(temp_val)             
+        try:
+            self.CustomB.set(parse_custom_pattern(self.B_Dec_B_Entry.get(), "Port B"))
+        except ValueError as error:
+            tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+            return
         print(self.CustomB.get())
-        self.Update_table_cfg_Decoder()        
 
     def get_CustomC(self, event):
-        temp_val = self.B_Dec_C_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.CustomC.set(temp_val)             
+        try:
+            self.CustomC.set(parse_custom_pattern(self.B_Dec_C_Entry.get(), "Port C"))
+        except ValueError as error:
+            tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+            return
         print(self.CustomC.get())
-        self.Update_table_cfg_Decoder()
 
     def Factory_Reset(self):      
-        m_cmd = Send_Mtr_Cmds()
-        print("Sending part 1 of 2 commands for Factory Reset")
-        m_cmd.send_meter_cmd("193","", True)
-        while (cmd_flag == 0):            
-            time.sleep(0.1)        
-        m_cmd.send_meter_cmd("194","", True)
-        while (cmd_flag == 1):
-            time.sleep(0.1)                    
-        self.Reset_btn.configure(font=('Helvetica', 12, 'bold'), bg="grey94")                                
+        factory_reset(self)
 
 #
 #
@@ -2582,13 +3243,6 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.cal_band = None
         self.cal_points = {}
         self.Cfg_Window()
-        self.master.protocol("WM_DELETE_WINDOW", self.exit_protocol) 
-
-    def exit_protocol(self):
-        # Will be called when the main window is closed
-        #self.after_cancel(update_cfg_win_callback)  
-        self.master.destroy()  # Destroy root window
-        self.master.quit()  # Exiting the main loop
         
     def NexProgram(self):
         m_cmd = Send_Mtr_Cmds()
@@ -2605,177 +3259,117 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         print("Dump Cal Table")
         m_cmd.send_meter_cmd("252","", True)
 
-    def Cal_Temp(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Cal Temperature")
-        m_cmd.send_meter_cmd("84",self.Temp.get(), True)
-
-    def Cal_HVDC(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Cal HV DC")
-        m_cmd.send_meter_cmd("88",self.HVDC.get(), True)
-
-    def Cal_V14(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Cal 14VDC")
-        m_cmd.send_meter_cmd("87",self.V14.get(), True)
-  
-    def Cal_Curr(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Cal Current")
-        m_cmd.send_meter_cmd("86",self.Curr.get(), True)
-    
-    def Cal_Curr0(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Cal No Load Current")
-        m_cmd.send_meter_cmd("85",self.Curr0.get(), True)
-
     def Set_B_Dec_In_Mode(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Applying Translation Mode {} to Band Decode Input Port".format(self.BDec_In.get()))
-        m_cmd.send_meter_cmd("65",self.BDec_In.get(), True)    
-        if self.BDec_In.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Applying Custom Pattern to Band Decode Input Port using {}".format(self.CustomInp.get()))
-            time.sleep(0.1)
-            m_cmd.send_meter_cmd("69",self.CustomInp.get(), True)  
-        time.sleep(0.1)
-        self.GetDecoderValues()  
-        time.sleep(0.1)           
+        mode = self.BDec_In.get()
+        pattern = None
+        if mode == 2:
+            try:
+                pattern = parse_custom_pattern(self.CustomInp.get(), "Input Port")
+                self.CustomInp.set(pattern)
+            except ValueError as error:
+                tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+                return
+        if mode != Inp_Val or mode != 2:
+            print("Applying Translation Mode {} to Band Decode Input Port".format(mode))
+            send_meter_cmd_reliable("65", mode)
+        if mode == 2 and pattern is not None:
+            print("Applying Custom Pattern to Band Decode Input Port using {}".format(pattern))
+            send_meter_cmd_reliable("69", pattern)
+        self.Update_cfg_Decoder()
 
     def Set_B_Dec_A_Mode(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Applying Translation Mode {} to Band Decode Output Port A".format(self.BDec_A.get()))
-        m_cmd.send_meter_cmd("64",self.BDec_A.get(), True)    
-        if self.BDec_A.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Applying Custom Pattern to Band Decode Output Port A using {}".format(self.CustomA.get()))
-            time.sleep(0.1)
-            m_cmd.send_meter_cmd("68",self.CustomA.get(), True)
-        time.sleep(0.1)
-        self.GetDecoderValues()  
-        time.sleep(0.1)           
+        mode = self.BDec_A.get()
+        pattern = None
+        if mode == 2:
+            try:
+                pattern = parse_custom_pattern(self.CustomA.get(), "Port A")
+                self.CustomA.set(pattern)
+            except ValueError as error:
+                tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+                return
+        if mode != PortA_Val or mode != 2:
+            print("Applying Translation Mode {} to Band Decode Output Port A".format(mode))
+            send_meter_cmd_reliable("64", mode)
+        if mode == 2 and pattern is not None:
+            print("Applying Custom Pattern to Band Decode Output Port A using {}".format(pattern))
+            send_meter_cmd_reliable("68", pattern)
+        self.Update_cfg_Decoder()
 
     def Set_B_Dec_B_Mode(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Applying Translation Mode {} to Band Decode Output Port B".format(self.BDec_B.get()))
-        m_cmd.send_meter_cmd("63",self.BDec_B.get(), True)    
-        if self.BDec_B.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Applying Custom Pattern to Band Decode Output Port B using {}".format(self.CustomB.get()))
-            time.sleep(0.1)
-            m_cmd.send_meter_cmd("67",self.CustomB.get(), True)
-        time.sleep(0.1)
-        self.GetDecoderValues()              
-        time.sleep(0.1)
+        mode = self.BDec_B.get()
+        pattern = None
+        if mode == 2:
+            try:
+                pattern = parse_custom_pattern(self.CustomB.get(), "Port B")
+                self.CustomB.set(pattern)
+            except ValueError as error:
+                tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+                return
+        if mode != PortB_Val or mode != 2:
+            print("Applying Translation Mode {} to Band Decode Output Port B".format(mode))
+            send_meter_cmd_reliable("63", mode)
+        if mode == 2 and pattern is not None:
+            print("Applying Custom Pattern to Band Decode Output Port B using {}".format(pattern))
+            send_meter_cmd_reliable("67", pattern)
+        self.Update_cfg_Decoder()
 
     def Set_B_Dec_C_Mode(self):
-        m_cmd = Send_Mtr_Cmds()
-        print("Applying Translation Mode {} to Band Decode Output Port C".format(self.BDec_C.get()))
-        m_cmd.send_meter_cmd("62",self.BDec_C.get(), True)    
-        if self.BDec_C.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Applying Custom Pattern to Band Decode Output Port C using {}".format(self.CustomC.get()))
-            time.sleep(0.1)
-            m_cmd.send_meter_cmd("66",self.CustomC.get(), True)
-        time.sleep(0.1)  
-        self.GetDecoderValues()
-        time.sleep(0.1)
+        mode = self.BDec_C.get()
+        pattern = None
+        if mode == 2:
+            try:
+                pattern = parse_custom_pattern(self.CustomC.get(), "Port C")
+                self.CustomC.set(pattern)
+            except ValueError as error:
+                tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+                return
+        if mode != PortC_Val or mode != 2:
+            print("Applying Translation Mode {} to Band Decode Output Port C".format(mode))
+            send_meter_cmd_reliable("62", mode)
+        if mode == 2 and pattern is not None:
+            print("Applying Custom Pattern to Band Decode Output Port C using {}".format(pattern))
+            send_meter_cmd_reliable("66", pattern)
+        self.Update_cfg_Decoder()
 
     def Dis_OTRSP_Band_Change(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.Dis_OTRPS_Ch.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("DISABLE Band Change by OTRSP AUX1 Command")  
-            m_cmd.send_meter_cmd("61","1", True)  
-        else:
-            print("ENABLE Band Change by OTRSP AUX1 Command")  
-            m_cmd.send_meter_cmd("61","0", True) 
-        time.sleep(0.1)
-        self.GetDecoderValues()
-        time.sleep(0.1)
+        val = "1" if self.Dis_OTRPS_Ch.get() == 1 else "0"
+        print(("DISABLE" if val == "1" else "ENABLE") + " Band Change by OTRSP AUX1 Command")
+        send_meter_cmd_reliable("61", val)
+        self.Update_cfg_Decoder()
 
     def PTT_Input_Polarity(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.PTT_IN_pol.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set PTT Input to Active HI mode")  
-            m_cmd.send_meter_cmd("59","1", True)  
-        else:
-            print("Set PTT Input to Active LOW mode")  
-            m_cmd.send_meter_cmd("59","0", True) 
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        val = "1" if self.PTT_IN_pol.get() == 1 else "0"
+        print("Set PTT Input to Active {} mode".format("HI" if val == "1" else "LOW"))
+        send_meter_cmd_reliable("59", val)
+        self.Update_cfg_Decoder()
     
     def PTT_Ouput_Polarity(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.PTT_OUT_pol.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set PTT Output to Active HI mode")  
-            m_cmd.send_meter_cmd("58","1", True)  
-        else:
-            print("Set PTT Output to Active LOW mode")  
-            m_cmd.send_meter_cmd("58","0", True) 
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        val = "1" if self.PTT_OUT_pol.get() == 1 else "0"
+        print("Set PTT Output to Active {} mode".format("HI" if val == "1" else "LOW"))
+        send_meter_cmd_reliable("58", val)
+        self.Update_cfg_Decoder()
     
     def CW_Key_Polarity(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.CW_KEY_OUT_pol.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set CW Key Out to Active HI mode")  
-            m_cmd.send_meter_cmd("57","1", True)  
-        else:
-            print("Set CW Key Out to Active LOW mode")  
-            m_cmd.send_meter_cmd("57","0", True) 
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        val = "1" if self.CW_KEY_OUT_pol.get() == 1 else "0"
+        print("Set CW Key Out to Active {} mode".format("HI" if val == "1" else "LOW"))
+        send_meter_cmd_reliable("57", val)
+        self.Update_cfg_Decoder()
 
     def PortA_is_PTT(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.PORTA_IS_PTT_var.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Set Port A PTT Mode to Active HI mode")  
-            m_cmd.send_meter_cmd("56","2", True)  
-        elif self.PORTA_IS_PTT_var.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set Port A PTT Mode to Active LOW mode")  
-            m_cmd.send_meter_cmd("56","1", True)  
-        else:
-            print("Set Port A PTT Mode OFF")  
-            m_cmd.send_meter_cmd("56","0", True) 
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        send_meter_cmd_reliable("56", str(self.PORTA_IS_PTT_var.get()))
+        self.Update_cfg_Decoder()
 
     def PortB_is_PTT(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.PORTB_IS_PTT_var.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Set Port B PTT Mode to Active HI mode")  
-            m_cmd.send_meter_cmd("55","2", True)  
-        elif self.PORTB_IS_PTT_var.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set Port B PTT Mode to Active LOW mode")  
-            m_cmd.send_meter_cmd("55","1", True)  
-        else:
-            print("Set Port B PTT Mode to OFF")
-            m_cmd.send_meter_cmd("55","0", True)   
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        send_meter_cmd_reliable("55", str(self.PORTB_IS_PTT_var.get()))
+        self.Update_cfg_Decoder()
 
     def PortC_is_PTT(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        if self.PORTC_IS_PTT_var.get() == 2:   # If custom mode then get the entered pattern and store it
-            print("Set Port C PTT Mode to Active HI mode")  
-            m_cmd.send_meter_cmd("54","2", True)  
-        elif self.PORTC_IS_PTT_var.get() == 1:   # If custom mode then get the entered pattern and store it
-            print("Set Port C PTT Mode to Active LOW mode")  
-            m_cmd.send_meter_cmd("54","1", True)  
-        else:
-            print("Set Port C PTT Mode to OFF")  
-            m_cmd.send_meter_cmd("54","0", True) 
-        time.sleep(0.2)
-        self.GetDecoderValues()
-        time.sleep(0.2)
+        send_meter_cmd_reliable("54", str(self.PORTC_IS_PTT_var.get()))
+        self.Update_cfg_Decoder()
     
-    def GetDecoderValues(self):   # Commit to EEPROM
-        m_cmd = Send_Mtr_Cmds()
-        print("Retrieve Band Decoder Translation Modes and current band custom patterns")    # Used to prepopulate the Config Screen Band Decoder section to reflect current vlaues
-        m_cmd.send_meter_cmd("60","", True)    # Will result in a reply message from CPU in message type 172 which will stash values into global variable
-        time.sleep(0.1)
+    def GetDecoderValues(self):   # Query msg 172 and wait for fresh reply
+        print("Retrieve Band Decoder Translation Modes and current band custom patterns")
+        return request_decoder_values()
 
     def Save_to_Meter(self):   # Commit to EEPROM
         m_cmd = Send_Mtr_Cmds()
@@ -2812,8 +3406,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         global PORTB_IS_PTT_Val
         global PORTC_IS_PTT_Val                
         print("Config Screen Goes Here")
-        cfg = tk.Tk()      
-        #   Later improve to save config file and remember the last position 
+        cfg = tk.Toplevel(getattr(self, "master", None))
         screen_width = cfg.winfo_screenwidth()
         screen_height = cfg.winfo_screenheight()                
         w = 1000   # width of our app window
@@ -2822,7 +3415,8 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         y = screen_height/30
         print('Window size and placement is %dx%d+%d+%d' % (w, h, x, y))
         cfg.title("Remote Wattmeter Configuration Editor")
-        cfg.geometry('%dx%d+%d+%d' % (w, h, x, y))
+        configure_editor_position(cfg, METER_CONFIG_POSITION_FILE, w, h, x, y)
+        self.cfg_win = cfg
         self.Cfg_Band_label = tk.Label(cfg, text="Current Band for Edit is {}" .format(meter_data[2]),font=('Helvetica', 18, 'bold'), bg="grey94", fg="black")
         self.Cfg_Band_label.place(x=310, y=0) 
         self.NexOperate_btn = tk.Button(cfg, text='Nextion\nOperate', command = self.NexOperate,font=('Helvetica', 12, 'bold'))
@@ -2841,19 +3435,20 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.Save_to_Meter_btn = tk.Button(cfg, text='Save to\nMeter', command = self.Save_to_Meter, font=('Helvetica', 12, 'bold'), state='normal')
         self.Save_to_Meter_btn.place(x=810, y=50, height=60, width=100)
     
+        cal_prefs = load_cal_power_prefs()
         self.Pwr_Hi = StringVar(cfg)
-        self.Pwr_Hi.set(50)  # default entry
+        self.Pwr_Hi.set(cal_prefs["pwr_hi"])
         self.Pwr_Lo = StringVar(cfg)
-        self.Pwr_Lo.set(40)  # default entry
+        self.Pwr_Lo.set(cal_prefs["pwr_lo"])
         self.Measure_Units = StringVar(cfg)
-        self.Measure_Units.set("dBm")
+        self.Measure_Units.set(cal_prefs["units"])
 
         self.Cal_Text = tk.Label(cfg,text='--------Calibrate Fwd and Ref Power Measurements--------', font=('Helvetica', 12, 'bold'), justify=LEFT)
         self.Cal_Text.place(x=40, y=140, height=20)
         self.Cal1_Text = tk.Label(cfg,text='1. Choose Units then enter high and low power levels for this band\n2. Transmit a steady carrier at each power level pushing Measure for each\n3. Push Cal Fwd Power or Cal Ref Power button to calculate', font=('Helvetica', 10), justify=LEFT)
         self.Cal1_Text.place(x=40, y=160, height=60)
 
-        self.P_Units = StringVar(cfg, "dBm")
+        self.P_Units = StringVar(cfg, cal_prefs["units"])
         #self.var.set("dBm")
         self.Cal_Choose_Units_L = tk.Label(cfg, text="Choose Units: ",font=('Helvetica', 12, 'bold'), justify='right')
         self.Cal_Choose_Units_L.place(x=100, y=225, height=20, width=130)
@@ -2865,26 +3460,32 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.Cal_Hi_Text = tk.Label(cfg,text='Enter Hi Pwr:', font=('Helvetica', 12, 'bold'), justify='right')
         self.Cal_Hi_Text.place(x=30, y=270, height=20, width=130) 
         self.Cal_Hi_Entry = tk.Entry(cfg, textvariable=self.Pwr_Hi, font=('Helvetica', 12, 'bold'))
-        self.Cal_Hi_Entry.place(x=150, y=270, height=20, width=60)     
-        self.Cal_Hi_Entry.bind('<Return>', self.get_Hi_Watts)                        
+        self.Cal_Hi_Entry.place(x=150, y=270, height=20, width=58)
+        self.Cal_Hi_Entry.bind('<Return>', self.get_Hi_Watts)
+        self.Cal_Hi_Entry.bind('<FocusOut>', self.get_Hi_Watts)
+        self.Cal_Hi_Unit_label = tk.Label(cfg, textvariable=self.P_Units, font=('Helvetica', 11, 'bold'), anchor='w')
+        self.Cal_Hi_Unit_label.place(x=212, y=270, height=20, width=48)
         self.Cal_Hi_btn = tk.Button(cfg, text='Measure', command=self.Cal_Hi, font=('Helvetica', 12, 'bold'))
-        self.Cal_Hi_btn.place(x=230, y=260, height=40, width=100) 
+        self.Cal_Hi_btn.place(x=265, y=260, height=40, width=100)
         self.Cal_HiV_F_Text = tk.Label(cfg,text="F:0.00000VDC", font=('Helvetica', 12, 'bold'))
-        self.Cal_HiV_F_Text.place(x=350, y=260, height=20, width=110) 
+        self.Cal_HiV_F_Text.place(x=375, y=260, height=20, width=110)
         self.Cal_HiV_R_Text = tk.Label(cfg,text="R:0.00000VDC", font=('Helvetica', 12, 'bold'))
-        self.Cal_HiV_R_Text.place(x=350, y=280, height=20, width=110) 
-        
+        self.Cal_HiV_R_Text.place(x=375, y=280, height=20, width=110)
+
         self.Cal_Lo_Text = tk.Label(cfg,text='Enter Lo Pwr:', font=('Helvetica', 12, 'bold'), justify='right')
         self.Cal_Lo_Text.place(x=30, y=320, height=20, width=130)
         self.Cal_Lo_Entry = tk.Entry(cfg, textvariable=self.Pwr_Lo, font=('Helvetica', 12, 'bold'))
-        self.Cal_Lo_Entry.place(x=150, y=320, height=20, width=60)         
-        self.Cal_Lo_Entry.bind('<Return>', self.get_Lo_Watts)                
+        self.Cal_Lo_Entry.place(x=150, y=320, height=20, width=58)
+        self.Cal_Lo_Entry.bind('<Return>', self.get_Lo_Watts)
+        self.Cal_Lo_Entry.bind('<FocusOut>', self.get_Lo_Watts)
+        self.Cal_Lo_Unit_label = tk.Label(cfg, textvariable=self.P_Units, font=('Helvetica', 11, 'bold'), anchor='w')
+        self.Cal_Lo_Unit_label.place(x=212, y=320, height=20, width=48)
         self.Cal_Lo_btn = tk.Button(cfg, text='Measure', command=self.Cal_Lo, font=('Helvetica', 12, 'bold'))
-        self.Cal_Lo_btn.place(x=230, y=310, height=40, width=100)
+        self.Cal_Lo_btn.place(x=265, y=310, height=40, width=100)
         self.Cal_LoV_F_Text = tk.Label(cfg,text="F:0.00000VDC", font=('Helvetica', 12, 'bold'))
-        self.Cal_LoV_F_Text.place(x=350, y=310, height=20, width=110)      
+        self.Cal_LoV_F_Text.place(x=375, y=310, height=20, width=110)
         self.Cal_LoV_R_Text = tk.Label(cfg,text="R:0.00000VDC", font=('Helvetica', 12, 'bold'))
-        self.Cal_LoV_R_Text.place(x=350, y=330, height=20, width=110)      
+        self.Cal_LoV_R_Text.place(x=375, y=330, height=20, width=110)
 
         self.Cal_Text = tk.Label(cfg,text='After measuring both high and low power for a given direction\n(Fwd or Ref) push the appropriate button to calibrate on this band\nCommit changes with Save to Meter button', font=('Helvetica', 10))  #, 'bold'))
         self.Cal_Text.place(x=40, y=360, height=60)
@@ -2894,68 +3495,6 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.Cal_Ref_btn = tk.Button(cfg,text='Cal Ref\nPower', command = self.Cal_Ref, font=('Helvetica', 12, 'bold'), state='disabled')
         self.Cal_Ref_btn.place(x=200, y=430, height=60, width=100)    
         
-        #
-        #  Cal Temp, Voltage and Current
-        #
-        self.Temp = StringVar(cfg)
-        self.Temp.set(0)  # default entry
-        self.HVDC = StringVar(cfg)
-        self.HVDC.set(28.0)  # default entry
-        self.V14 = StringVar(cfg)
-        self.V14.set(13.6)  # default entry
-        self.Curr = StringVar(cfg)
-        self.Curr.set(10.0)  # default entry
-        self.Curr0 = StringVar(cfg)
-        self.Curr0.set(0.0)  # default entry
-
-        self.Cal_VText = tk.Label(cfg,text='--------Calibrate Temp Volts and Current--------', font=('Helvetica', 12, 'bold'), justify=LEFT)
-        self.Cal_VText.place(x=560, y=140, height=20)
-        self.Cal1_VText = tk.Label(cfg,text='1. Enter your measured values\n2. For Temp a value of 0 = no scaling applied\n3. For No Load Current turn off power\n4. Push Measure to calculate', font=('Helvetica', 10), justify=LEFT)
-        self.Cal1_VText.place(x=560, y=160, height=60)
-
-        self.Cal_Temp_Text = tk.Label(cfg,text='Enter Temp :', font=('Helvetica', 12, 'bold'), justify='right')
-        self.Cal_Temp_Text.place(x=580, y=235, height=20, width=130) 
-        self.Cal_Temp_Entry = tk.Entry(cfg, textvariable=self.Temp, font=('Helvetica', 12, 'bold'))
-        self.Cal_Temp_Entry.place(x=700, y=235, height=20, width=60)     
-        self.Cal_Temp_Entry.bind('<Return>', self.get_Temp)                        
-        self.Cal_Temp_btn = tk.Button(cfg, text='Measure', command=self.Cal_Temp, font=('Helvetica', 12, 'bold'))
-        self.Cal_Temp_btn.place(x=780, y=225, height=40, width=100)         
-
-        self.Cal_HVDC_Text = tk.Label(cfg,text='Enter HV DC:', font=('Helvetica', 12, 'bold'), justify='right')
-        self.Cal_HVDC_Text.place(x=580, y=275, height=20, width=130)
-        self.Cal_HVDC_Entry = tk.Entry(cfg, textvariable=self.HVDC, font=('Helvetica', 12, 'bold'))
-        self.Cal_HVDC_Entry.place(x=700, y=275, height=20, width=60)         
-        self.Cal_HVDC_Entry.bind('<Return>', self.get_HVDC)                
-        self.Cal_HVDC_btn = tk.Button(cfg, text='Measure', command=self.Cal_HVDC, font=('Helvetica', 12, 'bold'))
-        self.Cal_HVDC_btn.place(x=780, y=265, height=40, width=100)
-
-        self.Cal_V14_Text = tk.Label(cfg,text='Enter 14VDC:', font=('Helvetica', 12, 'bold'), justify='right')
-        self.Cal_V14_Text.place(x=580, y=315, height=20, width=130)
-        self.Cal_V14_Entry = tk.Entry(cfg, textvariable=self.V14, font=('Helvetica', 12, 'bold'))
-        self.Cal_V14_Entry.place(x=700, y=315, height=20, width=60)         
-        self.Cal_V14_Entry.bind('<Return>', self.get_V14)                
-        self.Cal_V14_btn = tk.Button(cfg, text='Measure', command=self.Cal_V14, font=('Helvetica', 12, 'bold'))
-        self.Cal_V14_btn.place(x=780, y=305, height=40, width=100)
-
-        self.Cal_Curr_Text = tk.Label(cfg,text='Load Current:', font=('Helvetica', 12, 'bold'), justify='right')
-        self.Cal_Curr_Text.place(x=578, y=355, height=20, width=130)
-        self.Cal_Curr_Entry = tk.Entry(cfg, textvariable=self.Curr, font=('Helvetica', 12, 'bold'))
-        self.Cal_Curr_Entry.place(x=700, y=355, height=20, width=60)         
-        self.Cal_Curr_Entry.bind('<Return>', self.get_Curr)                
-        self.Cal_Curr_btn = tk.Button(cfg, text='Measure', command=self.Cal_Curr, font=('Helvetica', 12, 'bold'))
-        self.Cal_Curr_btn.place(x=780, y=345, height=40, width=100)
-        
-        self.Cal_Curr0_Text = tk.Label(cfg,text='No Load Current:', font=('Helvetica', 12, 'bold'), justify='right')
-        self.Cal_Curr0_Text.place(x=560, y=395, height=20, width=130)
-        self.Cal_Curr0_Entry = tk.Entry(cfg, textvariable=self.Curr0, font=('Helvetica', 12, 'bold'))
-        self.Cal_Curr0_Entry.place(x=700, y=395, height=20, width=60)         
-        self.Cal_Curr0_Entry.bind('<Return>', self.get_Curr0)                
-        self.Cal_Curr0_btn = tk.Button(cfg, text='Measure', command=self.Cal_Curr0, font=('Helvetica', 12, 'bold'))
-        self.Cal_Curr0_btn.place(x=780, y=385, height=40, width=100)
-
-        self.CalV_Text = tk.Label(cfg,text='After measuring push the Save to Meter button\n to commit changes to EEPROM', font=('Helvetica', 10))  #, 'bold'))
-        self.CalV_Text.place(x=600, y=425, height=60)
-
         #  Band Decoder Configuration
         self.CustomInp = StringVar(cfg)
         # Preset this value by reading results of Message 60 query when this window opened        
@@ -2975,10 +3514,10 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.PORTC_IS_PTT_var = IntVar(cfg)
 
         self.Update_cfg_Decoder()
-        self.CustomInp.set(InputPort_pattern)  # default entry
-        self.CustomA.set(PortA_pattern)  # default entry
-        self.CustomB.set(PortB_pattern)  # default entry
-        self.CustomC.set(PortC_pattern)  # default entry
+        self.CustomInp.set(str(InputPort_pattern))  # default entry
+        self.CustomA.set(str(PortA_pattern))  # default entry
+        self.CustomB.set(str(PortB_pattern))  # default entry
+        self.CustomC.set(str(PortC_pattern))  # default entry
         self.BDec_In.set(Inp_Val)
         self.BDec_A.set(PortA_Val)
         self.BDec_B.set(PortB_Val)
@@ -3114,130 +3653,83 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         time.sleep(0.1)
 
     def update_cfg_win(self):
+        win = getattr(self, "cfg_win", None)
+        if win is None or getattr(win, "_closing", False) or not win.winfo_exists():
+            return
         self.Cfg_Band_label.config(text="Current Band for Edit is {}" .format(meter_data[2]),font=('Helvetica', 18, 'bold'), bg="grey94", fg="black")
         if meter_data[2] != self.Old_Band:
+            self.Old_Band = meter_data[2]
             self.Update_cfg_Decoder()
-        self.Old_Band = meter_data[2]
-        #update_cfg_win_callback = self.Cfg_Band_label.after(500, self.update_cfg_win)   
-        self.Cfg_Band_label.after(500, self.update_cfg_win)
+        elif decoder_update_seq != getattr(self, "_last_decoder_seq", -1):
+            apply_decoder_globals_to_editor(self)
+        schedule_subwindow_after(win, 100, self.update_cfg_win)
 
-    def Update_cfg_Decoder(self):  
+    def Update_cfg_Decoder(self):
         self.GetDecoderValues()
-        time.sleep(0.1)
-        self.CustomInp.set(InputPort_pattern)
-        self.CustomA.set(PortA_pattern)
-        self.CustomB.set(PortB_pattern)
-        self.CustomC.set(PortC_pattern)
-        self.BDec_In.set(Inp_Val)
-        self.BDec_A.set(PortA_Val)
-        self.BDec_B.set(PortB_Val)
-        self.BDec_C.set(PortC_Val)
-        self.Dis_OTRPS_Ch.set(Dis_OTRPS_Ch_flag)
+        apply_decoder_globals_to_editor(self)
       
     def Choice_Units(self):
-        #print(self.Measure_Units.get())
-        print(self.P_Units.get())
+        units = self.P_Units.get()
+        self.Measure_Units.set(units)
+        save_cal_power_prefs(units, self.Pwr_Hi.get(), self.Pwr_Lo.get())
+        print("Calibration power units:", units)
 
-    def get_Hi_Watts(self, event):
-        #global FwdVal_Hi
-        temp_val = self.Cal_Hi_Entry.get()
+    def get_Hi_Watts(self, event=None):
+        temp_val = self.Cal_Hi_Entry.get().strip()
         if temp_val == "":
-            temp_val = 1
-        self.Pwr_Hi.set(temp_val)             
-        print(self.Pwr_Hi.get())
+            temp_val = "1"
+        self.Pwr_Hi.set(temp_val)
+        save_cal_power_prefs(self.P_Units.get(), temp_val, self.Pwr_Lo.get())
+        print("Hi Pwr:", self.Pwr_Hi.get(), self.P_Units.get())
 
-    def get_Lo_Watts(self, event):
-        temp_val = self.Cal_Lo_Entry.get()
+    def get_Lo_Watts(self, event=None):
+        temp_val = self.Cal_Lo_Entry.get().strip()
         if temp_val == "":
-            temp_val = 1
+            temp_val = "1"
         self.Pwr_Lo.set(temp_val)
-        print(self.Pwr_Lo.get())
-
-    def get_Temp(self, event):
-        temp_val = self.Cal_Temp_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.Temp.set(temp_val)             
-        print(self.Temp.get())
-
-    def get_HVDC(self, event):
-        temp_val = self.Cal_HVDC_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.HVDC.set(temp_val)             
-        print(self.HVDC.get())
-
-    def get_V14(self, event):
-        temp_val = self.Cal_V14_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.V14.set(temp_val)             
-        print(self.V14.get())
-
-    def get_Curr(self, event):
-        temp_val = self.Cal_Curr_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.Curr.set(temp_val)             
-        print(self.Curr.get())
-        
-    def get_Curr0(self, event):
-        temp_val = self.Cal_Curr0_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.Curr0.set(temp_val)             
-        print(self.Curr0.get())
+        save_cal_power_prefs(self.P_Units.get(), self.Pwr_Hi.get(), temp_val)
+        print("Lo Pwr:", self.Pwr_Lo.get(), self.P_Units.get())
 
     def get_CustomInp(self, event):
-        temp_val = self.B_Dec_In_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.CustomInp.set(temp_val)             
+        try:
+            self.CustomInp.set(parse_custom_pattern(self.B_Dec_In_Entry.get(), "Input Port"))
+        except ValueError as error:
+            tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+            return
         print(self.CustomInp.get())
-        self.Update_cfg_Decoder()
 
     def get_CustomA(self, event):
-        temp_val = self.B_Dec_A_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.CustomA.set(temp_val)             
+        try:
+            self.CustomA.set(parse_custom_pattern(self.B_Dec_A_Entry.get(), "Port A"))
+        except ValueError as error:
+            tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+            return
         print(self.CustomA.get())
-        self.Update_cfg_Decoder()        
 
     def get_CustomB(self, event):
-        temp_val = self.B_Dec_B_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.CustomB.set(temp_val)             
+        try:
+            self.CustomB.set(parse_custom_pattern(self.B_Dec_B_Entry.get(), "Port B"))
+        except ValueError as error:
+            tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+            return
         print(self.CustomB.get())
-        self.Update_cfg_Decoder()        
 
     def get_CustomC(self, event):
-        temp_val = self.B_Dec_C_Entry.get()
-        if temp_val == "":
-            temp_val = 1
-        self.CustomC.set(temp_val)             
+        try:
+            self.CustomC.set(parse_custom_pattern(self.B_Dec_C_Entry.get(), "Port C"))
+        except ValueError as error:
+            tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
+            return
         print(self.CustomC.get())
-        self.Update_cfg_Decoder()
 
     def Factory_Reset(self):      
-        m_cmd = Send_Mtr_Cmds()
-        print("Sending part 1 of 2 commands for Factory Reset")
-        m_cmd.send_meter_cmd("193","", True)
-        while (cmd_flag == 0):            
-            time.sleep(0.1)        
-        m_cmd.send_meter_cmd("194","", True)
-        while (cmd_flag == 1):
-            time.sleep(0.1)                    
-        self.Reset_btn.configure(font=('Helvetica', 12, 'bold'), bg="grey94")                                
+        factory_reset(self)
 
 def main(): 
     global hide_titlebar 
-    global meter_sock
 
     root = tk.Tk()
-    # Place window in the upper right corner of the desktop display for now.  
-    #   Later improve to save config file and remember the last position 
+    # Default to the upper-right corner if no saved position is visible.
     screen_width = root.winfo_screenwidth()
     screen_height = root.winfo_screenheight()
     print('Screen Width and Height is ', screen_width, screen_height)
@@ -3252,26 +3744,109 @@ def main():
         h = 66   # height of our app window
         x = screen_width - (w+10)
         y = 2
+    position = read_window_position(root)
+    if position is not None:
+        x, y = position
     print('Window size and placement is %dx%d+%d+%d' % (w, h, x, y))
     root.geometry('%dx%d+%d+%d' % (w, h, x, y))
     root.update_idletasks()
-    app = App() # frame within the Menu type window
+    app = App(root) # frame within the Menu type window
+    root.bind("<Configure>", lambda event: remember_window_position(root, event, app.last_window_position), add="+")
     menu = Menu(root)  # Menu type top level window
     root.config(menu=menu)
-    app.master.title(myTitle)           # title can be edited in string constant at top of this file
+    root.title(myTitle)           # title can be edited in string constant at top of this file
     if (hide_titlebar) == TRUE:
-        root.overrideredirect(1)
+        root.overrideredirect(True)
+        enable_window_drag(root, app.meter_id_f)
+        enable_window_drag(root, app.spacer4)
     filemenu = Menu(menu)
     menu.add_cascade(label="File", menu=filemenu)
     filemenu.add_command(label="New", command=(app.NewFile))
     filemenu.add_command(label="Open...", command=app.OpenFile)
+    filemenu.add_command(label="Station Profiles...", command=app.open_station_profiles)
+    filemenu.add_command(label="Open Additional Meter Panel...",
+                         command=lambda: meter_panel.choose_and_open_meter_panel(root, APP_DIR))
     filemenu.add_separator()
-    filemenu.add_command(label="Exit", command=app.quit)
+    filemenu.add_command(label="Show Debug Log...", command=lambda: debug_log.show(root))
+    filemenu.add_separator()
+    filemenu.add_command(label="Exit", command=app.exit_protocol)
     configmenu = Menu(menu)
     menu.add_cascade(label="Configuration", menu=configmenu)
     configmenu.add_command(label="Edit Meter Config...", command=app.start_cfg)   
     configmenu.add_command(label="Edit Meter Table...", command=app.start_table_cfg)   
     configmenu.add_command(label="Edit Rotor Config...", command=app.start_cfg_rtr)   
+    configmenu.add_separator()
+
+    meter_backup_menu = Menu(configmenu, tearoff=0)
+    configmenu.add_cascade(label="Meter Backup & Restore", menu=meter_backup_menu)
+    meter_backup_menu.add_command(
+        label="Backup Meter Configuration...",
+        command=lambda: meter_backup_gui.backup_meter_file(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    meter_backup_menu.add_command(
+        label="Inspect / Compare Meter Backups...",
+        command=lambda: meter_backup_gui.inspect_meter_file_backup(root))
+    meter_backup_menu.add_command(
+        label="Restore Meter Configuration...",
+        command=lambda: meter_backup_gui.restore_meter_file(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    meter_backup_menu.add_command(
+        label="Rollback Meter History (1-5)...",
+        command=lambda: meter_backup_gui.rollback_meter_file(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    meter_backup_menu.add_separator()
+    meter_backup_menu.add_command(
+        label="Recover Meter Configuration...",
+        command=lambda: meter_backup_gui.manual_recovery_meter(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+
+    rotor_backup_menu = Menu(configmenu, tearoff=0)
+    configmenu.add_cascade(label="Rotor Backup & Restore", menu=rotor_backup_menu)
+    rotor_backup_menu.add_command(
+        label="Backup Rotor Configuration...",
+        command=lambda: rotator_backup_gui.backup_rotator(
+            root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+    rotor_backup_menu.add_command(
+        label="Inspect / Compare Rotor Backups...",
+        command=lambda: rotator_backup_gui.inspect_rotator_backup(root))
+    rotor_backup_menu.add_command(
+        label="Restore Rotor Configuration...",
+        command=lambda: rotator_backup_gui.restore_file(
+            root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+    rotor_backup_menu.add_command(
+        label="Rollback Rotor History (1-5)...",
+        command=lambda: rotator_backup_gui.rollback_file(
+            root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+    rotor_backup_menu.add_separator()
+    rotor_backup_menu.add_command(
+        label="Recover Rotor Configuration...",
+        command=lambda: rotator_backup_gui.manual_recovery(
+            root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO))
+
+    legacy_menu = Menu(configmenu, tearoff=0)
+    configmenu.add_cascade(label="Legacy Upgrade & Migration (Pre-3.1)", menu=legacy_menu)
+    legacy_menu.add_command(
+        label="Capture Pre-3.0 Meter Settings (Partial)...",
+        command=app.backup_legacy_meter)
+    legacy_menu.add_command(
+        label="Review Pre-3.0 Meter Settings (Offline)...",
+        command=lambda: eeprom_backup_gui.review_legacy_meter(root))
+    legacy_menu.add_command(
+        label="Backup Legacy Meter EEPROM (v3.0)...",
+        command=lambda: meter_backup_gui.backup_meter(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    legacy_menu.add_command(
+        label="Inspect / Compare Legacy Meter EEPROM...",
+        command=lambda: meter_backup_gui.inspect_meter_backup(root))
+    legacy_menu.add_command(
+        label="Migrate Meter EEPROM to v3.1 File...",
+        command=lambda: meter_backup_gui.migrate_meter_file(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
+    legacy_menu.add_separator()
+    legacy_menu.add_command(
+        label="Migrate Rotor EEPROM to v3.1 File...",
+        command=lambda: rotator_backup_gui.prepare_file_migration(
+            root, IPADDR_OF_ROTOR, PORTNUM_OF_ROTOR_SENDTO, migrate=True))
     helpmenu = Menu(app)
     menu.add_cascade(label="Help", menu=helpmenu)
     helpmenu.add_command(label="About...", command=app.About)   
@@ -3338,11 +3913,24 @@ if __name__ == '__main__':
         config_path = [read_last_config_path()]   # list so nested handlers can rebind it
 
         def ComPortSelect(event):              
+            global comms
             port_name = None
             index_list = listbox.curselection()      
             if (index_list != ()):            
                 port = index_list[0]
+                previous_comms = comms
                 port_name = ask_for_input(port+1)   # +1 is to match the cmd line dialog that adjust the displayed list starting with 1, not 0
+                if port_name is None or port_name != listbox.get(port):
+                    comms = previous_comms
+                    listbox.selection_clear(0, END)
+                    for idx in range(listbox.size()):
+                        if listbox.get(idx) == com_port_var.get():
+                            listbox.selection_set(idx)
+                            break
+                    tkinter.messagebox.showerror(
+                        "Serial port selection", "The available ports changed. Please reopen the selection dialog.",
+                        parent=dialog)
+                    return
                 com_port_var.set(port_name)                          
                 listbox_label.configure(text='USB Port: {}' .format(com_port_var.get()))                
             else:
@@ -3403,7 +3991,11 @@ if __name__ == '__main__':
                 print("Meter IP address set to", ip_text)
             if write_startup_config(config_path[0], com_port_var.get(), myRig_meter_ID, ip_text):
                 write_last_config_path(config_path[0])
-            dialog.destroy()     
+            close_dialog()
+
+        def close_dialog():
+            save_window_position(dialog, last_dialog_position, STARTUP_WINDOW_POSITION_FILE)
+            dialog.destroy()
 
         dialog = tk.Tk()
         dialog.title("RF Wattmeter Remote")         
@@ -3411,7 +4003,15 @@ if __name__ == '__main__':
         height = 215
         x = 400
         y = 100
-        dialog.geometry('%dx%d+%d+%d' % (width, height, x, y))     
+        position = read_window_position(dialog, STARTUP_WINDOW_POSITION_FILE)
+        if position is not None:
+            x, y = position
+        dialog.geometry('%dx%d+%d+%d' % (width, height, x, y))
+        dialog.update_idletasks()
+        last_dialog_position = [dialog.winfo_x(), dialog.winfo_y()]
+        dialog.bind("<Configure>", lambda event: remember_window_position(
+            dialog, event, last_dialog_position), add="+")
+        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
         com_port_var=tk.StringVar()
         com_port_var.set("")
         ip_var=tk.StringVar()
@@ -3419,7 +4019,7 @@ if __name__ == '__main__':
 
         meterid_label = tk.Label(dialog, text='Meter ID: {}' .format(myRig_meter_ID), font=('Helvetica',12), padx=0, pady=6)
         meterid_label.place(x=180, y=0)                
-        meterid_listbox = Listbox(dialog, font=16, selectmode = SINGLE, height=4, width=6, borderwidth=2)   
+        meterid_listbox = Listbox(dialog, font="16", selectmode = SINGLE, height=4, width=6, borderwidth=2)
         m = 0   
         for m in range(100,120):
             meterid_listbox.insert(END, m) 
@@ -3434,7 +4034,7 @@ if __name__ == '__main__':
         # defining a function that will get the comp port choice and print it on the screen  (GUI List box)
         listbox_label = tk.Label(dialog, text='USB Port: {}' .format(com_port_var.get()), font=('Helvetica',12), padx=0, pady=6)
         listbox_label.place(x=20, y=0)  
-        listbox = Listbox(dialog, font=16, selectmode = SINGLE, height=4, width=12, borderwidth=2) 
+        listbox = Listbox(dialog, font="16", selectmode = SINGLE, height=4, width=12, borderwidth=2)
 
         ports = []
         i = 0
@@ -3479,7 +4079,7 @@ if __name__ == '__main__':
 
         apply_config(read_startup_config(config_path[0]))   # reuse selections from the last config file
 
-        submit_btn = tk.Button(dialog, text='OK', font=16, command = Select_done) 
+        submit_btn = tk.Button(dialog, text='OK', font="16", command = Select_done)
         submit_btn.place(x=330, y=56, height=50, width=50)  # meter id and comm select OK button placement and size
         
         dialog.mainloop()
@@ -3530,31 +4130,39 @@ if __name__ == '__main__':
         #   return None
 
     # This is the actual startup code that calls the functions above as needed.  
-    # Meter ID and Com port are harvested from the cmd line if provided.
-    # If missing or wrong, the GUI startup screen will be shown
-
-    if len(sys.argv) > 2:
-        if (sys.argv[2] >= '100' and sys.argv[2] <'120'):
-            myRig_meter_ID = sys.argv[2]    
-    print("Meter ID now set to : " + myRig_meter_ID)
+    # Supports --profile <name|path> plus legacy positional args [port] [meter_id] [HIDE].
+    station_profiles.ensure_sample_profiles(APP_DIR)
+    try:
+        cli_args = station_profiles.parse_cli_args(sys.argv, APP_DIR)
+    except (OSError, ValueError) as cli_error:
+        print("Profile/CLI error: {}".format(cli_error))
+        sys.exit(2)
 
     port_name = None
-    if len(sys.argv) > 1:
-        port_name = sys.argv[1]
-        print("COM port name provided: " + sys.argv[1]) # Collect serial port COMX from command line or terminal input
-        # print("\r\nArguments List: %s" % str(sys.argv))    # accept comm port via cmd line  
-        if validate_provided_port_name(port_name) or port_name == "UDP":            
-            comms = False
-        else:       # no valid port match
-            #port_name = ask_for_input()     # No valid COMM port match found (for cmd line usage)             
-            port_name = com_box()     # No valid COMM port match found            
-    else:
-        #port_name = ask_for_input()      #  No COM port supplied on the command line  (for cmd line usage)
-        port_name = com_box()     # No valid COMM port match found 
+    if cli_args["profile_path"]:
+        loaded_prof = station_profiles.load_profile(cli_args["profile_path"])
+        apply_station_profile(loaded_prof, cli_args["profile_path"])
+        port_name = loaded_prof["port"]
+        print("Loaded station profile '{}' from {}".format(loaded_prof["profile_name"], cli_args["profile_path"]))
 
-    if len(sys.argv) > 3:   # If there is a third arg assume it is to hide the title bar if value = 1
-        if (sys.argv[3] == "HIDE" or sys.argv[3] == "hide"):
-            hide_titlebar = TRUE
+    if cli_args["meter_id"]:
+        myRig_meter_ID = cli_args["meter_id"]
+    print("Meter ID now set to : " + myRig_meter_ID)
+
+    if cli_args["port"]:
+        port_name = cli_args["port"]
+        print("COM port name provided: " + port_name)
+
+    if port_name:
+        if validate_provided_port_name(port_name) or port_name == "UDP":
+            comms = False
+        else:
+            port_name = com_box()
+    else:
+        port_name = com_box()
+
+    if cli_args["hide_titlebar"]:
+        hide_titlebar = TRUE
 
     print("Meter ID final value set to  : " + myRig_meter_ID)
     print("Com Port final value set to : ", port_name)
@@ -3576,8 +4184,8 @@ if __name__ == '__main__':
                 parity=serial.PARITY_NONE,
                 bytesize=serial.EIGHTBITS,
                 stopbits=serial.STOPBITS_ONE,
-                xonxoff=0,
-                rtscts=0,
+                xonxoff=False,
+                rtscts=False,
                 timeout=1
             )                        
             if ser: 

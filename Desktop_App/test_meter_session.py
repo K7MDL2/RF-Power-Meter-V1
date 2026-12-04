@@ -1,0 +1,152 @@
+import socket
+import threading
+import time
+import tkinter as tk
+import unittest
+from unittest import mock
+
+import meter_backup_gui
+import meter_panel
+import meter_session
+
+
+class MeterSessionTests(unittest.TestCase):
+    def test_telemetry_state_parses_all_message_types_and_ignores_wrong_id(self):
+        st = meter_session.MeterTelemetryState("101")
+        st.feed_text("100,170,40M,50.0,30.0,100.0,1.0,1.2\r\n")
+        self.assertFalse(st.snapshot()["connected"])
+
+        st.feed_text("101,170,20M,47.00,27.00,50.1,0.5,1.2\r\n")
+        st.feed_text("101,171,28.4,13.8,4.2,76.5\r\n")
+        st.feed_text("101,172,1,2,3,4,5,060,255,1,0,1,0,1,0,1,2\r\n")
+        st.feed_text("101,173,PTT,1\r\n")
+        snap = st.snapshot()
+        self.assertTrue(snap["connected"])
+        self.assertEqual(snap["band"], "20M")
+        self.assertAlmostEqual(snap["fwd_w"], 50.1)
+        self.assertAlmostEqual(snap["swr"], 1.2)
+        self.assertAlmostEqual(snap["hv"], 28.4)
+        self.assertTrue(snap["tx_active"])
+        self.assertEqual(snap["decoder_seq"], 1)
+        self.assertEqual(snap["decoder"]["port_a_pattern"], "255")
+        self.assertEqual(snap["decoder"]["port_c_ptt"], 2)
+
+        # Malformed 172 leaves previous decoder intact
+        st.feed_text("101,172,bad,data\r\n")
+        self.assertEqual(st.snapshot()["decoder_seq"], 1)
+
+    def test_two_concurrent_sessions_are_isolated_and_preserve_fifo_commands(self):
+        def make_fake_meter(meter_id, band_name):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", 0))
+            sock.settimeout(0.2)
+            received = []
+            stop = threading.Event()
+
+            def serve():
+                while not stop.is_set():
+                    try:
+                        data, addr = sock.recvfrom(512)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    text = data.decode("ascii", errors="ignore").strip()
+                    received.append(text)
+                    if text in ("RFPM_SUBSCRIBE", "RFPM_KEEPALIVE"):
+                        sock.sendto(
+                            f"{meter_id},170,{band_name},40.0,20.0,10.0,0.1,1.1\r\n".encode("ascii"),
+                            addr,
+                        )
+                    elif text.startswith(f"{meter_id},120,60,"):
+                        sock.sendto(
+                            f"{meter_id},172,0,2,2,2,2,10,20,30,40,0,0,0,0,0,0\r\n".encode("ascii"),
+                            addr,
+                        )
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            return sock, received, stop, t
+
+        s1, rx1, stop1, t1 = make_fake_meter("100", "40M")
+        s2, rx2, stop2, t2 = make_fake_meter("101", "2M")
+        sess1 = meter_session.MeterSession("127.0.0.1", s1.getsockname()[1], "100", "Cabinet")
+        sess2 = meter_session.MeterSession("127.0.0.1", s2.getsockname()[1], "101", "K3 2M")
+        try:
+            sess1.start()
+            sess2.start()
+            # Queue back-to-back commands on sess1; verify FIFO delivery without overwriting
+            sess1.send_command("64", "2")
+            sess1.send_command("68", "254")
+            self.assertTrue(sess1.request_decoder_values(timeout=1.0, retries=2))
+            self.assertTrue(sess2.request_decoder_values(timeout=1.0, retries=2))
+
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if sess1.state.snapshot()["band"] == "40M" and sess2.state.snapshot()["band"] == "2M":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(sess1.state.snapshot()["band"], "40M")
+            self.assertEqual(sess2.state.snapshot()["band"], "2M")
+            idx64 = next(i for i, m in enumerate(rx1) if m.startswith("100,120,64,2"))
+            idx68 = next(i for i, m in enumerate(rx1) if m.startswith("100,120,68,254"))
+            self.assertLess(idx64, idx68)
+        finally:
+            sess1.stop()
+            sess2.stop()
+            stop1.set()
+            stop2.set()
+            s1.close()
+            s2.close()
+            t1.join(timeout=2)
+            t2.join(timeout=2)
+
+    def test_multi_meter_panels_route_backup_and_restore_to_their_own_targets(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display unavailable: {error}")
+        root.withdraw()
+        try:
+            p1 = meter_panel.MeterPanelFrame(
+                root,
+                {"profile_name": "Cabinet", "meter_id": "100", "meter_ip": "192.168.2.188",
+                 "meter_port": 7941, "hide_power_info": 2},
+                start_session=False,
+            )
+            p2 = meter_panel.MeterPanelFrame(
+                root,
+                {"profile_name": "K3 2M", "meter_id": "101", "meter_ip": "192.168.2.190",
+                 "meter_port": 7942, "hide_power_info": 1},
+                start_session=False,
+            )
+            with (mock.patch.object(meter_backup_gui, "backup_meter_file") as b_file,
+                  mock.patch.object(meter_backup_gui, "restore_meter_file") as r_file,
+                  mock.patch.object(meter_backup_gui, "rollback_meter_file") as rb_file,
+                  mock.patch.object(meter_backup_gui, "manual_recovery_meter") as rec_file,
+                  mock.patch.object(meter_backup_gui, "backup_meter") as b_leg,
+                  mock.patch.object(meter_backup_gui, "migrate_meter_file") as mig_file):
+                p1.backup_config()
+                p2.backup_config()
+                p1.restore_config()
+                p2.rollback_history()
+                p1.recover_config()
+                p1.backup_legacy_eeprom()
+                p2.migrate_eeprom()
+
+                self.assertEqual(b_file.call_args_list, [
+                    mock.call(root, "192.168.2.188", 7941),
+                    mock.call(root, "192.168.2.190", 7942),
+                ])
+                r_file.assert_called_once_with(root, "192.168.2.188", 7941)
+                rb_file.assert_called_once_with(root, "192.168.2.190", 7942)
+                rec_file.assert_called_once_with(root, "192.168.2.188", 7941)
+                b_leg.assert_called_once_with(root, "192.168.2.188", 7941)
+                mig_file.assert_called_once_with(root, "192.168.2.190", 7942)
+            p1.close()
+            p2.close()
+        finally:
+            root.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()

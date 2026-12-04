@@ -11,3 +11,8 @@ are superseded prototypes or local bench-testing backup captures:
 - `bench_backups/` — Local JSON/TXT hardware backup and synthetic test captures
   collected during v3.1 rotator and wattmeter bench testing (gitignored `*.json`
   files are preserved here rather than deleted).
+- `legacy_Desktop_App/` — Former pre-unification `Desktop_App/` copy replaced
+  by the unified profile-based `Desktop_App/` (formerly `Desktop_App_190/`).
+- `legacy_lib_esp32_m5stack/` — Former top-level `lib/` folder containing old
+  ESP32/M5Stack v1.0 libraries (`EEPROM`, `esp32`, `M5Stack`), archived so
+  `libraries/` is the single vendored Teensy 4.1 library folder.

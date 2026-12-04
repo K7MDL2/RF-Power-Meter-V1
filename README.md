@@ -40,17 +40,21 @@ cross-platform Python desktop monitoring and configuration application.
   CW/CCW limits, slow-down near target, stall detection, and exclusive
   10-second caller ownership lease.
 
-### Python Desktop Application (`Desktop_App`, `Desktop_App_190`)
-- Cross-platform Tkinter GUI (Windows `.pyw` consoleless launch, Linux,
+### Python Desktop Application (`Desktop_App`)
+- Unified cross-platform Tkinter GUI (Windows `.pyw` consoleless launch, Linux,
   Raspberry Pi OS) with USB serial and Ethernet UDP support, automatic band
   tracking from WSJT-X UDP broadcasts, calibration & band-decoder editors,
-  portable Debug Log viewer, and per-window position persistence.
-- Supports running multiple independent station instances simultaneously:
+  live rotator configuration editor, portable Debug Log viewer, and per-window
+  position persistence.
+- Supports multiple wattmeters from one unified codebase via **File → Station
+  Profiles...** (`--profile <name|path>`) and **File → Open Additional Meter
+  Panel...** (each panel has independent Backup & Restore bound to its own
+  meter IP/port, while a single configured rotator is controlled by the app):
 
-| Instance          | Rig name    | Meter ID | Reserved meter IP | Meter UDP | WSJT-X |
-| ----------------- | ----------- | -------- | ----------------- | --------- | ------ |
-| `Desktop_App`     | Cabinet     | 100      | 192.168.2.188     | 7941      | 2238   |
-| `Desktop_App_190` | K3 w/2M Amp | 101      | 192.168.2.190     | 7941      | 2239   |
+| Profile (`profiles/`) | Rig name    | Meter ID | Reserved meter IP | Meter UDP | WSJT-X | Rotator |
+| --------------------- | ----------- | -------- | ----------------- | --------- | ------ | ------- |
+| `cabinet_188.json`    | Cabinet     | 100      | 192.168.2.188     | 7941      | 2238   | Off     |
+| `k3_2m_190.json`      | K3 w/2M Amp | 101      | 192.168.2.190     | 7941      | 2239   | On      |
 
 ### Experimental v3.1 Configuration Backup & Versioned LittleFS Storage
 - Read-only checksum-verified UDP configuration backups and byte-level
@@ -107,8 +111,9 @@ cross-platform Python desktop monitoring and configuration application.
   configuration-file backups (`meter-file-v1`) are distinct formats; file
   backups store file bytes, not the live EEPROM operating state. Both cover the
   904-byte configuration layout (not the full 4,284-byte Teensy EEPROM).
-- **Windows Launch:** Use `Desktop_App_190\pyRFPowerMeter.pyw` on Windows to
-  launch without a console window; use **File → Show Debug Log** to view logs.
+- **Windows Launch:** Use `Desktop_App\pyRFPowerMeter.pyw` (optionally with
+  `--profile <name>`) on Windows to launch without a console window; use
+  **File → Show Debug Log** to view logs.
 
 ---
 
@@ -120,8 +125,12 @@ cross-platform Python desktop monitoring and configuration application.
   firmware.
 - `RFPM_Recovery/` — In-repository Arduino library for LittleFS configuration
   storage, validation, recovery status, and flash guard linker script.
-- `Desktop_App_190/` & `Desktop_App/` — Python Tkinter desktop applications and
-  CLI backup/migration/recovery utilities.
+- `libraries/` & `build_firmware.ps1` — Vendored pinned copies of all non-core
+  Arduino libraries (`ADS1115_WE`, `WDT_T4`, `ITEADLIB_Arduino_Nextion_patched`)
+  and a reproducible offline build script that does not depend on external
+  `Documents\Arduino\libraries`.
+- `Desktop_App/` — Unified Python Tkinter desktop application, station
+  profiles, multi-meter panels, and CLI backup/migration/recovery utilities.
 - `Nextion Files/` — 2.4" and 3.5" Nextion touchscreen `.HMI` files.
 - `RF_Wattmeter_Teensy41/`, `RF_Wattmeter_PSoC5LP/`, `RF_Power_meter/`,
   `RF_Nano_Headless/` — Earlier/alternative hardware platform ports.
@@ -129,6 +138,15 @@ cross-platform Python desktop monitoring and configuration application.
 ---
 
 ## Planned Future Enhancements (ToDo)
+
+### Desktop App
+- Explore multi-meter UI layouts (compact always-visible critical strip for
+  all meters + tabbed detail/backup panels vs. floating windows) with a single
+  shared rotator bar.
+- Move manual band-select buttons into a menu (since radios normally source
+  band changes via BCD/OTRSP/WSJT-X); revisit dedicated band-control buttons
+  once TCI 2.0+ or Hamlib rig interconnect is added (lower priority, useful for
+  remote-located hardware).
 
 ### Wattmeter / Band Decoder
 - Add an N1MM+-compatible network OTRSP interface as a compile-time feature (`#ifdef`).

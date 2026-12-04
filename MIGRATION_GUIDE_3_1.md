@@ -22,7 +22,7 @@ experimental versioned LittleFS file store.
    - v3.0+ UDP networking (DHCP + caller-directed replies) is **not compatible**
      with pre-3.0 firmware or desktop apps.
    - v3.1 maintenance replies (`*_ACK` + `RFPM_MAINT_ACK_V1`) require the
-     matching v3.1 `Desktop_App_190` scripts.
+     matching v3.1 `Desktop_App` scripts.
 4. **Preserve calibration data BEFORE uploading firmware:**
    - Firmware upload can erase flash or EEPROM depending on build/uploader
      behavior. Never flash without a verified backup saved off the device.
@@ -40,7 +40,7 @@ or DHCP. Capture its live settings first before flashing.
 
 ### Step 2.1 — Capture Partial Pre-3.0 Settings
 
-1. Launch the source-based v3.1 `Desktop_App_190\pyRFPowerMeter.py` (or `.pyw`).
+1. Launch the source-based v3.1 `Desktop_App\pyRFPowerMeter.py` (or `.pyw`).
 2. Connect to the meter over its main USB serial port or UDP:
    - Pre-3.0 UDP firmware sends replies to desktop port `7940`. Ensure your PC
      uses the configured destination IP and allows inbound UDP `7940`.
@@ -69,7 +69,7 @@ v3.0+ firmware obtains its IP via DHCP instead of static EEPROM bytes:
    `meter_backup.py`).
 2. Run **Configuration → Legacy Upgrade & Migration (Pre-3.1) → Review Pre-3.0
    Meter Settings (Offline)...** (or
-   `python Desktop_App_190\legacy_meter_migration.py legacy.json meter-backup.json`)
+   `python Desktop_App\legacy_meter_migration.py legacy.json meter-backup.json`)
    to confirm your calibration rows survived the upgrade intact.
 3. Once you have a verified `meter-v1` EEPROM backup, continue to
    [Section 3](#3-migrating-a-v30x-wattmeter-to-v31-file-configuration) to move
@@ -89,11 +89,11 @@ v3.0+ firmware obtains its IP via DHCP instead of static EEPROM bytes:
 If the meter is running snapshot-capable v3.0/v3.1 EEPROM firmware:
 
 ```powershell
-python Desktop_App_190\meter_backup.py 192.168.2.190 meter-pre-upload.json
+python Desktop_App\meter_backup.py 192.168.2.190 meter-pre-upload.json
 ```
 
 (Or use **Configuration → Legacy Upgrade & Migration (Pre-3.1) → Backup Legacy
-Meter EEPROM (v3.0)...** in `Desktop_App_190`.)
+Meter EEPROM (v3.0)...** in `Desktop_App`.)
 Confirm the command reports success and verify the target hardware ID matches
 your meter.
 
@@ -107,7 +107,7 @@ your meter.
 2. Check the generated `.hex` file does not overlap `0x60740000`:
 
 ```powershell
-python Desktop_App_190\firmware_hex_guard.py <path-to-RF_Wattmeter_Teensy41_PCB_V1.ino.hex>
+python Desktop_App\firmware_hex_guard.py <path-to-RF_Wattmeter_Teensy41_PCB_V1.ino.hex>
 ```
 
 3. With RF keying and relay loads disconnected, upload to the wattmeter's
@@ -123,7 +123,7 @@ seconds if no DHCP lease is received, even if Ethernet was previously disabled).
 Check status from a terminal:
 
 ```powershell
-python Desktop_App_190\recovery_status.py meter 192.168.2.190
+python Desktop_App\recovery_status.py meter 192.168.2.190
 ```
 
 Expected output:
@@ -132,7 +132,7 @@ Expected output:
 
 ### Step 3.4 — Migrate Legacy EEPROM to File 0
 
-1. In `Desktop_App_190`, choose **Configuration → Legacy Upgrade & Migration
+1. In `Desktop_App`, choose **Configuration → Legacy Upgrade & Migration
    (Pre-3.1) → Migrate Meter EEPROM to v3.1 File...**.
 2. Select your pre-upload backup (`meter-pre-upload.json`) and choose a new
    filename for the live post-upload legacy backup.
@@ -164,7 +164,7 @@ Configuration...** and save a verified `meter-file-v1` backup.
 1. **Disconnect motor power.**
 2. Take a verified pre-upload backup:
    ```powershell
-   python Desktop_App_190\rotator_backup.py 192.168.2.189 rotator-pre-upload.json
+   python Desktop_App\rotator_backup.py 192.168.2.189 rotator-pre-upload.json
    ```
    *(Note: rotator presets are not stored in EEPROM and are not included.)*
 3. Build the rotator sketch with `-DRFPM_ROTATOR_FILE_CONFIG
@@ -173,9 +173,9 @@ Configuration...** and save a verified `meter-file-v1` backup.
    `firmware_hex_guard.py`, and upload.
 4. Verify boot status is `BLANK` or `UNPROVISIONED`:
    ```powershell
-   python Desktop_App_190\recovery_status.py rotator 192.168.2.189
+   python Desktop_App\recovery_status.py rotator 192.168.2.189
    ```
-5. In `Desktop_App_190`, choose **Configuration → Legacy Upgrade & Migration
+5. In `Desktop_App`, choose **Configuration → Legacy Upgrade & Migration
    (Pre-3.1) → Migrate Rotor EEPROM to v3.1 File...**, select
    `rotator-pre-upload.json`, save a new post-upload legacy backup, and confirm
    migration.
@@ -215,7 +215,7 @@ inhibited on reboot. Check status first with `recovery_status.py`:
 **Do not retry blindly.** A lost reply or confirmation does not mean the flash
 write failed:
 1. Keep all RF keying, relay loads, and motor power disconnected.
-2. Run `python Desktop_App_190\recovery_status.py <meter|rotator> <ip>` to see
+2. Run `python Desktop_App\recovery_status.py <meter|rotator> <ip>` to see
    whether the controller is `READY`, `PENDING`, `RECOVERY_REQUIRED`, or
    `INVALID_IMAGE`.
 3. Capture a read-only backup and inspect the active bytes before deciding
