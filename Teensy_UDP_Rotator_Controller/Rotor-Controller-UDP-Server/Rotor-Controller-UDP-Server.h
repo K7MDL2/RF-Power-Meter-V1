@@ -15,6 +15,8 @@ using namespace qindesign::network;
 #include <EEPROM.h>
 #include "RotorSpeedControl.h"
 #include "RotorRotctld.h"
+#include "RotorWebUi.h"
+#include "RotorWebServer.h"
 // 
 //____________________________________ Defines _________________________________________________
 //
@@ -63,6 +65,11 @@ EthernetUDP Udp;
 #define ROTCTLD_PORT 4533
 EthernetServer rotctld_server(ROTCTLD_PORT);
 bool rotctld_started = false;
+
+// HTTP status & control web server (port 80)
+#define WEB_SERVER_PORT 80
+EthernetServer web_server(WEB_SERVER_PORT);
+bool web_server_started = false;
 // 
 //____________________________________ Variables _________________________________________________
 //

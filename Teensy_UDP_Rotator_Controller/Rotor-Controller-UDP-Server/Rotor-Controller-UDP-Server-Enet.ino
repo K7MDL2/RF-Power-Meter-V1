@@ -643,3 +643,276 @@ void rotctld_poll(void) {
     }
 }
 
+//____________________________________ HTTP Web Server (TCP 80) ___________________________________
+//
+namespace {
+constexpr size_t WEB_MAX_CLIENTS = 3;
+constexpr size_t WEB_REQ_CAP = 160;
+constexpr size_t WEB_BODY_CAP = 512;
+constexpr unsigned long WEB_SLOT_TIMEOUT_MS = 2000;
+
+struct WebSlot {
+    EthernetClient client;
+    char req_line[WEB_REQ_CAP];
+    size_t req_len = 0;
+    bool got_req_line = false;
+    uint8_t crlf_state = 0;  // tracks \r\n\r\n or \n\n end of HTTP headers
+    bool sending = false;
+    char hdr_buf[192];
+    size_t hdr_len = 0;
+    size_t hdr_sent = 0;
+    char body_buf[WEB_BODY_CAP];
+    const char *body_ptr = nullptr;
+    size_t body_len = 0;
+    size_t body_sent = 0;
+    unsigned long last_activity_ms = 0;
+
+    void reset(void) {
+        if (client) {
+            client.stop();
+        }
+        req_len = 0;
+        got_req_line = false;
+        crlf_state = 0;
+        sending = false;
+        hdr_len = 0;
+        hdr_sent = 0;
+        body_ptr = nullptr;
+        body_len = 0;
+        body_sent = 0;
+        last_activity_ms = 0;
+    }
+};
+
+WebSlot web_slots[WEB_MAX_CLIENTS];
+
+bool web_rotctld_connected(void) {
+    for (size_t i = 0; i < ROTCTLD_MAX_CLIENTS; ++i) {
+        if (rotctld_slots[i].client && rotctld_slots[i].client.connected()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t web_cb_status_json(char *buf, size_t cap) {
+    const unsigned long secs = millis() / 1000UL;
+    const unsigned long days = secs / 86400UL;
+    const unsigned long hrs = (secs % 86400UL) / 3600UL;
+    const unsigned long mins = (secs % 3600UL) / 60UL;
+    const unsigned long rem_s = secs % 60UL;
+    char up[24];
+    snprintf(up, sizeof(up), "%lud %02lu:%02lu:%02lu", days, hrs, mins, rem_s);
+
+    const IPAddress ip = Ethernet.localIP();
+    char ip_str[20];
+    snprintf(ip_str, sizeof(ip_str), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+
+    const char *dir_str = (MoveRotor == CW) ? "CW" : (MoveRotor == CCW) ? "CCW" : "IDLE";
+    const char *spd_str = (MoveRotor == STOP) ? "IDLE"
+                        : (last_motion_state == 2) ? "FAST" : "SLOW";
+    const char *ctrl_str = rotctld_udp_owner_active() ? "UDP"
+                         : web_rotctld_connected() ? "ROTCTLD" : "IDLE";
+    const float taz_norm = (RotorTargetAZ > 360) ? (float)(RotorTargetAZ - 360) : (float)RotorTargetAZ;
+    const bool interlock = !rotor_motion_allowed();
+
+    const int n = snprintf(
+        buf, cap,
+        "{\"az\":%.2f,\"taz\":%.1f,\"raw\":%.1f,\"moving\":%s,"
+        "\"dir\":\"%s\",\"speed\":\"%s\",\"counts\":%u,\"volts\":%.3f,"
+        "\"cwLim\":%u,\"ccwLim\":%u,\"startPos\":%u,\"offset\":%d,\"stopBand\":%u,"
+        "\"interlock\":%s,\"control\":\"%s\",\"ip\":\"%s\",\"uptime\":\"%s\","
+        "\"presets\":[%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f]}",
+        (double)RotorAZ, (double)taz_norm, (double)RotorAZ_raw,
+        (MoveRotor != STOP) ? "true" : "false",
+        dir_str, spd_str, (unsigned)RotorPosCounts, (double)RotorPosV,
+        (unsigned)manual_limit_CW, (unsigned)manual_limit_CCW,
+        (unsigned)RotorAZ_StartPos, (int)RotorAZ_Offset, (unsigned)Rotor_StopBand,
+        interlock ? "true" : "false", ctrl_str, ip_str, up,
+        (double)Preset[1], (double)Preset[2], (double)Preset[3], (double)Preset[4],
+        (double)Preset[5], (double)Preset[6], (double)Preset[7], (double)Preset[8]);
+    if (n <= 0) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return (size_t)n >= cap ? cap - 1 : (size_t)n;
+}
+
+bool web_cb_goto_az(float az_deg) {
+    if (rotctld_udp_owner_active()) {
+        return false;
+    }
+    Serial.print("RTR1-web GOTO ");
+    Serial.println(az_deg, 1);
+    return rotor_goto_az(az_deg);
+}
+
+bool web_cb_jog_az(float delta_deg) {
+    if (rotctld_udp_owner_active()) {
+        return false;
+    }
+    float target = fmodf(RotorAZ + delta_deg, 360.0f);
+    if (target < 0.0f) target += 360.0f;
+    Serial.print("RTR1-web JOG -> ");
+    Serial.println(target, 1);
+    return rotor_goto_az(target);
+}
+
+bool web_cb_preset(uint8_t n) {
+    if (rotctld_udp_owner_active() || n > 9) {
+        return false;
+    }
+    Serial.print("RTR1-web PRESET ");
+    Serial.print((unsigned)n);
+    Serial.print(" -> ");
+    Serial.println(Preset[n], 1);
+    return rotor_goto_az(Preset[n]);
+}
+
+void web_cb_stop(void) {
+    Serial.println("RTR1-web STOP");
+    rotor_stop_all();
+}
+
+const RotorWebServer::Callbacks kWebCallbacks = {
+    web_cb_status_json,
+    web_cb_goto_az,
+    web_cb_jog_az,
+    web_cb_preset,
+    web_cb_stop,
+};
+
+void web_prepare_response(WebSlot &slot) {
+    slot.req_line[slot.req_len] = '\0';
+    const RotorWebServer::Response res =
+        RotorWebServer::handle_request_line(slot.req_line, kWebCallbacks, slot.body_buf, sizeof(slot.body_buf));
+    if (res.use_index_html) {
+        slot.body_ptr = ROTOR_INDEX_HTML;
+        slot.body_len = strlen(ROTOR_INDEX_HTML);
+    } else {
+        slot.body_ptr = slot.body_buf;
+        slot.body_len = res.body_len;
+    }
+    const int hlen = snprintf(
+        slot.hdr_buf, sizeof(slot.hdr_buf),
+        "HTTP/1.0 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %u\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n",
+        res.status_code, res.status_text, res.content_type, (unsigned)slot.body_len);
+    slot.hdr_len = (hlen > 0) ? ((size_t)hlen >= sizeof(slot.hdr_buf) ? sizeof(slot.hdr_buf) - 1 : (size_t)hlen) : 0;
+    slot.hdr_sent = 0;
+    slot.body_sent = 0;
+    slot.sending = true;
+}
+}  // namespace
+
+void web_server_start(void) {
+    if (web_server_started) {
+        return;
+    }
+    web_server.begin();
+    web_server_started = true;
+    Serial.print("RTR1-web server listening on HTTP port ");
+    Serial.println(WEB_SERVER_PORT);
+}
+
+void web_server_poll(void) {
+    if (!web_server_started) {
+        return;
+    }
+    const unsigned long now = millis();
+
+    // Accept pending HTTP connection into a free slot (non-blocking).
+    EthernetClient incoming = web_server.accept();
+    if (incoming) {
+        bool placed = false;
+        for (size_t i = 0; i < WEB_MAX_CLIENTS; ++i) {
+            if (!web_slots[i].client || !web_slots[i].client.connected()) {
+                web_slots[i].reset();
+                web_slots[i].client = std::move(incoming);
+                web_slots[i].last_activity_ms = now;
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            incoming.stop();
+        }
+    }
+
+    for (size_t i = 0; i < WEB_MAX_CLIENTS; ++i) {
+        WebSlot &slot = web_slots[i];
+        if (!slot.client) {
+            continue;
+        }
+        if (!slot.client.connected() || (now - slot.last_activity_ms) >= WEB_SLOT_TIMEOUT_MS) {
+            slot.reset();
+            continue;
+        }
+
+        if (!slot.sending) {
+            int budget = 256;
+            while (slot.client.available() > 0 && budget-- > 0) {
+                const int ch = slot.client.read();
+                if (ch < 0) {
+                    break;
+                }
+                slot.last_activity_ms = now;
+                if (!slot.got_req_line) {
+                    if (ch == '\r') {
+                        continue;
+                    }
+                    if (ch == '\n') {
+                        slot.got_req_line = true;
+                        slot.crlf_state = 1;
+                    } else if (slot.req_len + 1 < WEB_REQ_CAP) {
+                        slot.req_line[slot.req_len++] = (char)ch;
+                    }
+                } else {
+                    if (ch == '\r') {
+                        continue;
+                    }
+                    if (ch == '\n') {
+                        ++slot.crlf_state;
+                        if (slot.crlf_state >= 2) {
+                            web_prepare_response(slot);
+                            break;
+                        }
+                    } else {
+                        slot.crlf_state = 0;
+                    }
+                }
+            }
+        }
+
+        if (slot.sending) {
+            const int avail = slot.client.availableForWrite();
+            if (avail > 0) {
+                size_t budget = (size_t)avail;
+                if (budget > 1024) budget = 1024;
+                if (slot.hdr_sent < slot.hdr_len) {
+                    size_t n = slot.hdr_len - slot.hdr_sent;
+                    if (n > budget) n = budget;
+                    const size_t w = slot.client.write(slot.hdr_buf + slot.hdr_sent, n);
+                    slot.hdr_sent += w;
+                    budget -= w;
+                    slot.last_activity_ms = now;
+                }
+                if (slot.hdr_sent >= slot.hdr_len && slot.body_sent < slot.body_len && budget > 0) {
+                    size_t n = slot.body_len - slot.body_sent;
+                    if (n > budget) n = budget;
+                    const size_t w = slot.client.write(slot.body_ptr + slot.body_sent, n);
+                    slot.body_sent += w;
+                    slot.last_activity_ms = now;
+                }
+                if (slot.hdr_sent >= slot.hdr_len && slot.body_sent >= slot.body_len) {
+                    slot.client.flush();
+                    slot.reset();
+                }
+            }
+        }
+    }
+}
+

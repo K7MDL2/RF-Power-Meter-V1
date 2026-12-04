@@ -335,6 +335,7 @@ void loop()
                     {
                         enet_ready = 1;
                         rotctld_start();
+                        web_server_start();
                     }
                     else
                         Serial.println("RTR1-Ethernet UDP listen failed; will retry.");
@@ -348,6 +349,7 @@ void loop()
     if (enet_maintenance_reboot_pending()) return;
 #endif
     rotctld_poll();
+    web_server_poll();
     if (rx_count!=0)
       get_remote_cmd();       // scan buffer for command strings
     
