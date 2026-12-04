@@ -710,7 +710,7 @@ size_t web_cb_status_json(char *buf, size_t cap) {
 
     const char *dir_str = (MoveRotor == CW) ? "CW" : (MoveRotor == CCW) ? "CCW" : "IDLE";
     const char *spd_str = (MoveRotor == STOP) ? "IDLE"
-                        : (last_motion_state == 2) ? "FAST" : "SLOW";
+                        : (last_motion_state == 1 || last_motion_state == 3) ? "FAST" : "SLOW";
     const char *ctrl_str = rotctld_udp_owner_active() ? "UDP"
                          : web_rotctld_connected() ? "ROTCTLD" : "IDLE";
     const float taz_norm = (RotorTargetAZ > 360) ? (float)(RotorTargetAZ - 360) : (float)RotorTargetAZ;
