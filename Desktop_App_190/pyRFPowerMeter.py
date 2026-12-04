@@ -1314,7 +1314,8 @@ class App(tk.Frame):
         if self.udp_meter:
             self.udp_meter.stop() 
         if self.udp_rotor:
-            self.udp_rotor.stop() 
+            self.udp_rotor.stop()
+            self.udp_rotor.join(timeout=0.5)
                     
         self.master.destroy()  # Destroy root window
         self.master.quit()  # Exiting the main loop
@@ -2062,6 +2063,7 @@ class App(tk.Frame):
             print("Stopping UDP Meter Network Thread")
         if self.udp_rotor:
             self.udp_rotor.stop()
+            self.udp_rotor.join(timeout=0.5)
             print("Stopping UDP Rotator Network Thread")
 
     def start_cfg(self):
