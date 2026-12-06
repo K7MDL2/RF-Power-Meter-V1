@@ -439,7 +439,10 @@ void rotor_position_counts(void)
             RotorPosCounts_raw = (uint16_t)lroundf(filtered_counts);
     }
 
-    RotorPosCounts = map(RotorPosCounts_raw, map_pos_low_Counts, map_pos_high_Counts, 0, 1023);
+    long mapped_counts = map(RotorPosCounts_raw, map_pos_low_Counts, map_pos_high_Counts, 0, 1023);
+    if (mapped_counts < 0) mapped_counts = 0;
+    if (mapped_counts > 1023) mapped_counts = 1023;
+    RotorPosCounts = (uint16_t)mapped_counts;
     if (DBG==4)
     {
         Serial.print("RTR1-Rotor Pos Counts =");

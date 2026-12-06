@@ -592,7 +592,7 @@ void compute_rotor_move(void)
           return;
       }
       // Start with computing dead zone and adjust target to not go into any dead zone      
-      if ((RotorTargetAZ > RotorAZ_raw) && (abs(RotorTargetAZ - RotorAZ_raw) > Rotor_StopBand))
+      if ((RotorTargetAZ > RotorAZ_raw) && (fabsf((float)RotorTargetAZ - RotorAZ_raw) > (float)Rotor_StopBand))
       {   // Test for CW move to target possible   
           if (DBG == 4) Serial.print("RTR1-Requested Move to Preset CW");
           if (DBG == 4) Serial.print(" - Manual Limit CW is ");    
@@ -601,21 +601,17 @@ void compute_rotor_move(void)
           if (DBG == 4) Serial.print(manual_limit_CCW);
           if (DBG == 4) Serial.print(" - RotorAZ raw is ");    
           if (DBG == 4) Serial.println(RotorAZ_raw);    
-          // should not be in the dead zone or move out of it, only do that in manual mode          
-          if ((man_lim_tmp_CCW < RotorAZ_raw) && (RotorTargetAZ < man_lim_tmp_CW))  
+          // Allow CW motion whenever target is within CW limit (including escaping from <= CCW limit)
+          if (RotorTargetAZ <= man_lim_tmp_CW && RotorTargetAZ <= (RotorAZ_StartPos + 360))
           {
-              if (DBG == 4) Serial.println("RTR1-Attempting Move to Preset CW");              
-              if ( RotorTargetAZ < (RotorAZ_StartPos+360)) // check for hard stop limit
-              {
-                  if (DBG == 4) Serial.println("RTR1- Moving to Preset CW");
-                  MoveRotor = CW;
-                  MovetoPreset = OFF;
-                  move_CW();
-              }
+              if (DBG == 4) Serial.println("RTR1- Moving to Preset CW");
+              MoveRotor = CW;
+              MovetoPreset = OFF;
+              move_CW();
           }
           else
           {
-              sprintf((char*) tx_buffer, "RTR1-Current position inside limits, movement not allowed");              
+              sprintf((char*) tx_buffer, "RTR1-Target outside CW limits, movement not allowed");
               send_status();
               MovetoPreset = OFF;
           }
@@ -627,20 +623,17 @@ void compute_rotor_move(void)
           if (DBG == 4) Serial.print(manual_limit_CCW);
           if (DBG == 4) Serial.print(" - RotorAZ raw is ");    
           if (DBG == 4) Serial.println(RotorAZ_raw);       
-          if ((man_lim_tmp_CW > RotorAZ_raw) && (RotorTargetAZ > man_lim_tmp_CCW)) // try CCW path to target
+          // Allow CCW motion whenever target is within CCW limit (including escaping from >= CW limit)
+          if (RotorTargetAZ >= man_lim_tmp_CCW && RotorTargetAZ >= RotorAZ_StartPos)
           {    
-              if (DBG == 4) Serial.println("RTR1-Attempting Move to Preset CCW");
-              if ( RotorTargetAZ  > RotorAZ_StartPos)
-                  {
-                      if (DBG == 4) Serial.println("RTR1-Moving to Preset CCW");
-                      MoveRotor = CCW;
-                      MovetoPreset = OFF;
-                      move_CCW();
-                  }
+              if (DBG == 4) Serial.println("RTR1-Moving to Preset CCW");
+              MoveRotor = CCW;
+              MovetoPreset = OFF;
+              move_CCW();
           }
           else
           {              
-              sprintf((char*) tx_buffer, "RTR1-Current position inside limits, movement not allowed");              
+              sprintf((char*) tx_buffer, "RTR1-Target outside CCW limits, movement not allowed");
               send_status();
               MovetoPreset = OFF;
           }
@@ -676,7 +669,7 @@ void move_CW(void)
         sprintf((char*) tx_buffer, "RTR1-CW Manual limit reached! %d", manual_limit_CW);
         send_status();
     }
-    else if (abs(RotorAZ_raw - 360 - RotorAZ_StartPos) <= Rotor_StopBand)
+    else if (RotorAZ_raw >= (float)(RotorAZ_StartPos + 360) - (float)Rotor_StopBand)
     {
         MoveRotor = STOP;
         MovetoPreset = OFF;
@@ -741,7 +734,7 @@ void move_CCW(void)
         sprintf((char*) tx_buffer, "RTR1-CCW Manual limit reached! %d", manual_limit_CCW);
         send_status();
     }
-    else if (abs(RotorAZ_raw - RotorAZ_StartPos) <= Rotor_StopBand)
+    else if (RotorAZ_raw <= (float)RotorAZ_StartPos + (float)Rotor_StopBand)
     {
         MoveRotor = STOP;
         MovetoPreset = OFF;
