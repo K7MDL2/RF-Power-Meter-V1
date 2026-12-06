@@ -707,6 +707,7 @@ void move_CW(void)
             if (last_motion_state != 1)
             {
                 last_motion_state = 1;
+                stall_detect_timer = millis();  // give FAST full breakaway window after 3s SLOW ramp
                 sprintf((char*) tx_buffer, "RTR1-Moving CW FAST ");
                 send_status();
             }
@@ -772,6 +773,7 @@ void move_CCW(void)
             if (last_motion_state != 3)
             {
                 last_motion_state = 3;
+                stall_detect_timer = millis();  // give FAST full breakaway window after 3s SLOW ramp
                 sprintf((char*) tx_buffer, "RTR1-Moving CCW FAST");
                 send_status();
             }
