@@ -278,6 +278,19 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             rotor_stall_arm();
                             compute_rotor_move();
                         }                      
+                        if (cmd1 == 235) {   // Timed 1.5s manual bump (cmd2: 1=CW, 2=CCW), bypasses soft limits for end-stop recovery
+                            const uint8_t dir = (cmd2 == 1) ? CW : (cmd2 == 2) ? CCW : STOP;
+                            if (dir != STOP && rotor_motion_allowed()) {
+                                MoveRotor = STOP;
+                                MovetoPreset = OFF;
+                                RotorHasDestination = false;
+                                allOff();
+                                rotor_bump_dir = dir;
+                                rotor_bump_until_ms = millis() + RELAY_SETTLE_MS + 1500UL;
+                                Serial.print("RTR1-BUMP 1.5s ");
+                                Serial.println(dir == CW ? "CW" : "CCW");
+                            }
+                        }
                         if (cmd1 == 242) {  // STOP rotor
                             Serial.print("RTR1-Cmd1=");
                             Serial.print(cmd1);
@@ -873,6 +886,8 @@ void allOff(void)
   digitalWrite(LEFT_SLOW_PIN, 1);
   digitalWrite(RIGHT_FAST_PIN, 1);
   digitalWrite(RIGHT_SLOW_PIN, 1);
+  rotor_bump_dir = STOP;
+  rotor_bump_until_ms = 0;
   last_motion_state = 0;   // next movement announces its state again
   rotor_speed.reset();     // reset active ramp phase; keep learned RAM speeds
   relay_settle_time = millis();   // start the break-before-make deadtime

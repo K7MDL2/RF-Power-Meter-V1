@@ -361,12 +361,12 @@ void loop()
   
     // Run the rotor control tick faster while moving for finer slowdown/stop precision
     // and quicker stall detection. Idle tick stays at 200ms.
-    if ((millis() - rotor_state_time) > (unsigned long)((MoveRotor || MovetoPreset) ? 50 : 200))
+    if ((millis() - rotor_state_time) > (unsigned long)((MoveRotor || MovetoPreset || rotor_bump_dir) ? 50 : 200))
     {
         rotor_state_time = millis();
         if (!rotor_motion_allowed())
         {
-            if (MoveRotor || MovetoPreset)
+            if (MoveRotor || MovetoPreset || rotor_bump_dir)
                 allOff();
             MoveRotor = STOP;
             MovetoPreset = OFF;
@@ -374,6 +374,20 @@ void loop()
             return;
         }
         Rotor_state();   // reads the positions updating sposition variables
+        if (rotor_bump_dir != STOP)
+        {
+            if ((long)(millis() - rotor_bump_until_ms) >= 0)
+            {
+                allOff();
+                Serial.println("RTR1-BUMP DONE");
+            }
+            else if (rotor_relays_ready())
+            {
+                if (rotor_bump_dir == CW) rightFast();
+                else if (rotor_bump_dir == CCW) leftFast();
+            }
+            return;
+        }
         stall_detect();   // check for stall during movement and stop with error msg if timeout exceeded      
         compute_rotor_move();  // mnually or auto move rotor
         if (!MovetoPreset && !MoveRotor)
@@ -417,7 +431,7 @@ void rotor_position_counts(void)
     //           RF bursts or 1-count jitter do not move the needle while stopped.
     static bool filter_init = false;
     static float filtered_counts = 0.0f;
-    const bool is_moving = (MoveRotor != STOP) || (MovetoPreset != OFF);
+    const bool is_moving = (MoveRotor != STOP) || (MovetoPreset != OFF) || (rotor_bump_dir != STOP);
     if (!filter_init)
     {
         filtered_counts = (float)raw_median;

@@ -121,6 +121,8 @@ uint8_t STALL_DETECT_DISTANCE = 4;  // number of degrees rotor needs to move to 
 uint16_t STALL_TIMEOUT = 4000;  // number in milliseconds
 float RotorAZ_raw_last = 0.0f;
 bool rotor_stalled = false;
+uint8_t rotor_bump_dir = STOP;
+unsigned long rotor_bump_until_ms = 0;
 uint16_t map_pos_low_Counts = 245;  // A 33 ohm resistor is between the pot and ground and also the pot and 3.3V.  
                                     //There is a 1.756V range in the middle with 0.756 to ground on the bottom of the pot
                                     // and 2.52V on the top of the pot as measured in my install with HD-73 rotor with 75ohm pot.
