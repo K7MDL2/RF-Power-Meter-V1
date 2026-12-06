@@ -227,8 +227,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.println(RotorTargetAZ);                         
                             if (RotorTargetAZ < RotorAZ_StartPos)
                                 RotorTargetAZ += 360;
-                            stall_detect_timer = millis();  // reset timer  
-                            RotorAZ_raw_last = RotorAZ_raw;  // update new position                           
+                            rotor_stall_arm();
                             compute_rotor_move(); 
                         }
                         if (cmd1 == 230) {   // Move rotor CCW up to manual limit
@@ -244,8 +243,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.println(RotorTargetAZ);                         
                             if (RotorTargetAZ < RotorAZ_StartPos)
                                 RotorTargetAZ += 360;
-                            stall_detect_timer = millis();  // reset timer  
-                            RotorAZ_raw_last = RotorAZ_raw;  // update new position                           
+                            rotor_stall_arm();
                             compute_rotor_move(); 
                         }
                         if (cmd1 == 241) {  // Move rotor CW
@@ -261,8 +259,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.println(RotorTargetAZ);                      
                             if (RotorTargetAZ < RotorAZ_StartPos)
                                 RotorTargetAZ += 360; 
-                            stall_detect_timer = millis();  // reset timer  
-                            RotorAZ_raw_last = RotorAZ_raw;  // update new position                           
+                            rotor_stall_arm();
                             compute_rotor_move();
                         }  
                         if (cmd1 == 231) {  // Move rotor CW up to manual limit
@@ -278,8 +275,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                             Serial.println(RotorTargetAZ);                      
                             if (RotorTargetAZ < RotorAZ_StartPos)
                                 RotorTargetAZ += 360; 
-                            stall_detect_timer = millis();  // reset timer  
-                            RotorAZ_raw_last = RotorAZ_raw;  // update new position                           
+                            rotor_stall_arm();
                             compute_rotor_move();
                         }                      
                         if (cmd1 == 242) {  // STOP rotor
@@ -305,8 +301,7 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
                                 RotorTargetAZ += 360;
                             allOff();
                             delay(200);
-                            stall_detect_timer = millis();  // reset timer  
-                            RotorAZ_raw_last = RotorAZ_raw;  // update new position                           
+                            rotor_stall_arm();
                             compute_rotor_move();
                         }
                         if (cmd1 == 252) {     // Report Rotor Position
@@ -433,26 +428,39 @@ void get_remote_cmd()   // parser from wattmeter and Desktop app.  Modify to use
 // 
 //____________________________________ stall_detect _________________________________________________
 //
+float rotor_unclamped_az(void)
+{
+    const float span = (float)((int32_t)map_pos_high_Counts - (int32_t)map_pos_low_Counts);
+    if (fabsf(span) < 1.0f) return RotorAZ_raw;
+    return 360.0f * (float)((int32_t)RotorPosCounts_raw - (int32_t)map_pos_low_Counts) / span;
+}
+
+void rotor_stall_arm(void)
+{
+    stall_detect_timer = millis();
+    RotorAZ_raw_last = rotor_unclamped_az();
+    rotor_stalled = false;
+}
+
 void stall_detect(void)
 {
-    // read position during movement and if the position does not change dor X duration,
-    //    issue stop command, send back "STALL TIMEOUT" satus message.
-    // Only called or works if movement command issued.  
-    //    Could let all the time but causes lots of calls to the Alloff function
+    // Track unclamped pot degrees so motion starting slightly beyond map_pos_low/high_Counts
+    // still resets the stall timer before entering the clamped [0..359.6] display range.
     if (!MoveRotor && !MovetoPreset)
         return;
+    const float cur_az = rotor_unclamped_az();
     if (DBG==3)
     {
         Serial.print("RTR1-Reset Stall Detector elapsed time =");
-        Serial.println(RotorAZ_raw - RotorAZ_raw_last);
+        Serial.println(cur_az - RotorAZ_raw_last);
     }
-    if ( abs(RotorAZ_raw - RotorAZ_raw_last) > STALL_DETECT_DISTANCE)
+    if (fabsf(cur_az - RotorAZ_raw_last) >= (float)STALL_DETECT_DISTANCE)
     {
-        RotorAZ_raw_last = RotorAZ_raw;  // update new position
-        stall_detect_timer = millis();   // reset timer
+        RotorAZ_raw_last = cur_az;
+        stall_detect_timer = millis();
         if (DBG==3) Serial.println("RTR1-Reset Stall Detector Timer");
     }
-    else if (millis()- stall_detect_timer > STALL_TIMEOUT)  // if not moved far enough then check for timeout
+    else if (millis() - stall_detect_timer > STALL_TIMEOUT)
     {
         if (DBG==3)
         {
@@ -460,7 +468,8 @@ void stall_detect(void)
             Serial.println(millis() - stall_detect_timer);
         }
         MoveRotor = STOP;
-        MovetoPreset = STOP;
+        MovetoPreset = OFF;
+        rotor_stalled = true;
         allOff();        
         sprintf((char *)tx_buffer, "\nRTR1-ERROR - Stall Detect Timer Expired, All Off! Timer= %lu\n", (unsigned long)STALL_TIMEOUT);
         send_status();
@@ -510,8 +519,7 @@ bool rotor_goto_az(float target_deg)
   RotorHasDestination = true;
   RotorTargetAZ = (uint16_t)lroundf(unwrapped);
   allOff();
-  stall_detect_timer = millis();
-  RotorAZ_raw_last = RotorAZ_raw;
+  rotor_stall_arm();
   compute_rotor_move();
   return true;
 }
@@ -527,8 +535,7 @@ bool rotor_manual_ccw(void)
   if (RotorTargetAZ < RotorAZ_StartPos)
       RotorTargetAZ += 360;
   allOff();
-  stall_detect_timer = millis();
-  RotorAZ_raw_last = RotorAZ_raw;
+  rotor_stall_arm();
   compute_rotor_move();
   return true;
 }
@@ -544,8 +551,7 @@ bool rotor_manual_cw(void)
   if (RotorTargetAZ < RotorAZ_StartPos)
       RotorTargetAZ += 360;
   allOff();
-  stall_detect_timer = millis();
-  RotorAZ_raw_last = RotorAZ_raw;
+  rotor_stall_arm();
   compute_rotor_move();
   return true;
 }

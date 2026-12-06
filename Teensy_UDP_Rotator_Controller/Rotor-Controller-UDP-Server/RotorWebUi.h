@@ -208,6 +208,7 @@ async function poll(){
     setVec('limCw',null,d.cwLim,106);
     const st=$('sstat');
     if(d.interlock){st.textContent='RECOVERY INTERLOCK ACTIVE';st.className='stat err';}
+    else if(d.stalled){st.textContent='STALL TIMEOUT - MOTOR STOPPED';st.className='stat err';}
     else if(d.moving){st.textContent='MOVING '+d.dir+' ('+d.speed+')';st.className='stat mov';}
     else{st.textContent='READY'+(d.control!=='WEB'?' \u2022 '+d.control:'');st.className='stat';}
     if(d.mustChangePwd&&!$('pwdOv').classList.contains('show'))openPwdModal(true);

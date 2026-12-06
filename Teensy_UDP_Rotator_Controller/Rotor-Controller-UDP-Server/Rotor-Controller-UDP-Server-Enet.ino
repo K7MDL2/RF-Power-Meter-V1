@@ -773,7 +773,7 @@ size_t web_cb_status_json(char *buf, size_t cap) {
         "{\"az\":%.2f,\"taz\":%.1f,\"raw\":%.1f,\"moving\":%s,"
         "\"dir\":\"%s\",\"speed\":\"%s\",\"counts\":%u,\"volts\":%.3f,"
         "\"cwLim\":%u,\"ccwLim\":%u,\"startPos\":%u,\"offset\":%d,\"stopBand\":%u,"
-        "\"interlock\":%s,\"control\":\"%s\",\"ip\":\"%s\",\"uptime\":\"%s\","
+        "\"interlock\":%s,\"stalled\":%s,\"control\":\"%s\",\"ip\":\"%s\",\"uptime\":\"%s\","
         "\"mustChangePwd\":%s,"
         "\"presets\":[%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f]}",
         (double)RotorAZ, (double)taz_norm, (double)RotorAZ_raw,
@@ -781,7 +781,7 @@ size_t web_cb_status_json(char *buf, size_t cap) {
         dir_str, spd_str, (unsigned)RotorPosCounts, (double)RotorPosV,
         (unsigned)manual_limit_CW, (unsigned)manual_limit_CCW,
         (unsigned)RotorAZ_StartPos, (int)RotorAZ_Offset, (unsigned)Rotor_StopBand,
-        interlock ? "true" : "false", ctrl_str, ip_str, up,
+        interlock ? "true" : "false", rotor_stalled ? "true" : "false", ctrl_str, ip_str, up,
         (rotor_features.flags & RFPM_FeatureConfig::FEAT_PWD_CHANGED) ? "false" : "true",
         (double)Preset[1], (double)Preset[2], (double)Preset[3], (double)Preset[4],
         (double)Preset[5], (double)Preset[6], (double)Preset[7], (double)Preset[8]);
