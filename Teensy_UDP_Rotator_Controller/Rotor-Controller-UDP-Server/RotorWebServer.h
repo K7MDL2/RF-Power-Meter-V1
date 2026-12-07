@@ -69,6 +69,10 @@ struct Callbacks {
     bool (*goto_preset)(uint8_t preset_num);
     void (*stop_all)(void);
     bool (*change_password)(const char *cur_pwd, const char *new_pwd);
+    bool (*is_auth_configured)() = nullptr;
+    bool (*is_auth_rate_limited)() = nullptr;
+    bool (*verify_auth)(const char *auth_header) = nullptr;
+    void (*on_auth_failed)() = nullptr;
 };
 
 struct Response {
@@ -179,7 +183,30 @@ inline Response handle_request_line(const char *req_line, const Callbacks &cb,
     }
     out_body[0] = '\0';
 
-    if (auth_user && auth_user[0] != '\0') {
+    if (cb.is_auth_configured) {
+        if (!cb.is_auth_configured()) {
+            res.status_code = 403;
+            res.status_text = "Forbidden";
+            res.content_type = "text/plain";
+            res.body_len = write_text(out_body, out_cap, "Web UI locked: set login via Desktop App.");
+            return res;
+        }
+        if (cb.is_auth_rate_limited && cb.is_auth_rate_limited()) {
+            res.status_code = 429;
+            res.status_text = "Too Many Requests";
+            res.content_type = "text/plain";
+            res.body_len = write_text(out_body, out_cap, "Too many failed logins; wait 1 second.");
+            return res;
+        }
+        if (!cb.verify_auth || !cb.verify_auth(auth_header)) {
+            if (cb.on_auth_failed) cb.on_auth_failed();
+            res.status_code = 401;
+            res.status_text = "Unauthorized";
+            res.content_type = "text/plain";
+            res.body_len = write_text(out_body, out_cap, "Unauthorized");
+            return res;
+        }
+    } else if (auth_user && auth_user[0] != '\0') {
         if (!check_basic_auth(auth_header, auth_user, auth_pass ? auth_pass : "")) {
             res.status_code = 401;
             res.status_text = "Unauthorized";

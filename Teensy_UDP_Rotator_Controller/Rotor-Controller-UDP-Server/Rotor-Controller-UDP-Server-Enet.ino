@@ -314,10 +314,31 @@ uint8_t enet_read(void)
               size_t flen = 0;
               if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,GET") == 0) {
                   flen = RFPM_FeatureConfig::format_response(rotor_features, "rotator", serial_info, feat_resp, sizeof(feat_resp));
-              } else if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,RESET_PWD") == 0) {
-                  RFPM_FeatureConfig::reset_password(rotor_features);
+              } else if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,RESET_PWD") == 0 ||
+                         strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,CLEAR_AUTH") == 0) {
+                  RFPM_FeatureConfig::clear_credentials(rotor_features);
                   RFPM_FeatureConfig::save(rotor_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
                   flen = RFPM_FeatureConfig::format_response(rotor_features, "rotator", serial_info, feat_resp, sizeof(feat_resp));
+              } else if (strncmp((char *)rx_buffer, "RFPM_FEATURES_V1,SET_AUTH,", 26) == 0) {
+                  uint8_t salt[RFPM_FeatureConfig::SALT_LEN] = {};
+                  uint32_t seed[4] = {
+                      micros(),
+                      ARM_DWT_CYCCNT,
+                      (uint32_t)analogRead(A0) ^ ((uint32_t)millis() << 12),
+                      HW_OCOTP_MAC0 ^ HW_OCOTP_MAC1
+                  };
+                  uint8_t digest[RFPM_FeatureConfig::HASH_LEN] = {};
+                  RFPM_FeatureConfig::detail::Sha256 sha;
+                  sha.init();
+                  sha.update(reinterpret_cast<const uint8_t *>(seed), sizeof(seed));
+                  sha.finish(digest);
+                  memcpy(salt, digest, sizeof(salt));
+                  if (RFPM_FeatureConfig::apply_set_auth_command((char *)rx_buffer, rotor_features, salt)) {
+                      RFPM_FeatureConfig::save(rotor_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
+                      flen = RFPM_FeatureConfig::format_response(rotor_features, "rotator", serial_info, feat_resp, sizeof(feat_resp));
+                  } else {
+                      flen = (size_t)snprintf(feat_resp, sizeof(feat_resp), "RFPM_FEATURES_V1,ERROR");
+                  }
               } else if (RFPM_FeatureConfig::apply_set_command((char *)rx_buffer, rotor_features)) {
                   RFPM_FeatureConfig::save(rotor_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
                   rotor_apply_features();
@@ -828,13 +849,23 @@ void web_cb_stop(void) {
     rotor_stop_all();
 }
 
-bool web_cb_change_password(const char *cur_pwd, const char *new_pwd) {
-    if (!RFPM_FeatureConfig::update_password(rotor_features, cur_pwd, new_pwd)) {
-        return false;
-    }
-    RFPM_FeatureConfig::save(rotor_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
-    Serial.println("RTR1-web password updated");
-    return true;
+uint32_t rotor_web_auth_cooldown_until = 0;
+
+bool web_cb_auth_configured() {
+    return RFPM_FeatureConfig::is_auth_configured(rotor_features);
+}
+
+bool web_cb_auth_rate_limited() {
+    return rotor_web_auth_cooldown_until != 0 &&
+           static_cast<int32_t>(millis() - rotor_web_auth_cooldown_until) < 0;
+}
+
+bool web_cb_verify_auth(const char *auth_header) {
+    return RFPM_FeatureConfig::verify_basic_auth(rotor_features, auth_header);
+}
+
+void web_cb_auth_failed() {
+    rotor_web_auth_cooldown_until = millis() + 1000;
 }
 
 const RotorWebServer::Callbacks kWebCallbacks = {
@@ -843,7 +874,11 @@ const RotorWebServer::Callbacks kWebCallbacks = {
     web_cb_jog_az,
     web_cb_preset,
     web_cb_stop,
-    web_cb_change_password,
+    nullptr,
+    web_cb_auth_configured,
+    web_cb_auth_rate_limited,
+    web_cb_verify_auth,
+    web_cb_auth_failed,
 };
 
 void web_prepare_response(WebSlot &slot) {
@@ -852,7 +887,7 @@ void web_prepare_response(WebSlot &slot) {
         RotorWebServer::handle_request_line(
             slot.req_line, kWebCallbacks, slot.body_buf, sizeof(slot.body_buf),
             slot.has_auth ? slot.auth_val : nullptr,
-            rotor_features.web_user, rotor_features.web_pass);
+            nullptr, nullptr);
     if (res.use_index_html) {
         slot.body_ptr = ROTOR_INDEX_HTML;
         slot.body_len = strlen(ROTOR_INDEX_HTML);

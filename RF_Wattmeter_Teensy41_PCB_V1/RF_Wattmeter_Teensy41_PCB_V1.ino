@@ -4981,10 +4981,33 @@ uint8_t enet_read(void)
               size_t flen = 0;
               if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,GET") == 0) {
                   flen = RFPM_FeatureConfig::format_response(meter_features, "meter", serial_info, feat_resp, sizeof(feat_resp));
-              } else if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,RESET_PWD") == 0) {
-                  RFPM_FeatureConfig::reset_password(meter_features);
+              } else if (strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,RESET_PWD") == 0 ||
+                         strcmp((char *)rx_buffer, "RFPM_FEATURES_V1,CLEAR_AUTH") == 0) {
+                  RFPM_FeatureConfig::clear_credentials(meter_features);
                   RFPM_FeatureConfig::save(meter_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
+                  DBG_Serial.println(">Meter web auth cleared (Web UI locked)");
                   flen = RFPM_FeatureConfig::format_response(meter_features, "meter", serial_info, feat_resp, sizeof(feat_resp));
+              } else if (strncmp((char *)rx_buffer, "RFPM_FEATURES_V1,SET_AUTH,", 26) == 0) {
+                  uint8_t salt[RFPM_FeatureConfig::SALT_LEN] = {};
+                  uint32_t seed[4] = {
+                      micros(),
+                      ARM_DWT_CYCCNT,
+                      (uint32_t)analogRead(A0) ^ ((uint32_t)millis() << 12),
+                      HW_OCOTP_MAC0 ^ HW_OCOTP_MAC1
+                  };
+                  uint8_t digest[RFPM_FeatureConfig::HASH_LEN] = {};
+                  RFPM_FeatureConfig::detail::Sha256 sha;
+                  sha.init();
+                  sha.update(reinterpret_cast<const uint8_t *>(seed), sizeof(seed));
+                  sha.finish(digest);
+                  memcpy(salt, digest, sizeof(salt));
+                  if (RFPM_FeatureConfig::apply_set_auth_command((char *)rx_buffer, meter_features, salt)) {
+                      RFPM_FeatureConfig::save(meter_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
+                      DBG_Serial.println(">Meter web login credentials updated (salted SHA-256)");
+                      flen = RFPM_FeatureConfig::format_response(meter_features, "meter", serial_info, feat_resp, sizeof(feat_resp));
+                  } else {
+                      flen = (size_t)snprintf(feat_resp, sizeof(feat_resp), "RFPM_FEATURES_V1,ERROR");
+                  }
               } else if (RFPM_FeatureConfig::apply_set_command((char *)rx_buffer, meter_features)) {
                   RFPM_FeatureConfig::save(meter_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
                   meter_apply_features();
@@ -5537,18 +5560,31 @@ size_t meter_web_cb_status_json(char *buf, size_t cap) {
     return (size_t)n >= cap ? cap - 1 : (size_t)n;
 }
 
-bool meter_web_cb_change_password(const char *cur_pwd, const char *new_pwd) {
-    if (!RFPM_FeatureConfig::update_password(meter_features, cur_pwd, new_pwd)) {
-        return false;
-    }
-    RFPM_FeatureConfig::save(meter_features, [](size_t addr, uint8_t v) { EEPROM.update(addr, v); });
-    DBG_Serial.println(">Meter web password updated");
-    return true;
+uint32_t meter_web_auth_cooldown_until = 0;
+
+bool meter_web_cb_auth_configured() {
+    return RFPM_FeatureConfig::is_auth_configured(meter_features);
+}
+
+bool meter_web_cb_auth_rate_limited() {
+    return meter_web_auth_cooldown_until != 0 &&
+           static_cast<int32_t>(millis() - meter_web_auth_cooldown_until) < 0;
+}
+
+bool meter_web_cb_verify_auth(const char *auth_header) {
+    return RFPM_FeatureConfig::verify_basic_auth(meter_features, auth_header);
+}
+
+void meter_web_cb_auth_failed() {
+    meter_web_auth_cooldown_until = millis() + 1000;
 }
 
 const MeterWebServer::Callbacks kMeterWebCallbacks = {
     meter_web_cb_status_json,
-    meter_web_cb_change_password,
+    meter_web_cb_auth_configured,
+    meter_web_cb_auth_rate_limited,
+    meter_web_cb_verify_auth,
+    meter_web_cb_auth_failed,
 };
 
 void meter_web_prepare_response(MeterWebSlot &slot) {
@@ -5556,8 +5592,7 @@ void meter_web_prepare_response(MeterWebSlot &slot) {
     const MeterWebServer::Response res =
         MeterWebServer::handle_request_line(
             slot.req_line, kMeterWebCallbacks, slot.body_buf, sizeof(slot.body_buf),
-            slot.has_auth ? slot.auth_val : nullptr,
-            meter_features.web_user, meter_features.web_pass);
+            slot.has_auth ? slot.auth_val : nullptr);
     if (res.use_index_html) {
         slot.body_ptr = METER_INDEX_HTML;
         slot.body_len = strlen(METER_INDEX_HTML);

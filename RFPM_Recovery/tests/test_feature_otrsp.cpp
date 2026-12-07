@@ -27,21 +27,27 @@ int main(void) {
     RFPM_FeatureConfig::Data d;
     RFPM_FeatureConfig::load(d, false, [&](size_t a) { return eeprom[a]; });
     assert(RFPM_FeatureConfig::is_valid(d));
-    assert(strcmp(d.web_user, "admin") == 0);
-    assert(strcmp(d.web_pass, "0000") == 0);
+    assert(!RFPM_FeatureConfig::is_auth_configured(d));
     assert((d.flags & RFPM_FeatureConfig::FEAT_PWD_CHANGED) == 0);
     assert((d.flags & RFPM_FeatureConfig::FEAT_OTRSP_NET_ENABLE) != 0);
     assert((d.flags & RFPM_FeatureConfig::FEAT_BCD_PRIORITY) != 0);
     assert(d.otrsp_port == 12060 && d.rotctld_port == 4533 && d.tci_port == 50001);
 
-    // Reject weak, default, or >24-char password
-    assert(!RFPM_FeatureConfig::update_password(d, "wrong", "secret"));
-    assert(!RFPM_FeatureConfig::update_password(d, "0000", "0000"));
-    assert(!RFPM_FeatureConfig::update_password(d, "0000", "abc"));
-    assert(!RFPM_FeatureConfig::update_password(d, "0000", "1234567890123456789012345"));
-    assert(RFPM_FeatureConfig::update_password(d, "0000", "QevBKqee52v:2S2"));
-    assert(RFPM_FeatureConfig::update_password(d, "QevBKqee52v:2S2", "shack2026"));
+    // Reject invalid user or weak password
+    const uint8_t salt[RFPM_FeatureConfig::SALT_LEN] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+    };
+    assert(!RFPM_FeatureConfig::set_credentials(d, "", "shack2026", salt));
+    assert(!RFPM_FeatureConfig::set_credentials(d, "bad:user", "shack2026", salt));
+    assert(!RFPM_FeatureConfig::set_credentials(d, "admin", "12345", salt));
+    assert(RFPM_FeatureConfig::apply_set_auth_command(
+        "RFPM_FEATURES_V1,SET_AUTH,user=k7mdl,pass=shack2026", d, salt));
+    assert(RFPM_FeatureConfig::is_auth_configured(d));
     assert((d.flags & RFPM_FeatureConfig::FEAT_PWD_CHANGED) != 0);
+    // "k7mdl:shack2026" -> base64 "azdtZGw6c2hhY2syMDI2"
+    assert(RFPM_FeatureConfig::verify_basic_auth(d, "Basic azdtZGw6c2hhY2syMDI2"));
+    // "k7mdl:wrongpass" -> base64 "azdtZGw6d3JvbmdwYXNz"
+    assert(!RFPM_FeatureConfig::verify_basic_auth(d, "Basic azdtZGw6d3JvbmdwYXNz"));
 
     // SET preserves FEAT_PWD_CHANGED
     assert(RFPM_FeatureConfig::apply_set_command(
@@ -53,8 +59,14 @@ int main(void) {
     RFPM_FeatureConfig::save(d, [&](size_t a, uint8_t v) { eeprom[a] = v; });
     RFPM_FeatureConfig::Data reloaded;
     RFPM_FeatureConfig::load(reloaded, false, [&](size_t a) { return eeprom[a]; });
-    assert(strcmp(reloaded.web_pass, "shack2026") == 0);
+    assert(RFPM_FeatureConfig::is_auth_configured(reloaded));
+    assert(strcmp(reloaded.web_user, "k7mdl") == 0);
+    assert(RFPM_FeatureConfig::verify_basic_auth(reloaded, "Basic azdtZGw6c2hhY2syMDI2"));
     assert(reloaded.otrsp_port == 12061);
+
+    RFPM_FeatureConfig::clear_credentials(reloaded);
+    assert(!RFPM_FeatureConfig::is_auth_configured(reloaded));
+    assert(!RFPM_FeatureConfig::verify_basic_auth(reloaded, "Basic azdtZGw6c2hhY2syMDI2"));
 
     // 2. MeterOtrspNet parser tests
     const MeterOtrspNet::Callbacks cb = {on_aux, get_aux};

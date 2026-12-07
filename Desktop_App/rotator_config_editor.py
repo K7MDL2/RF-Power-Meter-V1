@@ -64,7 +64,7 @@ def encode_fields(base_image_hex, values):
 def open_editor(parent, host, port, current_az_fn=None):
     window = tk.Toplevel(parent)
     window.title("Remote Rotator Configuration Editor")
-    window.geometry("620x740")
+    window.geometry("700x740")
     window.resizable(False, False)
 
     state = {"snapshot": None, "features": None, "busy": False}
@@ -122,15 +122,17 @@ def open_editor(parent, host, port, current_az_fn=None):
 
     buttons = tk.Frame(window, padx=14, pady=10)
     buttons.pack(fill=tk.X)
-    reload_btn = tk.Button(buttons, text="Reload", width=9)
-    save_btn = tk.Button(buttons, text="Save Cal/Limits", width=14)
-    apply_feat_btn = tk.Button(buttons, text="Apply Features", width=14)
-    reset_pwd_btn = tk.Button(buttons, text="Reset Web Pwd", width=14)
-    close_btn = tk.Button(buttons, text="Close", width=8, command=window.destroy)
-    reload_btn.pack(side=tk.LEFT, padx=(0, 5))
-    save_btn.pack(side=tk.LEFT, padx=(0, 5))
-    apply_feat_btn.pack(side=tk.LEFT, padx=(0, 5))
-    reset_pwd_btn.pack(side=tk.LEFT, padx=(0, 5))
+    reload_btn = tk.Button(buttons, text="Reload", width=8)
+    save_btn = tk.Button(buttons, text="Save Cal/Limits", width=13)
+    apply_feat_btn = tk.Button(buttons, text="Apply Features", width=13)
+    set_auth_btn = tk.Button(buttons, text="Set Web Login...", width=14)
+    reset_pwd_btn = tk.Button(buttons, text="Lock Web UI", width=11)
+    close_btn = tk.Button(buttons, text="Close", width=7, command=window.destroy)
+    reload_btn.pack(side=tk.LEFT, padx=(0, 4))
+    save_btn.pack(side=tk.LEFT, padx=(0, 4))
+    apply_feat_btn.pack(side=tk.LEFT, padx=(0, 4))
+    set_auth_btn.pack(side=tk.LEFT, padx=(0, 4))
+    reset_pwd_btn.pack(side=tk.LEFT, padx=(0, 4))
     close_btn.pack(side=tk.RIGHT)
 
     def set_busy(flag, message=None):
@@ -139,6 +141,7 @@ def open_editor(parent, host, port, current_az_fn=None):
         reload_btn.config(state=btn_state)
         save_btn.config(state=btn_state if state["snapshot"] is not None else tk.DISABLED)
         apply_feat_btn.config(state=btn_state)
+        set_auth_btn.config(state=btn_state)
         reset_pwd_btn.config(state=btn_state)
         if message is not None:
             status_var.set(message)
@@ -155,7 +158,11 @@ def open_editor(parent, host, port, current_az_fn=None):
         feat_tci.set(1 if (fl & device_features.FEAT_TCI_ENABLE) else 0)
         feat_rotctld_port.set(str(fdata["rotctld"]))
         feat_tci_port.set(str(fdata["tci"]))
-        feat_pwd_var.set("Password set" if fdata.get("pwd_changed") else "Default (admin/0000)")
+        if fdata.get("pwd_changed"):
+            user = fdata.get("web_user") or "configured"
+            feat_pwd_var.set(f"Login set (user: {user})")
+        else:
+            feat_pwd_var.set("LOCKED (set via 'Set Web Login...')")
         feat_serials_var.set("\n".join(fdata["serials"]) if fdata["serials"] else "(none)")
 
     def populate(bundle):
@@ -324,31 +331,54 @@ def open_editor(parent, host, port, current_az_fn=None):
 
         run_async(save_work, save_ok, save_err, "Saving configuration and waiting for reboot...")
 
+    def do_set_auth():
+        if state["busy"]:
+            return
+        cur_user = (state["features"].get("web_user") if state["features"] else "") or ""
+        device_features.prompt_set_web_auth(
+            window,
+            "Rotator",
+            cur_user,
+            lambda u, p: run_async(
+                lambda: device_features.set_web_auth(host, port, u, p),
+                lambda res: (
+                    populate_features(res),
+                    set_busy(False, f"Web login saved (user: {u})"),
+                ),
+                lambda error: (
+                    set_busy(False, f"Set web login failed: {error}"),
+                    messagebox.showerror("Set Web Login", str(error), parent=window),
+                ),
+                "Saving web login (salted SHA-256)...",
+            ),
+        )
+
     def do_reset_pwd():
         if state["busy"]:
             return
         if not messagebox.askyesno(
-            "Reset Web Password",
-            f"Reset web login on {host} back to admin / 0000 (prompting change on next login)?",
+            "Lock Web UI",
+            f"Clear saved web login on {host} and lock the Web UI (403 Forbidden) until 'Set Web Login...' is run?",
             parent=window,
         ):
             return
         run_async(
-            lambda: device_features.reset_web_password(host, port),
+            lambda: device_features.clear_web_auth(host, port),
             lambda res: (
                 populate_features(res),
-                set_busy(False, "Web password reset to admin / 0000"),
+                set_busy(False, "Web login cleared (Web UI locked)"),
             ),
             lambda error: (
-                set_busy(False, f"Password reset failed: {error}"),
-                messagebox.showerror("Reset Web Password", str(error), parent=window),
+                set_busy(False, f"Clear web login failed: {error}"),
+                messagebox.showerror("Lock Web UI", str(error), parent=window),
             ),
-            "Resetting web password...",
+            "Clearing web login and locking Web UI...",
         )
 
     reload_btn.config(command=do_reload)
     save_btn.config(command=do_save)
     apply_feat_btn.config(command=do_apply_features)
+    set_auth_btn.config(command=do_set_auth)
     reset_pwd_btn.config(command=do_reset_pwd)
     window_position.track_auxiliary_window(window, "pyRFPowerMeter_rotator_config_window.json")
     do_reload()

@@ -562,7 +562,7 @@ def create_subwindow(parent, title, position_file=None, width=None, height=None,
         window.bind("<Destroy>", lambda event: cancel_subwindow_afters(window) if event.widget is window else None, add="+")
     return window
 
-def enable_window_drag(root, handle):
+def enable_window_drag(root, handle, set_cursor=True):
     drag_offset = [0, 0]
 
     def start_drag(event):
@@ -573,9 +573,10 @@ def enable_window_drag(root, handle):
         y = event.y_root - drag_offset[1]
         root.geometry("+{}+{}".format(x, y))
 
-    handle.configure(cursor="fleur")
-    handle.bind("<ButtonPress-1>", start_drag)
-    handle.bind("<B1-Motion>", drag)
+    if set_cursor:
+        handle.configure(cursor="fleur")
+    handle.bind("<ButtonPress-1>", start_drag, add="+")
+    handle.bind("<B1-Motion>", drag, add="+")
 # ---------- end startup config handling ----------
 
 
@@ -3664,12 +3665,12 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.B_Dec_Disable.place(x=80, y=760, height=40)
         self.Features_Btn = tk.Button(
             cfg,
-            text='Network, OTRSP & Serial Features...',
+            text='Network, Web Login & OTRSP Features...',
             command=lambda: device_features.open_meter_features_dialog(
                 cfg, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO),
             font=('Helvetica', 10, 'bold'),
         )
-        self.Features_Btn.place(x=440, y=765, height=30, width=280)
+        self.Features_Btn.place(x=440, y=765, height=30, width=300)
 
         self.B_Decode4_Text = tk.Label(cfg,text='____________________________________________________________________________________________________________________________________________________')
         self.B_Decode4_Text.place(x=80, y=790, height=13)
@@ -3810,10 +3811,20 @@ def main():
     menu = Menu(root)  # Menu type top level window
     root.config(menu=menu)
     root.title(myTitle)           # title can be edited in string constant at top of this file
-    if (hide_titlebar) == TRUE:
+    if callable(globals().get("enable_window_drag")):
+        children = app.winfo_children() if hasattr(app, "winfo_children") else ()
+        if not isinstance(children, (list, tuple)):
+            children = ()
+        drag_targets = [app] + [w for w in children if isinstance(w, tk.Label)]
+        if (hide_titlebar) == TRUE:
+            root.overrideredirect(True)
+            for widget in drag_targets:
+                enable_window_drag(root, widget, set_cursor=True)
+        else:
+            for widget in drag_targets:
+                enable_window_drag(root, widget, set_cursor=False)
+    elif (hide_titlebar) == TRUE:
         root.overrideredirect(True)
-        enable_window_drag(root, app.meter_id_f)
-        enable_window_drag(root, app.spacer4)
     filemenu = Menu(menu)
     menu.add_cascade(label="File", menu=filemenu)
     filemenu.add_command(label="New", command=(app.NewFile))
@@ -3828,6 +3839,10 @@ def main():
     configmenu = Menu(menu)
     menu.add_cascade(label="Configuration", menu=configmenu)
     configmenu.add_command(label="Edit Meter Config...", command=app.start_cfg)   
+    configmenu.add_command(
+        label="Meter Network, Web & Features...",
+        command=lambda: device_features.open_meter_features_dialog(
+            root, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO))
     configmenu.add_command(label="Edit Meter Table...", command=app.start_table_cfg)   
     configmenu.add_command(label="Edit Rotor Config...", command=app.start_cfg_rtr)   
     configmenu.add_separator()

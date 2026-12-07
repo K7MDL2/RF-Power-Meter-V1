@@ -47,10 +47,13 @@ def parse_features_response(text):
             result["flags"] = int(v, 16)
         elif k in ("otrsp", "rotctld", "tci", "pwd_changed"):
             result[k] = int(v, 10)
+        elif k == "web_user":
+            result["web_user"] = v.strip()
     for req in ("flags", "otrsp", "rotctld", "tci"):
         if req not in result:
             raise ValueError(f"Missing {req} in features response")
     result.setdefault("pwd_changed", 1 if (result["flags"] & FEAT_PWD_CHANGED) else 0)
+    result.setdefault("web_user", "")
     result["serials"] = [s.strip() for s in serials_raw.split(";") if s.strip()]
     return result
 
@@ -83,15 +86,86 @@ def set_features(host, port, flags, otrsp_port=DEFAULT_OTRSP_PORT,
     return _udp_exchange(host, port, cmd)
 
 
+def set_web_auth(host, port, username, password):
+    user = (username or "").strip()
+    pwd = password or ""
+    if not (1 <= len(user) <= 23) or any(ord(c) < 0x21 or ord(c) > 0x7E or c in ":," for c in user):
+        raise ValueError("Username must be 1-23 printable ASCII chars (no spaces, ':' or ',').")
+    if not (6 <= len(pwd) <= 32) or any(ord(c) < 0x21 or ord(c) > 0x7E or c == "," for c in pwd):
+        raise ValueError("Password must be 6-32 printable ASCII chars (no spaces or ',').")
+    return _udp_exchange(host, port, f"{PROTOCOL},SET_AUTH,user={user},pass={pwd}")
+
+
+def clear_web_auth(host, port):
+    return _udp_exchange(host, port, f"{PROTOCOL},CLEAR_AUTH")
+
+
 def reset_web_password(host, port):
-    return _udp_exchange(host, port, f"{PROTOCOL},RESET_PWD")
+    return clear_web_auth(host, port)
+
+
+def prompt_set_web_auth(parent, device_label, current_user, on_submit):
+    """Modal dialog to set or reset salted SHA-256 web login credentials."""
+    dlg = tk.Toplevel(parent)
+    dlg.title(f"Set Web UI Login ({device_label})")
+    dlg.resizable(False, False)
+    dlg.transient(parent)
+    dlg.grab_set()
+    u_var = tk.StringVar(value=current_user or "")
+    p1_var = tk.StringVar()
+    p2_var = tk.StringVar()
+    body = tk.Frame(dlg, padx=14, pady=12)
+    body.pack(fill=tk.BOTH)
+    tk.Label(
+        body,
+        text=f"Set or reset the {device_label} Web UI login.\nStored on the Teensy as a salted SHA-256 hash.",
+        justify=tk.LEFT,
+        fg="gray30",
+    ).grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, 8))
+    tk.Label(body, text="Username (1-23 chars):").grid(row=1, column=0, sticky=tk.E, padx=(0, 6), pady=3)
+    u_ent = tk.Entry(body, textvariable=u_var, width=26)
+    u_ent.grid(row=1, column=1, sticky=tk.W, pady=3)
+    tk.Label(body, text="Password (6-32 chars):").grid(row=2, column=0, sticky=tk.E, padx=(0, 6), pady=3)
+    tk.Entry(body, textvariable=p1_var, show="*", width=26).grid(row=2, column=1, sticky=tk.W, pady=3)
+    tk.Label(body, text="Confirm password:").grid(row=3, column=0, sticky=tk.E, padx=(0, 6), pady=3)
+    tk.Entry(body, textvariable=p2_var, show="*", width=26).grid(row=3, column=1, sticky=tk.W, pady=3)
+
+    def submit():
+        u = u_var.get().strip()
+        p1 = p1_var.get()
+        p2 = p2_var.get()
+        if p1 != p2:
+            messagebox.showerror("Mismatch", "Passwords do not match.", parent=dlg)
+            return
+        if not (1 <= len(u) <= 23) or any(ord(c) < 0x21 or ord(c) > 0x7E or c in ":," for c in u):
+            messagebox.showerror(
+                "Invalid Username",
+                "Username must be 1-23 printable ASCII chars (no spaces, ':' or ',').",
+                parent=dlg,
+            )
+            return
+        if not (6 <= len(p1) <= 32) or any(ord(c) < 0x21 or ord(c) > 0x7E or c == "," for c in p1):
+            messagebox.showerror(
+                "Invalid Password",
+                "Password must be 6-32 printable ASCII chars (no spaces or ',').",
+                parent=dlg,
+            )
+            return
+        dlg.destroy()
+        on_submit(u, p1)
+
+    bfrm = tk.Frame(body)
+    bfrm.grid(row=4, column=0, columnspan=2, pady=(10, 0), sticky=tk.E)
+    tk.Button(bfrm, text="Save Login", width=12, command=submit).pack(side=tk.LEFT, padx=(0, 6))
+    tk.Button(bfrm, text="Cancel", width=9, command=dlg.destroy).pack(side=tk.LEFT)
+    u_ent.focus_set()
 
 
 def open_meter_features_dialog(parent, host, port):
     """Open the Wattmeter Network, OTRSP, TCI & USB Serial Features dialog."""
     win = tk.Toplevel(parent)
     win.title(f"Wattmeter Network, OTRSP & Serial Features ({host}:{port})")
-    win.geometry("580x440")
+    win.geometry("660x450")
     win.resizable(False, False)
 
     state = {"busy": False, "last": None}
@@ -134,12 +208,14 @@ def open_meter_features_dialog(parent, host, port):
 
     btns = tk.Frame(win, padx=14, pady=10)
     btns.pack(fill=tk.X)
-    reload_btn = tk.Button(btns, text="Reload", width=10)
-    apply_btn = tk.Button(btns, text="Apply Features", width=15)
-    reset_pwd_btn = tk.Button(btns, text="Reset Web Pwd", width=15)
-    close_btn = tk.Button(btns, text="Close", width=9, command=win.destroy)
+    reload_btn = tk.Button(btns, text="Reload", width=9)
+    apply_btn = tk.Button(btns, text="Apply Features", width=14)
+    set_auth_btn = tk.Button(btns, text="Set Web Login...", width=15)
+    reset_pwd_btn = tk.Button(btns, text="Lock Web UI", width=12)
+    close_btn = tk.Button(btns, text="Close", width=8, command=win.destroy)
     reload_btn.pack(side=tk.LEFT, padx=(0, 6))
     apply_btn.pack(side=tk.LEFT, padx=(0, 6))
+    set_auth_btn.pack(side=tk.LEFT, padx=(0, 6))
     reset_pwd_btn.pack(side=tk.LEFT, padx=(0, 6))
     close_btn.pack(side=tk.RIGHT)
 
@@ -148,6 +224,7 @@ def open_meter_features_dialog(parent, host, port):
         st = tk.DISABLED if flag else tk.NORMAL
         reload_btn.config(state=st)
         apply_btn.config(state=st)
+        set_auth_btn.config(state=st)
         reset_pwd_btn.config(state=st)
         if msg is not None:
             status_var.set(msg)
@@ -161,7 +238,11 @@ def open_meter_features_dialog(parent, host, port):
         var_bcd_pri.set(1 if (fl & FEAT_BCD_PRIORITY) else 0)
         var_otrsp_port.set(str(data["otrsp"]))
         var_tci_port.set(str(data["tci"]))
-        pwd_var.set("Password set" if data.get("pwd_changed") else "Default (admin/0000 - change on login)")
+        if data.get("pwd_changed"):
+            user = data.get("web_user") or "configured"
+            pwd_var.set(f"Login set (user: {user})")
+        else:
+            pwd_var.set("LOCKED (set via 'Set Web Login...')")
         serials_var.set("\n".join(data["serials"]) if data["serials"] else "(none reported)")
         tci_note = "TCI: enabled (port {} - firmware stub)".format(data["tci"]) if (fl & FEAT_TCI_ENABLE) else "TCI: off"
         set_busy(False, f"Loaded from {host}:{port} | {tci_note}")
@@ -215,19 +296,34 @@ def open_meter_features_dialog(parent, host, port):
             fl |= FEAT_BCD_PRIORITY
         run_async(lambda: set_features(host, port, fl, op, rp, tp), "Applying features...")
 
+    def do_set_auth():
+        if state["busy"]:
+            return
+        cur_user = (state["last"].get("web_user") if state["last"] else "") or ""
+        prompt_set_web_auth(
+            win,
+            "Wattmeter",
+            cur_user,
+            lambda u, p: run_async(
+                lambda: set_web_auth(host, port, u, p),
+                "Saving web login (salted SHA-256)...",
+            ),
+        )
+
     def do_reset_pwd():
         if state["busy"]:
             return
         if not messagebox.askyesno(
-            "Reset Web Password",
-            f"Reset web login on {host} back to admin / 0000 (prompting change on next login)?",
+            "Lock Web UI",
+            f"Clear saved web login on {host} and lock the Web UI (403 Forbidden) until 'Set Web Login...' is run?",
             parent=win,
         ):
             return
-        run_async(lambda: reset_web_password(host, port), "Resetting web password...")
+        run_async(lambda: clear_web_auth(host, port), "Clearing web login and locking Web UI...")
 
     reload_btn.config(command=do_reload)
     apply_btn.config(command=do_apply)
+    set_auth_btn.config(command=do_set_auth)
     reset_pwd_btn.config(command=do_reset_pwd)
     window_position.track_auxiliary_window(win, "pyRFPowerMeter_meter_features_window.json")
     do_reload()

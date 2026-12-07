@@ -71,7 +71,6 @@ body.compact .aux,body.compact .dec{display:none}
     <div class="pill" id="pttPill"><b id="ptt">RX</b></div>
     <button class="tbtn" id="szDn" title="Smaller UI">-</button>
     <button class="tbtn" id="szUp" title="Larger UI">+</button>
-    <button class="tbtn" id="pwdBtn" title="Change login password">PWD</button>
     <button class="tbtn" id="cmpBtn" title="Toggle compact strip">CMP</button>
   </div>
 </header>
@@ -127,21 +126,6 @@ body.compact .aux,body.compact .dec{display:none}
   <span>UP <b id="up">--</b></span>
 </div>
 </div>
-<div class="ov" id="pwdOv"><div class="ovb">
-  <h3 id="pwdTitle">SET NEW PASSWORD</h3>
-  <p id="pwdSub">Default password (0000) must be changed on first login.</p>
-  <label id="pCurLbl" style="display:none;font-size:11px;color:var(--dim)">CURRENT PASSWORD</label>
-  <input id="pCur" type="password" maxlength="128" autocomplete="current-password" placeholder="Enter current password" style="display:none">
-  <label style="font-size:11px;color:var(--dim)">NEW PASSWORD (4-24 chars, no spaces)</label>
-  <input id="pNew" type="password" maxlength="128" autocomplete="new-password" placeholder="Enter new password">
-  <label style="font-size:11px;color:var(--dim)">CONFIRM NEW PASSWORD</label>
-  <input id="pCnf" type="password" maxlength="128" autocomplete="new-password" placeholder="Re-enter new password">
-  <div id="pwdErr"></div>
-  <div class="brow2">
-    <button class="saveb" id="pwdSave" disabled>SAVE PASSWORD</button>
-    <button id="pwdCancel" style="display:none;cursor:pointer">CANCEL</button>
-  </div>
-</div></div>
 <script>
 const $=id=>document.getElementById(id);
 let lastOk=0,compact=location.search.includes('compact=1');
@@ -192,55 +176,10 @@ async function poll(){
     $('ip').textContent=d.ip;
     $('udp').textContent=d.udpCaller?'ACTIVE':'IDLE';
     $('up').textContent=d.uptime;
-    if(d.mustChangePwd&&!$('pwdOv').classList.contains('show'))openPwdModal(true);
   }catch(e){
     if(Date.now()-lastOk>2500){$('wrap').classList.add('stale');$('pttPill').className='pill lost';$('ptt').textContent='OFFLINE';}
   }
 }
-let pwdForced=false;
-function openPwdModal(forced){
-  pwdForced=!!forced;
-  $('pwdTitle').textContent=pwdForced?'SET NEW PASSWORD':'CHANGE PASSWORD';
-  $('pwdSub').textContent=pwdForced?'Default password (0000) must be changed on first login.':'Enter your current password and choose a new one (4-24 chars).';
-  $('pCurLbl').style.display=pwdForced?'none':'block';
-  $('pCur').style.display=pwdForced?'none':'block';
-  $('pwdCancel').style.display=pwdForced?'none':'inline-block';
-  $('pCur').value='';$('pNew').value='';$('pCnf').value='';$('pwdErr').textContent='';
-  validatePwd();
-  $('pwdOv').classList.add('show');
-  (pwdForced?$('pNew'):$('pCur')).focus();
-}
-function validatePwd(){
-  const c=pwdForced?'0000':$('pCur').value,n=$('pNew').value,f=$('pCnf').value;
-  let err='',ok=true;
-  if(!pwdForced&&c.length===0){ok=false;}
-  else if(n.length===0&&f.length===0){ok=false;}
-  else if(n.length<4||n.length>24){ok=false;err='Password must be 4-24 characters ('+n.length+' entered)';}
-  else if(/\s/.test(n)){ok=false;err='No spaces allowed';}
-  else if(n==='0000'){ok=false;err='Cannot reuse default password 0000';}
-  else if(f.length===0){ok=false;}
-  else if(n!==f){ok=false;err='Passwords do not match';}
-  $('pwdErr').textContent=err;
-  $('pwdSave').disabled=!ok;
-  return ok;
-}
-async function savePwd(){
-  if(!validatePwd())return;
-  const c=pwdForced?'0000':$('pCur').value,n=$('pNew').value;
-  $('pwdSave').disabled=true;
-  try{
-    const r=await fetch('/api/passwd?cur='+encodeURIComponent(c)+'&new='+encodeURIComponent(n));
-    if(!r.ok){$('pwdErr').textContent=await r.text()||'Failed';validatePwd();return;}
-    $('pwdOv').classList.remove('show');setTimeout(()=>location.reload(),600);
-  }catch(e){$('pwdErr').textContent='Network error';validatePwd();}
-}
-$('pwdBtn').onclick=()=>openPwdModal(false);
-$('pwdCancel').onclick=()=>$('pwdOv').classList.remove('show');
-$('pwdSave').onclick=savePwd;
-['pCur','pNew','pCnf'].forEach(id=>$(id).addEventListener('input',validatePwd));
-$('pCur').onkeydown=e=>{if(e.key==='Enter')$('pNew').focus();};
-$('pNew').onkeydown=e=>{if(e.key==='Enter')$('pCnf').focus();};
-$('pCnf').onkeydown=e=>{if(e.key==='Enter')savePwd();};
 poll();setInterval(poll,250);
 </script></body></html>
 )HTML";
