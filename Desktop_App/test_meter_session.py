@@ -170,6 +170,42 @@ class MeterSessionTests(unittest.TestCase):
             s_k3.stop()
             meter_session.set_external_legacy_receiver(False)
 
+    def test_predefined_bands_cover_all_21_firmware_codes(self):
+        codes = [code for _label, code in meter_panel.PREDEFINED_BANDS]
+        self.assertEqual(len(codes), 21)
+        self.assertEqual(codes, [str(c) for c in range(230, 251)])
+
+    def test_open_panels_persisted_on_close_all_and_reopened_on_startup(self):
+        import tempfile
+        import station_profiles
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display unavailable: {error}")
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                station_profiles.ensure_sample_profiles(tmpdir)
+                p_path = station_profiles.resolve_profile_path("cabinet_188.json", tmpdir)
+                prof = station_profiles.load_profile(p_path)
+                win, sess = meter_panel.open_meter_panel(root, tmpdir, prof, p_path)
+                win.withdraw()
+                meter_panel.close_all_panels(tmpdir)
+                self.assertFalse(win.winfo_exists())
+
+                reopened = meter_panel.reopen_saved_panels(root, tmpdir)
+                self.assertEqual(len(reopened), 1)
+                r_win, _r_sess = reopened[0]
+                r_win.withdraw()
+                self.assertTrue(r_win.winfo_exists())
+                # Closing individually then exiting should save empty list
+                meter_panel._open_panels[0]["panel"].close()
+                saved = meter_panel.save_open_panels(tmpdir)
+                self.assertEqual(saved, [])
+        finally:
+            meter_panel.close_all_panels(tempfile.gettempdir())
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,28 @@ For user-facing upgrade instructions, see
 
 ---
 
+## v3.2.3 (12/7/2026) — Compact 624px Panels, 21-Band Subpanel & Auto-Reopen Multi-Meter
+
+### Desktop App (`pyRFPowerMeter.py`, `meter_panel.py`, `meter_session.py`, `station_profiles.py`)
+- Compacted both the main meter bar and floating multi-meter panels from
+  `708px` → `624px` with identical Row-1 controls (`[WAIT/RX/TX]`, `[Web/Cfg]`,
+  `[Bands...]`), removing redundant inline `Cal?`, `Reset-`, and 7-band
+  buttons from the main bar.
+- Added a shared live-updating **Select Band** subpanel covering all 21
+  predefined HF/VHF/UHF/Microwave bands (`230`–`250`) with live active-band
+  highlight tracking while open.
+- Added automatic persistence of open floating meter panels
+  (`pyRFPowerMeter_open_panels.json`) on exit so any 2nd/3rd meter panel open
+  at shutdown reopens automatically in its saved position on next launch.
+- Fixed main-bar `Radio:` label to display the profile/rig name (capped at 8
+  characters in Station & Meter Profiles to fit the bar width) instead of the
+  raw meter ID when WSJT-X is idle.
+- Delayed initial `RFPM_SUBSCRIBE` by `0.8 s` when a pre-3.0 legacy reply
+  socket is active so pre-3.0 meters (`port - 1`) flip to `RX` in `< 0.5 s`
+  without triggering a pre-3.0 `enet_read()` stall/reboot.
+
+---
+
 ## v3.2.2 (12/7/2026) — Multi-Meter Panel Parity & Pre-3.0 Legacy Telemetry Fix
 
 ### Desktop App Multi-Meter Panels (`meter_panel.py`, `meter_session.py`, `pyRFPowerMeter.py`)

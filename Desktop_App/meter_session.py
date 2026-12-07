@@ -248,7 +248,9 @@ class MeterSession:
         return False
 
     def _run(self):
-        next_keepalive = 0.0
+        # Give pre-3.0 meters (which stream unsolicited to port-1) a brief window
+        # before sending v3.0+ RFPM_SUBSCRIBE, avoiding unnecessary packets to legacy peers.
+        next_keepalive = time.monotonic() + (0.8 if self._legacy_sock is not None else 0.0)
         subscribed = False
         while not self._stop_event.is_set():
             now = time.monotonic()

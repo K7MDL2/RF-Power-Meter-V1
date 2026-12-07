@@ -8,8 +8,10 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 
 
+MAX_PROFILE_NAME_LEN = 8
+
 DEFAULT_PROFILE = {
-    "profile_name": "K3 w/2M Amp",
+    "profile_name": "K3 2M",
     "port": "UDP",
     "meter_id": "101",
     "meter_ip": "192.168.2.190",
@@ -63,7 +65,7 @@ def normalize_profile(raw, defaults=None):
     profile = dict(base)
     name = raw.get("profile_name", raw.get("rig_name", profile["profile_name"]))
     if isinstance(name, str) and name.strip():
-        profile["profile_name"] = name.strip()
+        profile["profile_name"] = name.strip()[:MAX_PROFILE_NAME_LEN]
 
     port = raw.get("port", profile["port"])
     if isinstance(port, str) and port.strip():
@@ -154,7 +156,7 @@ SAMPLE_PROFILES = {
         "rotor_id": "100",
     },
     "k3_2m_190.json": {
-        "profile_name": "K3 w/2M Amp",
+        "profile_name": "K3 2M",
         "port": "UDP",
         "meter_id": "101",
         "meter_ip": "192.168.2.190",
@@ -287,8 +289,10 @@ def open_profile_manager(parent, app_dir, active_profile_path, active_profile, o
         "rotor_id": tk.StringVar(),
     }
 
+    vcmd_name = (window.register(lambda proposed: len(proposed) <= MAX_PROFILE_NAME_LEN), "%P")
+
     rows = (
-        ("Profile / Rig Name:", "profile_name", 22),
+        (f"Profile / Rig Name (max {MAX_PROFILE_NAME_LEN}):", "profile_name", 12),
         ("Port (UDP/COM/tty):", "port", 16),
         ("Meter ID (100-119):", "meter_id", 8),
         ("Meter IP:", "meter_ip", 16),
@@ -300,9 +304,13 @@ def open_profile_manager(parent, app_dir, active_profile_path, active_profile, o
     )
     row_idx = 0
     for label, key, width in rows:
-        tk.Label(right, text=label, anchor=tk.E, width=20).grid(
+        tk.Label(right, text=label, anchor=tk.E, width=24).grid(
             row=row_idx, column=0, padx=(0, 8), pady=3, sticky=tk.E)
-        tk.Entry(right, textvariable=vars_map[key], width=width).grid(
+        entry_kwargs = {"textvariable": vars_map[key], "width": width}
+        if key == "profile_name":
+            entry_kwargs["validate"] = "key"
+            entry_kwargs["validatecommand"] = vcmd_name
+        tk.Entry(right, **entry_kwargs).grid(
             row=row_idx, column=1, pady=3, sticky=tk.W)
         row_idx += 1
 

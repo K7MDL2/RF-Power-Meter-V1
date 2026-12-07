@@ -1,5 +1,7 @@
 """Reusable per-meter panel (docked or floating) matching the main meter bar look & feel."""
 
+import json
+import os
 import time
 import tkinter as tk
 from tkinter import messagebox
@@ -11,19 +13,162 @@ import station_profiles
 import window_position
 
 
-PANEL_WIDTH = 708
+OPEN_PANELS_FILE = "pyRFPowerMeter_open_panels.json"
+_open_panels = []  # list of {"window": tk.Toplevel, "panel": MeterPanelFrame, "key": str, "profile_ref": str}
+
+
+PANEL_WIDTH = 624
 PANEL_HEIGHT = 44
 
-# Matches main App band buttons (label, cmd_code, x, padx)
-BAND_BUTTONS = (
-    (" HF ", "230", 135, 2),
-    (" 50 ", "241", 171, 2),
-    ("144", "242", 208, 5),
-    ("222", "243", 245, 5),
-    ("432", "244", 282, 5),
-    ("902", "245", 319, 5),
-    ("1296", "246", 356, 1),
+# All 21 predefined firmware bands (cmd 230..250 in RF_Wattmeter_Teensy41_PCB_V1.ino)
+PREDEFINED_BANDS_HF = (
+    ("HF", "230"),
+    ("160M", "231"),
+    ("80M", "232"),
+    ("60M", "233"),
+    ("40M", "234"),
+    ("30M", "235"),
+    ("20M", "236"),
+    ("17M", "237"),
+    ("15M", "238"),
+    ("12M", "239"),
+    ("10M", "240"),
 )
+
+PREDEFINED_BANDS_VHF_UHF = (
+    ("6M (50)", "241"),
+    ("2M (144)", "242"),
+    ("1.25M (222)", "243"),
+    ("70cm (432)", "244"),
+    ("33cm (902)", "245"),
+    ("23cm (1296)", "246"),
+    ("13cm (2.3G)", "247"),
+    ("9cm (3.4G)", "248"),
+    ("6cm (5.7G)", "249"),
+    ("3cm (10G)", "250"),
+)
+
+PREDEFINED_BANDS = PREDEFINED_BANDS_HF + PREDEFINED_BANDS_VHF_UHF
+
+
+def _matches_current_band(label, current_band):
+    if not current_band:
+        return False
+    cur = current_band.strip().upper()
+    lbl = label.strip().upper()
+    if cur == lbl:
+        return True
+    if "(" in lbl:
+        base = lbl.split("(", 1)[0].strip()
+        alt = lbl.split("(", 1)[1].rstrip(")").strip()
+        if cur == base or cur == alt or cur.startswith(alt):
+            return True
+    return False
+
+
+def open_band_selector(parent, title, on_select, current_band="", get_current_band=None):
+    """Open a compact subpanel with all 21 predefined HF/VHF/UHF/uW bands."""
+    existing = getattr(parent, "_band_selector_win", None)
+    if existing is not None:
+        try:
+            if existing.winfo_exists():
+                existing.lift()
+                existing.focus_force()
+                return existing
+        except tk.TclError:
+            pass
+
+    win = tk.Toplevel(parent)
+    win.title(title)
+    win.resizable(False, False)
+    win.transient(parent)
+    parent._band_selector_win = win
+
+    buttons = []
+    last_band = [None]
+    after_id = [None]
+
+    def _apply_highlight(band_name):
+        for btn, b_label in buttons:
+            active = _matches_current_band(b_label, band_name)
+            btn.config(bg="light green" if active else "SystemButtonFace")
+
+    def _pick(cmd_code, label):
+        on_select(cmd_code, label)
+        for btn, b_label in buttons:
+            active = b_label == label
+            btn.config(bg="light green" if active else "SystemButtonFace")
+
+    hf_frame = tk.LabelFrame(win, text="HF Bands", font=("Helvetica", 9, "bold"), padx=6, pady=4)
+    hf_frame.pack(fill=tk.X, padx=8, pady=(6, 4))
+    for idx, (label, cmd_code) in enumerate(PREDEFINED_BANDS_HF):
+        active = _matches_current_band(label, current_band)
+        btn = tk.Button(
+            hf_frame,
+            text=label,
+            width=7,
+            font=("Helvetica", 9, "bold"),
+            bg="light green" if active else "SystemButtonFace",
+            command=lambda c=cmd_code, l=label: _pick(c, l),
+        )
+        btn.grid(row=idx // 6, column=idx % 6, padx=2, pady=2)
+        buttons.append((btn, label))
+
+    vhf_frame = tk.LabelFrame(win, text="VHF / UHF / Microwave Bands", font=("Helvetica", 9, "bold"), padx=6, pady=4)
+    vhf_frame.pack(fill=tk.X, padx=8, pady=4)
+    for idx, (label, cmd_code) in enumerate(PREDEFINED_BANDS_VHF_UHF):
+        active = _matches_current_band(label, current_band)
+        btn = tk.Button(
+            vhf_frame,
+            text=label,
+            width=11,
+            font=("Helvetica", 9, "bold"),
+            bg="light green" if active else "SystemButtonFace",
+            command=lambda c=cmd_code, l=label: _pick(c, l),
+        )
+        btn.grid(row=idx // 5, column=idx % 5, padx=2, pady=2)
+        buttons.append((btn, label))
+
+    footer = tk.Frame(win)
+    footer.pack(fill=tk.X, padx=8, pady=(2, 6))
+    tk.Button(footer, text="Close", width=10, command=win.destroy).pack(side=tk.RIGHT)
+    win.bind("<Escape>", lambda _e: win.destroy())
+
+    if callable(get_current_band):
+        last_band[0] = current_band
+
+        def _sync_band():
+            after_id[0] = None
+            try:
+                if not win.winfo_exists():
+                    return
+                live_band = get_current_band() or ""
+                if live_band != last_band[0]:
+                    last_band[0] = live_band
+                    _apply_highlight(live_band)
+                after_id[0] = win.after(150, _sync_band)
+            except tk.TclError:
+                pass
+
+        def _cancel_sync(event):
+            if event.widget is win and after_id[0] is not None:
+                try:
+                    win.after_cancel(after_id[0])
+                except tk.TclError:
+                    pass
+                after_id[0] = None
+
+        win.bind("<Destroy>", _cancel_sync, add="+")
+        after_id[0] = win.after(150, _sync_band)
+
+    win.update_idletasks()
+    try:
+        px = parent.winfo_rootx()
+        py = parent.winfo_rooty() + parent.winfo_height() + 4
+        win.geometry(f"+{px}+{py}")
+    except tk.TclError:
+        pass
+    return win
 
 
 def _enable_window_drag(window, handle, set_cursor=False):
@@ -79,92 +224,99 @@ class MeterPanelFrame(tk.Frame):
         self.val_font = ("Helvetica", 12, "bold")
         self.dbm_font = ("Helvetica", 9, "bold")
 
-        # ---- Row 1 (y=0, height=20): Link/RX-TX badge, Features, Band buttons, Sensors ----
+        # ---- Row 1 (y=0, height=20): Link/RX-TX badge, Web/Cfg, Bands..., Sensors ----
         self.status_lbl = tk.Label(
             self, text="WAIT", font=self.btn_font, fg="grey35", bg="light grey",
             relief=tk.SUNKEN, borderwidth=1,
         )
-        self.status_lbl.place(x=10, y=0, bordermode=tk.OUTSIDE, height=20, width=42)
+        self.status_lbl.place(x=6, y=0, bordermode=tk.OUTSIDE, height=20, width=42)
 
         self.feat_btn = tk.Button(
             self, text="Web/Cfg", font=("Helvetica", 9, "bold"),
             command=self.open_features, padx=1,
         )
-        self.feat_btn.place(x=54, y=0, bordermode=tk.OUTSIDE, height=20, width=76)
+        self.feat_btn.place(x=50, y=0, bordermode=tk.OUTSIDE, height=20, width=68)
 
-        for label, cmd_code, x_pos, pad_x in BAND_BUTTONS:
-            btn = tk.Button(
-                self,
-                text=label,
-                command=lambda code=cmd_code: self.session.send_command(code, ""),
-                fg="black",
-                font=self.btn_font,
-                padx=pad_x,
-                state="normal",
-            )
-            btn.place(x=x_pos, y=0, bordermode=tk.OUTSIDE, height=20, width=36)
+        self.bands_btn = tk.Button(
+            self, text="Bands...", font=("Helvetica", 9, "bold"),
+            command=self.open_bands, padx=2,
+        )
+        self.bands_btn.place(x=120, y=0, bordermode=tk.OUTSIDE, height=20, width=60)
 
-        # Voltage, Current and Temp (exact main-bar styling & coordinates)
+        # Voltage, Current and Temp (exact main-bar styling & compact coordinates)
         tk.Label(self, text=" HV:", font=self.btn_font).place(
-            x=404, y=0, bordermode=tk.OUTSIDE, height=20, width=30)
+            x=314, y=0, bordermode=tk.OUTSIDE, height=20, width=28)
         self.hv_a = tk.Label(self, text="    ", font=self.btn_font, fg="yellow", bg="black", anchor="e", pady=0)
-        self.hv_a.place(x=434, y=0, bordermode=tk.OUTSIDE, height=20, width=34)
+        self.hv_a.place(x=342, y=0, bordermode=tk.OUTSIDE, height=20, width=36)
 
         tk.Label(self, text="12V:", font=self.btn_font).place(
-            x=476, y=0, bordermode=tk.OUTSIDE, height=20, width=30)
+            x=384, y=0, bordermode=tk.OUTSIDE, height=20, width=32)
         self.v14_a = tk.Label(self, text="    ", font=self.btn_font, fg="yellow", bg="black", anchor="e", pady=0)
-        self.v14_a.place(x=506, y=0, bordermode=tk.OUTSIDE, height=20, width=34)
+        self.v14_a.place(x=416, y=0, bordermode=tk.OUTSIDE, height=20, width=36)
 
         tk.Label(self, text="Amps:", font=self.btn_font).place(
-            x=549, y=0, bordermode=tk.OUTSIDE, height=20, width=40)
+            x=458, y=0, bordermode=tk.OUTSIDE, height=20, width=42)
         self.curr_a = tk.Label(self, text="    ", font=self.btn_font, fg="yellow", bg="black", anchor="e", pady=0)
-        self.curr_a.place(x=592, y=0, bordermode=tk.OUTSIDE, height=20, width=34)
+        self.curr_a.place(x=500, y=0, bordermode=tk.OUTSIDE, height=20, width=36)
 
         tk.Label(self, text="T:", font=self.btn_font).place(
-            x=634, y=0, bordermode=tk.OUTSIDE, height=20, width=17)
+            x=542, y=0, bordermode=tk.OUTSIDE, height=20, width=18)
         self.temperature_a = tk.Label(self, text="     ", font=self.btn_font, fg="yellow", bg="black", anchor="e", pady=0)
-        self.temperature_a.place(x=651, y=0, bordermode=tk.OUTSIDE, height=20, width=48)
+        self.temperature_a.place(x=560, y=0, bordermode=tk.OUTSIDE, height=20, width=56)
 
         # ---- Row 2 (y=22, height=20): Radio/ID, Band, FWD, REF, SWR ----
         self.meter_id_l = tk.Label(
-            self, text="Radio: ", font=self.btn_font, pady=0, anchor="w", relief=tk.FLAT, borderwidth=1,
+            self, text="Radio:", font=self.btn_font, pady=0, anchor="w", relief=tk.FLAT, borderwidth=1,
         )
-        self.meter_id_l.place(x=10, y=22, bordermode=tk.OUTSIDE, height=20, width=46)
+        self.meter_id_l.place(x=6, y=22, bordermode=tk.OUTSIDE, height=20, width=44)
 
-        id_text = f"{self.profile['profile_name'][:8]}" if self.profile.get("profile_name") else self.profile["meter_id"]
+        id_text = (
+            self.profile["profile_name"][:station_profiles.MAX_PROFILE_NAME_LEN]
+            if self.profile.get("profile_name") else self.profile["meter_id"]
+        )
         self.meter_id_f = tk.Label(
             self, text=id_text, font=self.btn_font, pady=0, anchor="w", relief=tk.FLAT, borderwidth=1,
         )
-        self.meter_id_f.place(x=54, y=22, bordermode=tk.OUTSIDE, height=20, width=86)
+        self.meter_id_f.place(x=50, y=22, bordermode=tk.OUTSIDE, height=20, width=64)
 
-        tk.Label(self, text="Band: ", font=self.btn_font, padx=5, pady=0, anchor="w").place(
-            x=140, y=22, bordermode=tk.OUTSIDE, height=20, width=46)
+        tk.Label(self, text="Band:", font=self.btn_font, padx=2, pady=0, anchor="w").place(
+            x=116, y=22, bordermode=tk.OUTSIDE, height=20, width=40)
         self.band_f = tk.Label(
-            self, text="     --", font=self.btn_font, padx=5, pady=1, anchor="e", fg="cyan", bg="black",
+            self, text="     --", font=self.btn_font, padx=4, pady=1, anchor="e", fg="cyan", bg="black",
         )
-        self.band_f.place(x=186, y=22, bordermode=tk.OUTSIDE, height=20, width=66)
+        self.band_f.place(x=156, y=22, bordermode=tk.OUTSIDE, height=20, width=62)
 
-        tk.Label(self, text=" FWD:", font=self.btn_font, anchor="w", pady=0).place(
-            x=250, y=22, bordermode=tk.OUTSIDE, height=20, width=44)
+        tk.Label(self, text="FWD:", font=self.btn_font, anchor="w", pady=0).place(
+            x=222, y=22, bordermode=tk.OUTSIDE, height=20, width=38)
         self.f_watts_a = tk.Label(self, text="   NA  ", font=self.val_font, fg="yellow", bg="black", anchor="e", pady=0)
-        self.f_watts_a.place(x=294, y=22, bordermode=tk.OUTSIDE, height=20, width=60)
+        self.f_watts_a.place(x=260, y=22, bordermode=tk.OUTSIDE, height=20, width=54)
         self.f_dbm_f = tk.Label(self, text="( 0.0dBm)", font=self.dbm_font, fg="cyan", bg="black", anchor="e", pady=2)
-        self.f_dbm_f.place(x=354, y=22, bordermode=tk.OUTSIDE, height=20, width=80)
+        self.f_dbm_f.place(x=314, y=22, bordermode=tk.OUTSIDE, height=20, width=72)
 
-        tk.Label(self, text=" REF:", font=self.btn_font, anchor="w", pady=0).place(
-            x=434, y=22, bordermode=tk.OUTSIDE, height=20, width=42)
+        tk.Label(self, text="REF:", font=self.btn_font, anchor="w", pady=0).place(
+            x=390, y=22, bordermode=tk.OUTSIDE, height=20, width=36)
         self.r_watts_a = tk.Label(self, text="  NA  ", font=self.val_font, fg="yellow", bg="black", anchor="e", pady=0)
-        self.r_watts_a.place(x=477, y=22, bordermode=tk.OUTSIDE, height=20, width=60)
+        self.r_watts_a.place(x=426, y=22, bordermode=tk.OUTSIDE, height=20, width=50)
         self.r_dbm_f = tk.Label(self, text="( 0.0dBm)", font=self.dbm_font, fg="cyan", bg="black", anchor="e", pady=2)
-        self.r_dbm_f.place(x=537, y=22, bordermode=tk.OUTSIDE, height=20, width=80)
+        self.r_dbm_f.place(x=476, y=22, bordermode=tk.OUTSIDE, height=20, width=72)
 
         tk.Label(self, text="SWR:", font=self.btn_font, pady=0, anchor="w").place(
-            x=626, y=22, bordermode=tk.OUTSIDE, height=20, width=40)
+            x=548, y=22, bordermode=tk.OUTSIDE, height=20, width=38)
         self.swr_a = tk.Label(self, text="NA  ", font=self.val_font, bg="grey94", fg="black", pady=0, anchor="e")
-        self.swr_a.place(x=666, y=22, bordermode=tk.OUTSIDE, height=20, width=40)
+        self.swr_a.place(x=586, y=22, bordermode=tk.OUTSIDE, height=20, width=34)
 
     def _parent_window(self):
         return self.winfo_toplevel()
+
+    def open_bands(self):
+        snap = self.session.state.snapshot()
+        open_band_selector(
+            self._parent_window(),
+            f"Select Band — {self.profile['profile_name']} (ID {self.profile['meter_id']})",
+            on_select=lambda code, _lbl: self.session.send_command(code, ""),
+            current_band=snap["band"],
+            get_current_band=lambda: self.session.state.snapshot()["band"],
+        )
 
     def open_features(self):
         device_features.open_meter_features_dialog(self._parent_window(), self.host, self.port)
@@ -205,13 +357,10 @@ class MeterPanelFrame(tk.Frame):
 
         if snap["tx_active"]:
             self.status_lbl.config(text="TX", bg="red", fg="white")
-            self.meter_id_l.config(bg="red")
         elif live:
             self.status_lbl.config(text="RX", bg="green", fg="white")
-            self.meter_id_l.config(bg="grey94")
         else:
             self.status_lbl.config(text="WAIT", bg="light grey", fg="grey35")
-            self.meter_id_l.config(bg="grey94")
 
         curr_band = snap["band"]
         if not curr_band:
@@ -300,15 +449,108 @@ class MeterPanelFrame(tk.Frame):
             pass
 
 
+def _profile_ref_for_save(app_dir, profile_path, prof):
+    if profile_path:
+        try:
+            prof_dir = os.path.abspath(station_profiles.profiles_dir(app_dir))
+            abs_path = os.path.abspath(profile_path)
+            if os.path.dirname(abs_path) == prof_dir:
+                return os.path.basename(abs_path)
+            return abs_path
+        except OSError:
+            return str(profile_path)
+    return station_profiles.slugify_name(prof.get("profile_name", ""))
+
+
+def _prune_closed_panels():
+    alive = []
+    for entry in _open_panels:
+        win = entry["window"]
+        try:
+            if win.winfo_exists():
+                alive.append(entry)
+        except tk.TclError:
+            pass
+    _open_panels[:] = alive
+
+
+def save_open_panels(app_dir):
+    """Persist the list of currently open floating meter panels for reopen on next launch."""
+    _prune_closed_panels()
+    refs = []
+    for entry in _open_panels:
+        ref = entry.get("profile_ref")
+        if ref and ref not in refs:
+            refs.append(ref)
+    path = os.path.join(app_dir, OPEN_PANELS_FILE)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"open_panels": refs}, f, indent=2)
+    except OSError as error:
+        print(f"Could not save open meter panels {path}: {error}")
+    return refs
+
+
+def close_all_panels(app_dir):
+    """Save open panels list, then cleanly close every open floating meter panel."""
+    save_open_panels(app_dir)
+    for entry in list(_open_panels):
+        try:
+            entry["panel"].close()
+        except Exception:
+            pass
+    _open_panels.clear()
+
+
+def reopen_saved_panels(parent, app_dir):
+    """Reopen any floating meter panels that were open at the previous shutdown."""
+    path = os.path.join(app_dir, OPEN_PANELS_FILE)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (FileNotFoundError, OSError, ValueError):
+        return []
+    refs = raw.get("open_panels") if isinstance(raw, dict) else None
+    if not isinstance(refs, list):
+        return []
+    opened = []
+    for ref in refs:
+        if not isinstance(ref, str) or not ref.strip():
+            continue
+        try:
+            resolved = station_profiles.resolve_profile_path(ref.strip(), app_dir)
+            prof = station_profiles.load_profile(resolved)
+            opened.append(open_meter_panel(parent, app_dir, prof, resolved))
+        except (OSError, ValueError) as error:
+            print(f"Skipping saved meter panel '{ref}': {error}")
+    return opened
+
+
 def open_meter_panel(parent, app_dir, profile, profile_path=None):
     prof = station_profiles.normalize_profile(profile)
+    panel_key = f"{prof['profile_name']}|{prof['meter_ip']}:{prof['meter_port']}"
+    _prune_closed_panels()
+    for entry in _open_panels:
+        if entry["key"] == panel_key:
+            try:
+                entry["window"].lift()
+                entry["window"].focus_force()
+                return entry["window"], entry["panel"].session
+            except tk.TclError:
+                pass
+
     window = tk.Toplevel(parent)
     window.title(
         f"K7MDL Remote Power Meter - {prof['profile_name']} - UDP - Meter ID={prof['meter_id']} ({prof['meter_ip']})"
     )
     window.resizable(False, False)
 
+    entry = {"window": window, "panel": None, "key": panel_key,
+             "profile_ref": _profile_ref_for_save(app_dir, profile_path, prof)}
+
     def _destroy_window(_panel=None):
+        if entry in _open_panels:
+            _open_panels.remove(entry)
         try:
             if window.winfo_exists():
                 window.destroy()
@@ -316,6 +558,8 @@ def open_meter_panel(parent, app_dir, profile, profile_path=None):
             pass
 
     panel = MeterPanelFrame(window, prof, on_close=_destroy_window, start_session=True)
+    entry["panel"] = panel
+    _open_panels.append(entry)
     panel.pack(fill=tk.BOTH, expand=True)
 
     # Matching top menu bar (File / Configuration) bound strictly to this panel's meter

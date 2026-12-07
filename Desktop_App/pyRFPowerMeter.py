@@ -66,8 +66,8 @@ import station_profiles
 import tkinter.messagebox
 import socket
 
-PowerMeterVersionNum = "3.2.2"
-version_string = "RF Wattmeter Remote\nby K7MDL\nV3.2.2 December 7, 2026"
+PowerMeterVersionNum = "3.2.3"
+version_string = "RF Wattmeter Remote\nby K7MDL\nV3.2.3 December 7, 2026"
 # pyRFPowerMeter  January 30, 2021
 # Author: M. Lewis K7MDL
 #
@@ -166,7 +166,7 @@ version_string = "RF Wattmeter Remote\nby K7MDL\nV3.2.2 December 7, 2026"
 myTitle = ("K7MDL Remote Power Meter " + PowerMeterVersionNum)      # Windows Title Bar Text
 
 # edit these to match your meter ID and Rig/Location text for this meter instance
-myRig = "K3 w/2M Amp"       # Rig name and location - about 10 characters max
+myRig = "K3-HF"       # Rig name and location - about 10 characters max
 myRig_meter_ID = "101"                 #  Change to set your default meter ID.  Overridden on cmd line or config file
                            # --> Always 3 digits, 100 to 119 only allowed.  
 #myWSJTX_ID = "WSJT-X-None"     # "WSJT-X" default as of WSJT-X version V2.1.   Change this to match your WSJT-X instance name. See below.
@@ -1610,6 +1610,7 @@ class App(tk.Frame):
         #if ser.isOpen() == True:                
         if cancel_factory_reset():
             print("Factory reset cancelled on exit; any transmitted command has an unknown outcome")
+        meter_panel.close_all_panels(APP_DIR)
         save_window_position(self.master, self.last_window_position)
         if self.serial_rx:
             self.serial_rx.stop()
@@ -1645,201 +1646,144 @@ class App(tk.Frame):
                                     padx = 4,
                                     #state='disabled',
                                     command = self.comm)     # Will call the comms procedure to toggle all comms 
-        self.QUIT.place(x=10, y=0, bordermode=OUTSIDE, height=20, width=40) 
+        self.QUIT.place(x=6, y=0, bordermode=OUTSIDE, height=20, width=42) 
         if restart_serial:
             self.QUIT.configure(fg='black', bg="light grey") 
         else:
             self.QUIT.configure(fg='white', bg="red") 
         if comms == None:
-            self.QUIT.configure(text = format("OFF"), fg='grey', bg="light grey")
+            self.QUIT.configure(text="WAIT", fg='grey35', bg="light grey")
 
-        self.band_f = tk.Button(self)
-        self.band_f["text"] = "Reset-"
-        self.band_f["command"] = self.change_band  # Change the band (cycle through them)
-        self.band_f.configure(font=self.btn_font)
-        self.band_f.place(x=50, y=0, bordermode=OUTSIDE, height=20, width=40) 
+        self.feat_btn = tk.Button(
+            self,
+            text="Web/Cfg",
+            command=lambda: device_features.open_meter_features_dialog(
+                self.master, IPADDR_OF_METER, PORTNUM_OF_METER_SENDTO),
+            fg='black',
+            font=('Helvetica', 9, 'bold'),
+            padx=1,
+            state='normal',
+        )
+        self.feat_btn.place(x=50, y=0, bordermode=OUTSIDE, height=20, width=68)
 
-        self.scale = tk.Button(self)
-        self.scale["text"] = "Cal?"
-        self.scale["command"] = self.get_cal_table  # Change to Watts and change scale
-        self.scale.configure(font=self.btn_font)
-        self.scale.place(x=90, y=0, bordermode=OUTSIDE, height=20, width=40) 
-
-#       These bands can be enabled but will need to place them and slide around the voltage, curr and temp
-
-#        self.band_23G = tk.Button(self)
-#        self.band_23G["text"] = "2.3G"
-#        self.band_23G["command"] = self.band_2300  # Jump to Band X
-#        self.band_23G.configure(fg='grey',font=self.btn_font, padx=1, state='normal')
-#        self.scale.place(x=XX, y=0, bordermode=OUTSIDE, height=20, width=40)
-
-#        self.band_34G = tk.Button(self)
-#        self.band_34G["text"] = "3.4G"
-#        self.band_34G["command"] = self.band_3400  # Jump to Band X
-#        self.band_34G.configure(fg='grey',font=self.btn_font, padx=1, state='normal')
-#        self.scale.place(x=XX, y=0, bordermode=OUTSIDE, height=20, width=40)
-
-#        self.band_57G = tk.Button(self)
-#        self.band_57G["text"] = "5.7G"
-#        self.band_57G["command"] = self.band_5700  # Jump to Band X
-#        self.band_57G.configure(fg='grey',font=self.btn_font, padx=1, state='normal')
-#        self.scale.place(x=XX, y=0, bordermode=OUTSIDE, height=20, width=40)
-
-#        self.band_10G = tk.Button(self)
-#        self.band_10G["text"] = "10G"
-#        self.band_10G["command"] = self.band_10g  # Jump to Band X
-#        self.band_10G.configure(fg='grey',font=self.btn_font, padx=3, state='normal')
-#        self.scale.place(x=XX, y=0, bordermode=OUTSIDE, height=20, width=40)
-
-        self.band_HFM = tk.Button(self)
-        self.band_HFM["text"] = " HF "
-        self.band_HFM["command"] = self.band_HF  # Jump to Band X
-        self.band_HFM.configure(fg='black',font=self.btn_font, padx=2, state='normal')
-        self.band_HFM.place(x=135, y=0, bordermode=OUTSIDE, height=20, width=36)
-
-        self.band_50M = tk.Button(self)
-        self.band_50M["text"] = " 50 "
-        self.band_50M["command"] = self.band_50  # Jump to Band X
-        self.band_50M.configure(fg='black',font=self.btn_font, padx=2, state='normal')
-        self.band_50M.place(x=171, y=0, bordermode=OUTSIDE, height=20, width=36)
-
-        self.band_144M = tk.Button(self)
-        self.band_144M["text"] = "144"
-        self.band_144M["command"] = self.band_144  # Jump to Band X
-        self.band_144M.configure(fg='black',font=self.btn_font, padx=5, state='normal')
-        self.band_144M.place(x=208, y=0, bordermode=OUTSIDE, height=20, width=36)
-
-        self.band_222M = tk.Button(self)
-        self.band_222M["text"] = "222"
-        self.band_222M["command"] = self.band_222  # Jump to Band X
-        self.band_222M.configure(fg='black',font=self.btn_font, padx=5, state='normal')
-        self.band_222M.place(x=245, y=0, bordermode=OUTSIDE, height=20, width=36) 
-
-        self.band_432M = tk.Button(self)
-        self.band_432M["text"] = "432"
-        self.band_432M["command"] = self.band_432  # Jump to Band X
-        self.band_432M.configure(fg='black',font=self.btn_font, padx=5, state='normal')
-        self.band_432M.place(x=282, y=0, bordermode=OUTSIDE, height=20, width=36) 
-
-        self.band_902M = tk.Button(self)
-        self.band_902M["text"] = "902"
-        self.band_902M["command"] = self.band_902  # Jump to Band X
-        self.band_902M.configure(fg='black',font=self.btn_font, padx=5, state='normal')
-        self.band_902M.place(x=319, y=0, bordermode=OUTSIDE, height=20, width=36) 
-
-        self.band_1296M = tk.Button(self)
-        self.band_1296M["text"] = "1296"
-        self.band_1296M["command"] = self.band_1296  # Jump to Band X
-        self.band_1296M.configure(fg='black',font=self.btn_font, padx=1, state='normal')
-        self.band_1296M.place(x=356, y=0, bordermode=OUTSIDE, height=20, width=36) 
+        self.bands_btn = tk.Button(
+            self,
+            text="Bands...",
+            command=self.open_band_selector,
+            fg='black',
+            font=('Helvetica', 9, 'bold'),
+            padx=2,
+            state='normal',
+        )
+        self.bands_btn.place(x=120, y=0, bordermode=OUTSIDE, height=20, width=60)
 
         #  Voltage, Current and Temp
         self.hv = tk.Label(self, text=' HV:',font=('Helvetica', 10, 'bold'))
         self.hv.configure(font=self.btn_font)
-        self.hv.place(x=404, y=0, bordermode=OUTSIDE, height=20, width=30)
+        self.hv.place(x=314, y=0, bordermode=OUTSIDE, height=20, width=28)
 
         self.hv_a = tk.Label(self, text=' ', font=('Helvetica', 10, 'bold'))
         self.hv_a.configure(fg='yellow', bg="black", pady = 0)  
-        self.hv_a.place(x=434, y=0, bordermode=OUTSIDE, height=20, width=34)
+        self.hv_a.place(x=342, y=0, bordermode=OUTSIDE, height=20, width=36)
 
         self.v14 = tk.Label(self, text='12V:',font=('Helvetica', 10, 'bold'))
         self.v14.configure(font=self.btn_font)
-        self.v14.place(x=476, y=0, bordermode=OUTSIDE, height=20, width=30)
+        self.v14.place(x=384, y=0, bordermode=OUTSIDE, height=20, width=32)
 
         self.v14_a = tk.Label(self, text=' ', font=('Helvetica', 10, 'bold'))
         self.v14_a.configure(fg='yellow', bg="black", pady = 0)          
-        self.v14_a.place(x=506, y=0, bordermode=OUTSIDE, height=20, width=34)
+        self.v14_a.place(x=416, y=0, bordermode=OUTSIDE, height=20, width=36)
  
         self.curr = tk.Label(self, text='Amps:',font=('Helvetica', 10, 'bold'))
         self.curr.configure(font=self.btn_font)
-        self.curr.place(x=549, y=0, bordermode=OUTSIDE, height=20, width=40)
+        self.curr.place(x=458, y=0, bordermode=OUTSIDE, height=20, width=42)
        
         self.curr_a = tk.Label(self, text=' ', font=('Helvetica', 10, 'bold'))
         self.curr_a.configure(fg='yellow', bg="black", pady = 0)          
-        self.curr_a.place(x=592, y=0, bordermode=OUTSIDE, height=20, width=34)
+        self.curr_a.place(x=500, y=0, bordermode=OUTSIDE, height=20, width=36)
         
         self.temperature = tk.Label(self, text='T:',font=('Helvetica', 10, 'bold'))
         self.temperature.configure(font=self.btn_font)
-        self.temperature.place(x=634, y=0, bordermode=OUTSIDE, height=20, width=17)
+        self.temperature.place(x=542, y=0, bordermode=OUTSIDE, height=20, width=18)
 
         self.temperature_a = tk.Label(self, text=' ', font=('Helvetica', 10, 'bold'))
         self.temperature_a.configure(fg='yellow', bg="black", pady = 0)          
-        self.temperature_a.place(x=651, y=0, bordermode=OUTSIDE, height=20, width=48)
+        self.temperature_a.place(x=560, y=0, bordermode=OUTSIDE, height=20, width=56)
         
         #This label is just a buffer to prevent the SWR value from touching the right edge of a resized window
         self.spacer3 = tk.Label(self, text=' ', font=('Helvetica', 10, 'bold'))
-        self.spacer3.place(x=706, y=0, bordermode=OUTSIDE, height=20, width=10)
+        self.spacer3.place(x=616, y=0, bordermode=OUTSIDE, height=20, width=8)
         
         # Fill in text label to help identify multiple meters.  Text not needed for 1 meter usage
         self.spacer4 = tk.Label(self, text='  ', font=('Helvetica', 10, 'bold'))
-        self.spacer4.place(x=0, y=22, bordermode=OUTSIDE, height=20, width=10)
+        self.spacer4.place(x=0, y=22, bordermode=OUTSIDE, height=20, width=6)
                
-        self.meter_id_l = tk.Label(self, text='Radio: ',font=('Helvetica', 10, 'bold'),pady=0,anchor="w", relief=tk.FLAT, borderwidth=1)  #, width=21)
+        self.meter_id_l = tk.Label(self, text='Radio:',font=('Helvetica', 10, 'bold'),pady=0,anchor="w", relief=tk.FLAT, borderwidth=1)  #, width=21)
         self.meter_id_l.configure(font=self.btn_font)
-        self.meter_id_l.place(x=10, y=22, bordermode=OUTSIDE, height=20, width=50) 
+        self.meter_id_l.place(x=6, y=22, bordermode=OUTSIDE, height=20, width=44) 
 
         self.meter_id_f = tk.Label(self, text='           ',font=('Helvetica', 10, 'bold'),pady=0,anchor="w", relief=tk.FLAT, borderwidth=1)  #, width=21)
         self.meter_id_f.configure(font=self.btn_font)
-        self.meter_id_f.place(x=54, y=22, bordermode=OUTSIDE, height=20, width=100) 
+        self.meter_id_f.place(x=50, y=22, bordermode=OUTSIDE, height=20, width=64) 
  
-        self.band_l = tk.Label(self, text='Band: ',font=('Helvetica', 10, 'bold'),padx = 5,pady = 0, anchor="w", width=7)
+        self.band_l = tk.Label(self, text='Band:',font=('Helvetica', 10, 'bold'),padx = 2,pady = 0, anchor="w", width=6)
         self.band_l.configure(font=self.btn_font)
-        self.band_l.place(x=140, y=22, bordermode=OUTSIDE, height=20, width=46)  
+        self.band_l.place(x=116, y=22, bordermode=OUTSIDE, height=20, width=40)  
         
-        self.band_f = tk.Label(self, text='%7s' % "       ",font=('Helvetica', 10, 'bold'),padx = 5,pady = 0, anchor="w", width=7)
+        self.band_f = tk.Label(self, text='%7s' % "       ",font=('Helvetica', 10, 'bold'),padx = 4,pady = 0, anchor="w", width=7)
         self.band_f.configure(font=self.btn_font)
-        self.band_f.place(x=186, y=22, bordermode=OUTSIDE, height=20, width=66)
+        self.band_f.place(x=156, y=22, bordermode=OUTSIDE, height=20, width=62)
          
-        self.F_Watts_f = tk.Label(self, text=' FWD:', font=('Helvetica', 12, 'bold'),anchor="e",width=5)
+        self.F_Watts_f = tk.Label(self, text='FWD:', font=('Helvetica', 12, 'bold'),anchor="e",width=5)
         self.F_Watts_f.configure(font=self.btn_font, pady = 0)          
-        self.F_Watts_f.place(x=250, y=22, bordermode=OUTSIDE, height=20, width=44) 
+        self.F_Watts_f.place(x=222, y=22, bordermode=OUTSIDE, height=20, width=38) 
 
         self.F_Watts_a = tk.Label(self, text=' ', font=('Helvetica', 12, 'bold'),anchor="e", width=7)
         self.F_Watts_a.configure(fg='yellow', bg="black", pady = 0)          
-        self.F_Watts_a.place(x=294, y=22, bordermode=OUTSIDE, height=20, width=60)  
+        self.F_Watts_a.place(x=260, y=22, bordermode=OUTSIDE, height=20, width=54)  
 
         self.F_dBm_f = tk.Label(self, text='(00.0dBm) ', font=('Helvetica', 9, 'bold'),anchor="w", pady=2, width=9)
         self.F_dBm_f.configure(fg='cyan', bg="black")
-        self.F_dBm_f.place(x=354, y=22, bordermode=OUTSIDE, height=20, width=80)  
+        self.F_dBm_f.place(x=314, y=22, bordermode=OUTSIDE, height=20, width=72)  
         
-        self.R_Watts_f = tk.Label(self, text='REF:', font=('Helvetica', 12, 'bold'),anchor="e",width=6)
+        self.R_Watts_f = tk.Label(self, text='REF:', font=('Helvetica', 12, 'bold'),anchor="e",width=5)
         self.R_Watts_f.configure(font=self.btn_font, pady = 0)        
-        self.R_Watts_f.place(x=434, y=22, bordermode=OUTSIDE, height=20, width=40)
+        self.R_Watts_f.place(x=390, y=22, bordermode=OUTSIDE, height=20, width=36)
 
         self.R_Watts_a = tk.Label(self, text=' ', font=('Helvetica', 12, 'bold'),anchor="e",width=5)
         self.R_Watts_a.configure(fg='yellow', bg="black", pady = 0)        
-        self.R_Watts_a.place(x=477, y=22, bordermode=OUTSIDE, height=20, width=60)
+        self.R_Watts_a.place(x=426, y=22, bordermode=OUTSIDE, height=20, width=50)
 
         self.R_dBm_f = tk.Label(self, text='(00.0dBm) ', font=('Helvetica', 9, 'bold'),anchor="w", pady=2, width=9)
         self.R_dBm_f.configure(fg='cyan', bg="black")
-        self.R_dBm_f.place(x=537, y=22, bordermode=OUTSIDE, height=20, width=80)
+        self.R_dBm_f.place(x=476, y=22, bordermode=OUTSIDE, height=20, width=72)
 
         self.SWR_f = tk.Label(self, text='SWR:', font=('Helvetica', 12, 'bold'),pady=0,anchor="w",width = 5)
         self.SWR_f.configure(font=self.btn_font)
-        self.SWR_f.place(x=626, y=22, bordermode=OUTSIDE, height=20, width=40)
+        self.SWR_f.place(x=548, y=22, bordermode=OUTSIDE, height=20, width=38)
 
         self.SWR_a = tk.Label(self, text=' ', font=('Helvetica', 12, 'bold'),pady=0,anchor="e",width = 3)
         self.SWR_a.configure(font=self.btn_font)
-        self.SWR_a.place(x=666, y=22, bordermode=OUTSIDE, height=20, width=40)
+        self.SWR_a.place(x=586, y=22, bordermode=OUTSIDE, height=20, width=34)
         
         #This label is just a buffer to prevent the SWR value from touching the right edge of a resized window
         self.SWR_s = tk.Label(self, text=' ', font=('Helvetica', 12, 'bold'),pady=0,anchor="e",width = 0)
         self.SWR_s.configure(font=self.btn_font)
-        self.SWR_s.place(x=706, y=22, bordermode=OUTSIDE, height=20, width=10)
+        self.SWR_s.place(x=618, y=22, bordermode=OUTSIDE, height=20, width=6)
         #
         #--------------------------------------------------------------------------------------------------
         # Third row if rotator control is enabled
         #
         if ROTOR_ENABLE == 1:
-            self.AZ_lbl = tk.Label(self, text='Rotator: ', font=('Helvetica', 12, 'bold'),pady=0,anchor="w",width = 5)
+            self.AZ_lbl = tk.Label(self, text='Rotator:', font=('Helvetica', 12, 'bold'),pady=0,anchor="w",width = 5)
             self.AZ_lbl.configure(font=self.btn_font)
-            self.AZ_lbl.place(x=10, y=44, bordermode=OUTSIDE, height=20, width=60)
+            self.AZ_lbl.place(x=6, y=44, bordermode=OUTSIDE, height=20, width=56)
 
             self.AZ = tk.Label(self, text=' ', font=('Helvetica', 12, 'bold'),anchor="w", width=7)
             self.AZ.configure(fg='light green', bg="black", pady = 0)          
-            self.AZ.place(x=65, y=44, bordermode=OUTSIDE, height=20, width=352)  
+            self.AZ.place(x=62, y=44, bordermode=OUTSIDE, height=20, width=274)  
             
-            b_x = 422
+            b_x = 340
             b_width = 38
             self.rotorCCW = tk.Button(self)
             self.rotorCCW["text"] = "CCW"
@@ -1936,11 +1880,10 @@ class App(tk.Frame):
         global rotor_data
         global TX_Status
 
-        if own_call == "":     # allow for running without serial port to meter connection, network still running 
-            #ID = "NA"       # No ID available from any source
+        if myRig and (meter_data[0] == "" or myRig_meter_ID == meter_data[0]):
+            ID = myRig[:station_profiles.MAX_PROFILE_NAME_LEN]
+        elif own_call == "":
             ID = meter_data[0]
-        elif myRig_meter_ID == meter_data[0]:     #  Assign myRig1 to ID 101.  Allow for future case to monitor multiple meters
-            ID = myRig               
         elif heartbeat_timer < 200:        # updates every update cycle per .after setpoint.  Typical every 1/4 second.
             ID = own_call   # put something interesting up if network on.
             if heartbeat_timer == 199:      # set to at least 1 less than the if test above
@@ -1950,12 +1893,15 @@ class App(tk.Frame):
             heartbeat_timer += 1        # increment Watchdog counter. Itis reset with every heartbeat received message in WSJTX_Decode thread.
         else:
             ID = meter_data[0]
-        self.meter_id_f.configure(text='{0:11s}' .format(ID), width=6) 
+        self.meter_id_f.configure(text=ID[:station_profiles.MAX_PROFILE_NAME_LEN], width=8)
         
-        if TX_Status == "1":    # Flip the Radio Label to Red during Transmit, grey on RX.
-            self.meter_id_l.configure(bg="red")
-        else:
-            self.meter_id_l.configure(bg="grey94")
+        if comms is None:
+            if TX_Status == "1":
+                self.QUIT.configure(text="TX", bg="red", fg="white")
+            elif meter_data[2] != "" or meter_data2[2] != "":
+                self.QUIT.configure(text="RX", bg="green", fg="white")
+            else:
+                self.QUIT.configure(text="WAIT", bg="light grey", fg="grey35")
         
         curr_band = meter_data[2]
         if curr_band == "":         # if blank then the meter is disconnected or turned off.  Instead post up WSJTX data if avaialble            
@@ -2023,11 +1969,6 @@ class App(tk.Frame):
             #self.AZ_action.configure(text='{}W' .format(rotor_action), width=6)
 
 
-        if cmd_flag == 1:  # Coupler cal is in progress.             
-            self.scale.configure(font=self.btn_font, bg="red",)    
-        if cmd_flag == 0:  # Coupler cal is finished.
-            self.scale.configure(font=self.btn_font, bg="grey94")
-
         # check if the serial is open and update button to warn user if it is closed and not supposed to be
         if restart_serial:
             self.comm()
@@ -2035,6 +1976,15 @@ class App(tk.Frame):
             restart_serial = 0   
 
         self.meter_id_f.after(50, self.update_label)  # refresh the live data display in the GUI window
+
+    def open_band_selector(self):
+        meter_panel.open_band_selector(
+            self.master,
+            f"Select Band — Meter ID={myRig_meter_ID}",
+            on_select=lambda code, _lbl: Send_Mtr_Cmds().send_meter_cmd(code, "", True),
+            current_band=meter_data[2],
+            get_current_band=lambda: meter_data[2],
+        )
     
     # These functions are called by a button to do something with the power meter such as change cal sets for a new band
 
@@ -2069,20 +2019,17 @@ class App(tk.Frame):
     def band_10g(self):
         rx = Send_Mtr_Cmds()
         print("Jump to 10GHz Band ")
-        # Write command to jump to band 9
-        rx.send_meter_cmd("194","", True)
+        rx.send_meter_cmd("250","", True)
         
     def band_5700(self):
         rx = Send_Mtr_Cmds()
         print("Jump to 5.7GHz Band ")
-        # Write command to jump to band 8
-        rx.send_meter_cmd("193","", True)
+        rx.send_meter_cmd("249","", True)
         
     def band_3400(self):
         rx = Send_Mtr_Cmds()
         print("Jump to 3.4GHz Band ")
-        # Write command to jump to band 7
-        rx.send_meter_cmd("195","", True)
+        rx.send_meter_cmd("248","", True)
         
     def band_2300(self):
         rx = Send_Mtr_Cmds()
@@ -3797,12 +3744,12 @@ def main():
     print('Screen Width and Height is ', screen_width, screen_height)
     # calculate position x and y coordinates
     if (ROTOR_ENABLE != 1):
-        w = 708   # width of our app window
+        w = 624   # width of our app window
         h = 44   # height of our app window
         x = screen_width - (w+10)
         y = 2
     else:   # add rotator buttons and AZ and Preset display fields
-        w = 708   # width of our app window
+        w = 624   # width of our app window
         h = 66   # height of our app window
         x = screen_width - (w+10)
         y = 2
@@ -3929,6 +3876,10 @@ def main():
 
     #if comms == False:          # Serial Thread startup if enabled
     app.comm()           # calling this here (with comms=false) will toggle serial comms to start up and run and comms will be = True
+
+    mp = globals().get("meter_panel")
+    if callable(getattr(mp, "reopen_saved_panels", None)):
+        root.after(200, lambda: mp.reopen_saved_panels(root, APP_DIR))
 
     #if comms == None:           # USP thread for ethernet option to serial.  UDP_Meter or Serial, only one should be enabled at a time.
     #    print(" main loop starting up UDP!")
@@ -4225,6 +4176,16 @@ if __name__ == '__main__':
 
     if cli_args["hide_titlebar"]:
         hide_titlebar = TRUE
+
+    if not cli_args["profile_path"]:
+        for _pp in station_profiles.list_profiles(APP_DIR):
+            try:
+                _p = station_profiles.load_profile(_pp)
+            except (OSError, ValueError):
+                continue
+            if _p["meter_id"] == myRig_meter_ID and (not _p["meter_ip"] or _p["meter_ip"] == IPADDR_OF_METER):
+                myRig = _p["profile_name"][:station_profiles.MAX_PROFILE_NAME_LEN]
+                break
 
     print("Meter ID final value set to  : " + myRig_meter_ID)
     print("Com Port final value set to : ", port_name)

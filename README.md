@@ -99,6 +99,12 @@ cross-platform Python desktop monitoring and configuration application.
 
 Both 3.1 and higher have major rewrites affecting protocols, EEPROM storage, backup/restore, LittleFS usage, performance.  A guide and tools are provided to migrate config and calibration from pre 3.1 installs but there are minor value changes due to exported value rounding in pre-3.1 systems. Cal procedure and relibility is improved and once you are on 3.1+, you can get full backup and restore of data with full accuracy, and it has a rotating config file history 5 deep you can select from if ever needed.
 
+- **v3.2.3 (12/7/2026)**: Compacted main and floating meter panels from `708px`
+  to `624px` with matching `[RX/TX/WAIT]`, `[Web/Cfg]`, and `[Bands...]`
+  controls; added a live-updating 21-band (`HF`–`10G`) Select Band subpanel;
+  added automatic reopen of floating meter panels across restarts; enforced an
+  8-char profile/rig name limit matching the bar width; and eliminated the
+  startup `WAIT` delay on pre-3.0 legacy meters.
 - **v3.2.2 (12/7/2026)**: Redesigned additional multi-meter panels
   (`meter_panel.py`) to match the main `708×44` meter bar look, menu bar,
   drag-to-move, and clickable profile picker; fixed live telemetry for pre-3.0
@@ -202,13 +208,9 @@ Both 3.1 and higher have major rewrites affecting protocols, EEPROM storage, bac
   rigs, building on the ESP32-S3
   [K7MDL2/TCI-BLE-CI-V-Bridge](https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge)
   architecture).
-- Explore multi-meter UI layouts (compact always-visible critical strip for
-  all meters + tabbed detail/backup panels vs. floating windows) with a single
-  shared rotator bar.
-- Move manual band-select buttons into a menu (since radios normally source
-  band changes via BCD/OTRSP/WSJT-X); revisit dedicated band-control buttons
-  once TCI 2.0+ or Hamlib rig interconnect is added (lower priority, useful for
-  remote-located hardware).
+- *(Completed in v3.2)* Compact multi-meter floating panels (`meter_panel.py`)
+  with matching bar layout, per-meter menus, and a shared 21-band (`HF`–`10G`)
+  band-select subpanel (`Bands...`) replacing inline band buttons.
 - Add an **Export / Import Editable JSON** workflow for meter and rotator
   backups so operators can edit human-readable named fields offline and
   re-pack a validated, checksummed backup file for restore (without manual

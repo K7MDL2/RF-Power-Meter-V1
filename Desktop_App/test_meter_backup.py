@@ -860,7 +860,7 @@ class MeterInspectionTests(unittest.TestCase):
         }
         exec(compile(ast.Module(body=[main], type_ignores=[]), "<meter menu>", "exec"), namespace)
         namespace["main"]()
-        root.geometry.assert_called_once_with("708x44+-100+100")
+        root.geometry.assert_called_once_with("624x44+-100+100")
         commands["Exit"]()
         app.exit_protocol.assert_called_once()
         commands["Show Debug Log..."]()
@@ -881,7 +881,7 @@ class MeterInspectionTests(unittest.TestCase):
         namespace["read_window_position"] = lambda _: None
         namespace["ROTOR_ENABLE"] = 1
         namespace["main"]()
-        root.geometry.assert_called_once_with("708x66+1202+2")
+        root.geometry.assert_called_once_with("624x66+1286+2")
 
 
 if __name__ == "__main__":
