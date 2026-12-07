@@ -200,27 +200,21 @@ Both 3.1 and higher have major rewrites affecting protocols, EEPROM storage, bac
 ### Desktop App
 - **v3.3 — TCI 2.0+ Client**: Add a TCI 2.0+ client to `Desktop_App` so it can
   connect to TCI servers (such as `sdroxide`, ExpertSDR3, Thetis, or the
-  companion **DigiRig TCI Bridge / DigiBridge** project) to synchronize band
-  selection and exchange RF power/SWR/auxiliary telemetry alongside amps,
-  tuners, and loggers. Designed to share TCI protocol handling with
-  **DigiBridge** (which bridges a DigiRig Mobile USB audio/serial adapter to a
-  TCI server so traditional non-networked analog radios appear as modern TCI
-  rigs, building on the ESP32-S3
-  [K7MDL2/TCI-BLE-CI-V-Bridge](https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge)
-  architecture).
-- *(Completed in v3.2)* Compact multi-meter floating panels (`meter_panel.py`)
-  with matching bar layout, per-meter menus, and a shared 21-band (`HF`–`10G`)
-  band-select subpanel (`Bands...`) replacing inline band buttons.
+  companion [K7MDL2/DigiBridge](https://github.com/K7MDL2/DigiBridge) ESP32-S3
+  DigiRig TCI server) to synchronize band selection and exchange RF
+  power/SWR/auxiliary telemetry alongside amps, tuners, and loggers (building on
+  the [K7MDL2/TCI-BLE-CI-V-Bridge](https://github.com/K7MDL2/TCI-BLE-CI-V-Bridge)
+  ecosystem).
 - Add an **Export / Import Editable JSON** workflow for meter and rotator
   backups so operators can edit human-readable named fields offline and
   re-pack a validated, checksummed backup file for restore (without manual
   checksum calculation).
-- *(Ideas / Future Evaluation)* Evaluate whether full web-based configuration
-  and control pages make sense alongside the compact Desktop App (tradeoffs:
-  shared browser window sizing across multiple meters and TCI desktop
-  integration favor keeping the Desktop App as the primary compact multi-meter,
-  backup, and calibration UI while embedded web pages serve as lightweight
-  monitors/controls).
+- *(Ideas / Future Evaluation)* Evaluate whether expanded web-based
+  configuration and control pages make sense alongside the compact Desktop App
+  (tradeoffs: shared browser window sizing across multiple meters and TCI
+  desktop integration favor keeping the Desktop App as the primary compact
+  multi-meter, backup, and calibration UI while embedded web pages serve as
+  lightweight monitors/controls).
 
 ### Wattmeter / Band Decoder
 - *(Future / Optional after v3.3 Desktop TCI Client)* Evaluate an optional
@@ -229,9 +223,6 @@ Both 3.1 and higher have major rewrites affecting protocols, EEPROM storage, bac
   priority rules proven in v3.3.
 
 ### Rotator Controller
-- *(Completed in v3.2)* Hamlib `rotctld` TCP (`4533`), Yaesu GS232A/B &
-  EasyComm II serial (`SerialUSB1`), HTTP Web UI (port `80`), and two-mode ADC
-  RFI software filter. *(SatPC32-specific support will not be implemented.)*
 - Optional hardware enhancement: add an RC low-pass filter (e.g., 1–4.7 kΩ +
   0.1 µF) on `A0` and a ferrite choke on the rotor cable for transmitter RF
   immunity.
