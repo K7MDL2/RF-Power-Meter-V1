@@ -6,7 +6,7 @@
  * ========================================
 */
 
-#define PROG_VERSION "3.1.0"   // DHCP + non-blocking networking, reply-to-caller UDP, interrupt-driven PTT
+#define PROG_VERSION "3.2.1"   // QNEthernet, OTRSP, hardened salted SHA-256 Web UI auth
 #define METER_PROTOCOL_VERSION 1
 
 #include <stdio.h>

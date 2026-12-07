@@ -7,6 +7,41 @@ For user-facing upgrade instructions, see
 
 ---
 
+## v3.2.1 (12/7/2026) — Salted SHA-256 Web Auth, Rotator End-Stop & Stall Fixes, Desktop App UX
+
+### Web UI Security (`RFPM_FeatureConfig`, Wattmeter & Rotator)
+- Upgraded `RFPM_FeatureConfig` to `VERSION = 2` with 16-byte salted,
+  1000-round FIPS 180-4 SHA-256 password hashes (`web_salt[16]`,
+  `web_hash[32]`), constant-time hash comparison, and automatic migration from
+  v1 configs.
+- Removed hardcoded default `admin`/`0000` credentials and the unencrypted
+  in-browser `/api/passwd` password-change modal. Both embedded Web UIs now
+  fail closed (`403 Forbidden`) until credentials are explicitly set over the
+  LAN UDP feature protocol (`RFPM_FEATURES_V1,SET_AUTH` / `CLEAR_AUTH`) via the
+  Desktop App, with a non-blocking 1-second `429 Too Many Requests` cooldown on
+  failed logins.
+
+### Rotator Controller (`Teensy_UDP_Rotator_Controller`)
+- Fixed end-stop wrap handling so the rotator can reliably move back out of
+  CW/CCW limit zones (`de100f7`).
+- Fixed `stall_detect` near end stops by tracking unclamped float azimuth,
+  surfaced `STALL` status on the Web UI (`2a5e1ab`), and reset
+  `stall_detect_timer` on `SLOW -> FAST` transitions for end-stop breakaway
+  (`819e1c8`).
+- Added bounded 1.5 s manual CW/CCW bump command (`cmd 235`) for end-stop
+  diagnostics (`632c023`).
+
+### Desktop App (`Desktop_App`)
+- Added **Set Web Login...** and **Lock Web UI** controls to both the
+  Wattmeter Features dialog (`device_features.py`) and the Rotator Config
+  Editor (`rotator_config_editor.py`), and added direct
+  **Configuration → Meter Network, Web & Features...** menu access.
+- Enabled click-and-drag window repositioning from any label or background area
+  of the main meter bar (`pyRFPowerMeter.py`), both with and without the
+  titlebar.
+
+---
+
 ## v3.2.0 (12/4/2026) — QNEthernet, Standard Rotator & OTRSP Protocols, Embedded Web UIs
 
 ### Networking & Vendored Libraries
