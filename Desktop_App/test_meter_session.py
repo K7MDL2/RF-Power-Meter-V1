@@ -147,6 +147,29 @@ class MeterSessionTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_legacy_udp_fanout_delivers_live_telemetry_to_matching_session_only(self):
+        s_cab = meter_session.MeterSession("192.168.2.188", 7941, "100", "Cabinet")
+        s_k3 = meter_session.MeterSession("192.168.2.190", 7941, "101", "K3 2M")
+        meter_session.set_external_legacy_receiver(True)
+        try:
+            s_cab.start()
+            s_k3.start()
+            meter_session.dispatch_legacy_packet(
+                "192.168.2.188",
+                "100,170,2M,40.0,20.0,12.5,0.2,1.1\r\n100,171,28.1,13.6,3.4,71.2\r\n",
+            )
+            cab_snap = s_cab.state.snapshot()
+            k3_snap = s_k3.state.snapshot()
+            self.assertTrue(cab_snap["connected"])
+            self.assertEqual(cab_snap["band"], "2M")
+            self.assertAlmostEqual(cab_snap["hv"], 28.1)
+            self.assertAlmostEqual(cab_snap["temp"], 71.2)
+            self.assertFalse(k3_snap["connected"])
+        finally:
+            s_cab.stop()
+            s_k3.stop()
+            meter_session.set_external_legacy_receiver(False)
+
 
 if __name__ == "__main__":
     unittest.main()

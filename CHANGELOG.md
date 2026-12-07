@@ -7,6 +7,23 @@ For user-facing upgrade instructions, see
 
 ---
 
+## v3.2.2 (12/7/2026) — Multi-Meter Panel Parity & Pre-3.0 Legacy Telemetry Fix
+
+### Desktop App Multi-Meter Panels (`meter_panel.py`, `meter_session.py`, `pyRFPowerMeter.py`)
+- Redesigned `MeterPanelFrame` to match the main `pyRFPowerMeter.py` bar
+  (`708×44` two-row layout, yellow-on-black `HV`/`12V`/`Amps`/`T`/`Band`/`FWD`/`REF`
+  and cyan-on-black `dBm` readouts, color-coded `SWR`, matching `HF`–`1296`
+  band buttons, `WAIT`/`RX`/`TX` indicator, `Web/Cfg` button, matching `File` /
+  `Configuration` menu bar, drag-to-move from any label/background area, and
+  clickable Listbox profile picker).
+- Added legacy pre-3.0 UDP telemetry support in `MeterSession` (`port - 1`
+  fixed reply port listener, e.g. `7943 -> 7942` and `7941 -> 7940` fan-out
+  from `UDP_Meter.UDP_Rx_legacy()`), updated `profiles/cabinet_188.json` to
+  port `7943`, and suppressed repeated `RFPM_KEEPALIVE` packets once a pre-3.0
+  peer is detected so pre-3.0 `sdata[]` never overflows.
+
+---
+
 ## v3.2.1 (12/7/2026) — Salted SHA-256 Web Auth, Rotator End-Stop & Stall Fixes, Desktop App UX
 
 ### Web UI Security (`RFPM_FeatureConfig`, Wattmeter & Rotator)

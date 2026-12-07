@@ -7,6 +7,33 @@ import time
 
 import meter_protocol
 
+LEGACY_METER_LISTEN_PORT = 7940
+
+_legacy_lock = threading.Lock()
+_legacy_sessions = set()
+_external_legacy_receiver = False
+
+
+def set_external_legacy_receiver(active):
+    """Mark whether the main app's UDP_Meter thread owns legacy port 7940."""
+    global _external_legacy_receiver
+    with _legacy_lock:
+        _external_legacy_receiver = bool(active)
+
+
+def dispatch_legacy_packet(sender_ip, text):
+    """Fan out a pre-3.0 UDP telemetry packet received on port 7940 to matching MeterSessions."""
+    if not text:
+        return
+    with _legacy_lock:
+        targets = list(_legacy_sessions)
+    for session in targets:
+        if not session.host:
+            session.state.feed_text(text)
+        elif session.host == sender_ip:
+            session._legacy_peer = True
+            session.state.feed_text(text, source_matched=True)
+
 
 def _to_float(text, default=0.0):
     try:
@@ -56,7 +83,7 @@ class MeterTelemetryState:
         self.last_cal = None
         self.protocol_monitor = meter_protocol.MeterProtocol()
 
-    def feed_text(self, text):
+    def feed_text(self, text, source_matched=False):
         if not text:
             return
         self.protocol_monitor.feed(text)
@@ -64,12 +91,21 @@ class MeterTelemetryState:
             line = raw_line.strip()
             if not line or line.startswith(">"):
                 continue
-            self._parse_line(line)
+            self._parse_line(line, source_matched=source_matched)
 
-    def _parse_line(self, line):
+    def _parse_line(self, line, source_matched=False):
         fields = line.split(",")
-        if len(fields) < 3 or fields[0] != self.meter_id:
+        if len(fields) < 3:
             return
+        if fields[0] != self.meter_id:
+            if not (source_matched and fields[0].isdigit() and fields[1] in ("170", "171", "172", "173")):
+                return
+            if getattr(self, "_logged_id_mismatch", None) != fields[0]:
+                self._logged_id_mismatch = fields[0]
+                print(
+                    f"MeterSession: profile meter_id={self.meter_id} received telemetry with "
+                    f"meter_id={fields[0]} from target host; accepting."
+                )
         msg_type = fields[1]
         now = time.monotonic()
         with self._lock:
@@ -153,6 +189,8 @@ class MeterSession:
         self._stop_event = threading.Event()
         self._thread = None
         self._sock = None
+        self._legacy_sock = None
+        self._legacy_peer = False
 
     def start(self):
         if self._thread is not None and self._thread.is_alive():
@@ -161,11 +199,26 @@ class MeterSession:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._sock.setblocking(False)
         self._sock.bind(("", 0))
+        legacy_port = self.port - 1 if self.port > 1 else LEGACY_METER_LISTEN_PORT
+        with _legacy_lock:
+            _legacy_sessions.add(self)
+            use_fallback_legacy = (not _external_legacy_receiver) or (legacy_port != LEGACY_METER_LISTEN_PORT)
+        if use_fallback_legacy:
+            try:
+                ls = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                ls.bind(("", legacy_port))
+                ls.setblocking(False)
+                self._legacy_sock = ls
+            except OSError:
+                self._legacy_sock = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
     def stop(self, timeout=0.5):
         self._stop_event.set()
+        with _legacy_lock:
+            _legacy_sessions.discard(self)
         if self._thread is not None:
             self._thread.join(timeout=timeout)
             self._thread = None
@@ -175,6 +228,12 @@ class MeterSession:
             except OSError:
                 pass
             self._sock = None
+        if self._legacy_sock is not None:
+            try:
+                self._legacy_sock.close()
+            except OSError:
+                pass
+            self._legacy_sock = None
 
     def send_command(self, cmd_code, cmd_data=""):
         payload = f"{self.meter_id},120,{cmd_code},{cmd_data},\n".encode("ascii")
@@ -193,7 +252,7 @@ class MeterSession:
         subscribed = False
         while not self._stop_event.is_set():
             now = time.monotonic()
-            if now >= next_keepalive:
+            if now >= next_keepalive and not self._legacy_peer:
                 try:
                     msg = b"RFPM_KEEPALIVE" if subscribed else b"RFPM_SUBSCRIBE"
                     self._sock.sendto(msg, (self.host, self.port))
@@ -219,13 +278,29 @@ class MeterSession:
             # Drain RX socket non-blocking
             for _ in range(32):
                 try:
-                    data, _sender = self._sock.recvfrom(4096)
+                    data, sender = self._sock.recvfrom(4096)
                 except (BlockingIOError, socket.timeout):
                     break
                 except OSError:
                     break
                 text = data.decode("utf-8", errors="ignore")
                 if text:
-                    self.state.feed_text(text)
+                    self.state.feed_text(text, source_matched=(not self.host or sender[0] == self.host))
+
+            # Drain fallback legacy port 7940 socket (when main UDP_Meter is not running)
+            if self._legacy_sock is not None:
+                for _ in range(32):
+                    try:
+                        data, sender = self._legacy_sock.recvfrom(4096)
+                    except (BlockingIOError, socket.timeout):
+                        break
+                    except OSError:
+                        break
+                    if self.host and sender[0] != self.host:
+                        continue
+                    text = data.decode("utf-8", errors="ignore")
+                    if text:
+                        self._legacy_peer = True
+                        self.state.feed_text(text, source_matched=True)
 
             self._stop_event.wait(0.01)

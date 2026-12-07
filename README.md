@@ -99,6 +99,11 @@ cross-platform Python desktop monitoring and configuration application.
 
 Both 3.1 and higher have major rewrites affecting protocols, EEPROM storage, backup/restore, LittleFS usage, performance.  A guide and tools are provided to migrate config and calibration from pre 3.1 installs but there are minor value changes due to exported value rounding in pre-3.1 systems. Cal procedure and relibility is improved and once you are on 3.1+, you can get full backup and restore of data with full accuracy, and it has a rotating config file history 5 deep you can select from if ever needed.
 
+- **v3.2.2 (12/7/2026)**: Redesigned additional multi-meter panels
+  (`meter_panel.py`) to match the main `708×44` meter bar look, menu bar,
+  drag-to-move, and clickable profile picker; fixed live telemetry for pre-3.0
+  meters on secondary UDP ports (`port - 1` reply listener + legacy fan-out and
+  automatic `RFPM_KEEPALIVE` suppression for pre-3.0 firmware).
 - **v3.2.1 (12/7/2026)**: Hardened both embedded HTTP Web UIs with salted
   1000-round SHA-256 password hashing, constant-time verification, fail-closed
   `403` until credentials are configured via the Desktop App (`Set Web Login...`

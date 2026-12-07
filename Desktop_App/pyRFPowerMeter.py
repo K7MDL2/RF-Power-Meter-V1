@@ -61,12 +61,13 @@ import eeprom_backup_gui
 import legacy_meter_backup
 import meter_protocol
 import meter_panel
+import meter_session
 import station_profiles
 import tkinter.messagebox
 import socket
 
-PowerMeterVersionNum = "3.2.1"
-version_string = "RF Wattmeter Remote\nby K7MDL\nV3.2.1 December 7, 2026"
+PowerMeterVersionNum = "3.2.2"
+version_string = "RF Wattmeter Remote\nby K7MDL\nV3.2.2 December 7, 2026"
 # pyRFPowerMeter  January 30, 2021
 # Author: M. Lewis K7MDL
 #
@@ -769,10 +770,12 @@ class UDP_Meter(Thread):
         try:
             self.legacy_sock = open_udp_socket(LEGACY_METER_LISTEN_PORT)
             self.legacy_sock.setblocking(False)
+            meter_session.set_external_legacy_receiver(True)
         except OSError as error:
             if self.legacy_sock is not None:
                 self.legacy_sock.close()
                 self.legacy_sock = None
+            meter_session.set_external_legacy_receiver(False)
             self.legacy_socket_error = str(error)
             print(f"Legacy meter UDP port {LEGACY_METER_LISTEN_PORT} unavailable: {error}")
 
@@ -810,6 +813,7 @@ class UDP_Meter(Thread):
             self.sock.close()
             if self.legacy_sock is not None:
                 self.legacy_sock.close()
+            meter_session.set_external_legacy_receiver(False)
     
     def UDP_Tx(self):
         global comms
@@ -868,9 +872,11 @@ class UDP_Meter(Thread):
                 self.legacy_sock = None
                 self.legacy_socket_error = str(error)
                 return
+            text = data.decode("utf-8", errors="ignore")
+            if text:
+                meter_session.dispatch_legacy_packet(sender[0], text)
             if sender[0] != IPADDR_OF_METER:
                 continue
-            text = data.decode("utf-8", errors="ignore")
             if text:
                 meter_protocol_monitor.feed(text)
                 Power_Data().get_power_data(text)
