@@ -50,47 +50,6 @@ PREDEFINED_BANDS_VHF_UHF = (
 
 PREDEFINED_BANDS = PREDEFINED_BANDS_HF + PREDEFINED_BANDS_VHF_UHF
 
-HF_SPECIFIC_BANDS = frozenset({
-    "160M", "80M", "60M", "40M", "30M", "20M", "17M", "15M", "12M", "10M",
-})
-
-_primary_band_provider = None
-
-
-def set_primary_band_provider(provider):
-    """Register a callable returning the main window's live band string."""
-    global _primary_band_provider
-    _primary_band_provider = provider if callable(provider) else None
-
-
-def is_specific_hf_band(band_name):
-    return bool(band_name and band_name.strip().upper() in HF_SPECIFIC_BANDS)
-
-
-def resolve_hf_display_band(raw_band, exclude_panel=None):
-    """Resolve generic 'HF' to a peer meter's specific HF band (160M..10M) when available."""
-    if not raw_band or raw_band.strip().upper() != "HF":
-        return raw_band
-    if callable(_primary_band_provider):
-        try:
-            primary = _primary_band_provider()
-        except Exception:
-            primary = ""
-        if is_specific_hf_band(primary):
-            return primary.strip()
-    for entry in list(_open_panels):
-        panel = entry.get("panel")
-        if panel is None or panel is exclude_panel:
-            continue
-        try:
-            snap = panel.session.state.snapshot()
-            peer_band = snap.get("band", "")
-            if is_specific_hf_band(peer_band):
-                return peer_band.strip()
-        except Exception:
-            continue
-    return raw_band
-
 
 def _matches_current_band(label, current_band):
     if not current_band:
@@ -355,10 +314,8 @@ class MeterPanelFrame(tk.Frame):
             self._parent_window(),
             f"Select Band — {self.profile['profile_name']} (ID {self.profile['meter_id']})",
             on_select=lambda code, _lbl: self.session.send_command(code, ""),
-            current_band=resolve_hf_display_band(snap["band"], exclude_panel=self),
-            get_current_band=lambda: resolve_hf_display_band(
-                self.session.state.snapshot()["band"], exclude_panel=self
-            ),
+            current_band=snap["band"],
+            get_current_band=lambda: self.session.state.snapshot()["band"],
         )
 
     def open_features(self):
@@ -406,11 +363,10 @@ class MeterPanelFrame(tk.Frame):
             self.status_lbl.config(text="WAIT", bg="light grey", fg="grey35")
 
         curr_band = snap["band"]
-        display_band = resolve_hf_display_band(curr_band, exclude_panel=self)
-        if not display_band:
+        if not curr_band:
             self.band_f.config(text="     --", fg="cyan", bg="black")
         else:
-            self.band_f.config(text="%7s" % display_band, fg="yellow", bg="black")
+            self.band_f.config(text="%7s" % curr_band, fg="yellow", bg="black")
 
         if curr_band and curr_band != "HF":
             fwd_w = snap["fwd_w"]
