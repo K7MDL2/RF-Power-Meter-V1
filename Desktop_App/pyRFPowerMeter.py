@@ -1908,7 +1908,8 @@ class App(tk.Frame):
             curr_band = last_freq  
             self.band_f.configure(text='%7s Net' % curr_band, anchor="e", fg="cyan",bg="black", pady=1, width=7)  # band Value
         else:
-            self.band_f.configure(text='%7s' % curr_band, anchor="e", fg="yellow",bg="black", pady=1, width=7)  # band Value
+            display_band = meter_panel.resolve_hf_display_band(curr_band)
+            self.band_f.configure(text='%7s' % display_band, anchor="e", fg="yellow",bg="black", pady=1, width=7)  # band Value
 
         self.F_Watts_f.configure(text=' FWD:', anchor="w", width=5)               
         self.R_Watts_f.configure(text='  REF:', anchor="w", width=5)        
@@ -1982,8 +1983,8 @@ class App(tk.Frame):
             self.master,
             f"Select Band — Meter ID={myRig_meter_ID}",
             on_select=lambda code, _lbl: Send_Mtr_Cmds().send_meter_cmd(code, "", True),
-            current_band=meter_data[2],
-            get_current_band=lambda: meter_data[2],
+            current_band=meter_panel.resolve_hf_display_band(meter_data[2]),
+            get_current_band=lambda: meter_panel.resolve_hf_display_band(meter_data[2]),
         )
     
     # These functions are called by a button to do something with the power meter such as change cal sets for a new band
@@ -3878,6 +3879,8 @@ def main():
     app.comm()           # calling this here (with comms=false) will toggle serial comms to start up and run and comms will be = True
 
     mp = globals().get("meter_panel")
+    if callable(getattr(mp, "set_primary_band_provider", None)):
+        mp.set_primary_band_provider(lambda: meter_data[2])
     if callable(getattr(mp, "reopen_saved_panels", None)):
         root.after(200, lambda: mp.reopen_saved_panels(root, APP_DIR))
 

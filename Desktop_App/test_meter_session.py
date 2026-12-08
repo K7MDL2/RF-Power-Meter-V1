@@ -206,6 +206,45 @@ class MeterSessionTests(unittest.TestCase):
             meter_panel.close_all_panels(tempfile.gettempdir())
             root.destroy()
 
+    def test_cabinet_hf_band_resolves_to_primary_specific_hf_band(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        root.withdraw()
+        try:
+            meter_panel.set_primary_band_provider(lambda: "40M")
+            self.assertEqual(meter_panel.resolve_hf_display_band("HF"), "40M")
+            self.assertEqual(meter_panel.resolve_hf_display_band("50MHz"), "50MHz")
+            self.assertEqual(meter_panel.resolve_hf_display_band("144MHz"), "144MHz")
+
+            # Primary on VHF/UHF or blank should not override HF
+            meter_panel.set_primary_band_provider(lambda: "6M")
+            self.assertEqual(meter_panel.resolve_hf_display_band("HF"), "HF")
+            meter_panel.set_primary_band_provider(lambda: "")
+            self.assertEqual(meter_panel.resolve_hf_display_band("HF"), "HF")
+
+            # Cabinet panel displays resolved HF band while keeping VHF/UHF power NA
+            meter_panel.set_primary_band_provider(lambda: "20M")
+            prof = {
+                "profile_name": "Cabinet", "meter_id": "100", "meter_ip": "192.168.2.188",
+                "meter_port": 7943, "hide_power_info": 2,
+            }
+            panel = meter_panel.MeterPanelFrame(root, prof, start_session=False)
+            panel.session.state.feed_text("100,170,HF,13.73,14.53,0.0,0.0,0.0\r\n")
+            panel._refresh()
+            self.assertEqual(panel.band_f.cget("text").strip(), "20M")
+            self.assertEqual(panel.f_watts_a.cget("text").strip(), "NA")
+
+            # Switching Cabinet to 144MHz shows 144MHz directly
+            panel.session.state.feed_text("100,170,144MHz,40.0,10.0,10.0,0.0,1.1\r\n")
+            panel._refresh()
+            self.assertEqual(panel.band_f.cget("text").strip(), "144MHz")
+            panel.close()
+        finally:
+            meter_panel.set_primary_band_provider(None)
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
