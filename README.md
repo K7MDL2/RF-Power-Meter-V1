@@ -37,9 +37,9 @@ cross-platform Python desktop monitoring and configuration application.
 
 ### Teensy 4.1 UDP Rotator Controller (`Teensy_UDP_Rotator_Controller`)
 - Headless Ethernet UDP rotator controller (DHCP, port `7946`) with 10 presets,
-  CW/CCW limits, 3-second soft-start & adaptive slow-down near target, stall
+  CW/CCW limits, FAST-only movement (including near targets and limits), stall
   detection, two-mode ADC RFI software filter, and exclusive 10-second caller
-  ownership lease.
+  ownership lease. Allow for coast and possible overshoot at FAST speed.
 - Standard external rotator interfaces: **Hamlib `rotctld`** TCP (configurable
   port, default `4533`) and auto-detected **Yaesu GS232A/B** + **EasyComm II**
   over USB `SerialUSB1` (`9600` default).

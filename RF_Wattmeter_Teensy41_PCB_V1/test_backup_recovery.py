@@ -153,14 +153,20 @@ class RecoveryJournalTests(unittest.TestCase):
             )
             subprocess.run([str(exe)], check=True)
 
-    @unittest.skipUnless(shutil.which("g++"), "g++ is required for rotator speed control tests")
-    def test_rotator_speed_control_ramp_and_adaptive_slowdown(self):
+    @unittest.skipUnless(shutil.which("g++"), "g++ is required for rotator motion tests")
+    def test_rotator_fast_motion_and_stop_checks(self):
+        sketch = ROOT / "Teensy_UDP_Rotator_Controller" / "Rotor-Controller-UDP-Server"
+        handler = (sketch / "Rotor-Controller-UDP-Server-RotorHandler.ino").read_text(encoding="utf-8")
+        functions = [firmware_function(handler, name) for name in
+                     ("stall_detect", "move_CW", "move_CCW")]
         with tempfile.TemporaryDirectory() as folder:
-            exe = Path(folder) / ("speed.exe" if os.name == "nt" else "speed")
+            path = Path(folder)
+            (path / "rotator_motion.inc").write_text("\n".join(functions), encoding="utf-8")
+            exe = path / ("motion.exe" if os.name == "nt" else "motion")
             subprocess.run(
                 ["g++", "-std=c++11", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(ROOT / "Teensy_UDP_Rotator_Controller" / "Rotor-Controller-UDP-Server"),
-                 str(ROOT / "RFPM_Recovery" / "tests" / "test_rotator_speed_control.cpp"),
+                 "-I", str(path),
+                 str(ROOT / "RFPM_Recovery" / "tests" / "test_rotator_motion.cpp"),
                  "-o", str(exe)], check=True,
             )
             subprocess.run([str(exe)], check=True)

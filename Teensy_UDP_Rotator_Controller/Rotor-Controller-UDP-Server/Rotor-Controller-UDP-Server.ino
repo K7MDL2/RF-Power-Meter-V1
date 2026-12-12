@@ -359,7 +359,7 @@ void loop()
         stress_test_relays();
     #endif
   
-    // Run the rotor control tick faster while moving for finer slowdown/stop precision
+    // Run the rotor control tick faster while moving for finer stop precision
     // and quicker stall detection. Idle tick stays at 200ms.
     if ((millis() - rotor_state_time) > (unsigned long)((MoveRotor || MovetoPreset || rotor_bump_dir) ? 50 : 200))
     {
@@ -426,7 +426,7 @@ void rotor_position_counts(void)
     const uint16_t raw_median = samples[2];   // burst median
 
     // Two-mode temporal filter to suppress transmitter RFI wobble on A0:
-    // - Moving: responsive EMA (alpha 0.55) so slowdown/stop accuracy stays crisp.
+    // - Moving: responsive EMA (alpha 0.55) so stop accuracy stays crisp.
     // - Idle:   spike-clamped slow EMA (alpha 0.15) + 1.5-count deadband so brief
     //           RF bursts or 1-count jitter do not move the needle while stopped.
     static bool filter_init = false;

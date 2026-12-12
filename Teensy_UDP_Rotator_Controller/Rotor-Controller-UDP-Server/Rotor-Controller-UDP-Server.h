@@ -13,7 +13,6 @@ K7MDL
 #include <QNEthernet.h>
 using namespace qindesign::network;
 #include <EEPROM.h>
-#include "RotorSpeedControl.h"
 #include "RotorRotctld.h"
 #include "RotorWebUi.h"
 #include "RotorWebServer.h"
@@ -108,10 +107,8 @@ uint16_t manual_limit_CW = 359;
 float RotorPosV;
 uint16_t RotorPosCounts;
 uint16_t RotorPosCounts_raw;
-uint8_t SlowdownDegrees = 6;
 uint8_t MoveRotor = STOP;
 bool RotorHasDestination = false;
-RotorSpeedControl rotor_speed;
 uint8_t last_motion_state = 0;   // dedupes Moving FAST/SLOW status messages; reset in allOff()
 unsigned long relay_settle_time = 0;        // set by allOff(); motion relays stay out until settled
 #define RELAY_SETTLE_MS 250                 // break-before-make deadtime after any allOff()

@@ -7,6 +7,14 @@ For user-facing upgrade instructions, see
 
 ---
 
+## Unreleased
+
+- Rotator normal moves now use FAST throughout for starting torque; the
+  previous slow start and adaptive slowdown are disabled. Stop, travel-limit,
+  and stall checks remain active. Allow for coast and possible overshoot.
+
+---
+
 ## v3.2.3 (12/7/2026) — Compact 624px Panels, 21-Band Subpanel & Auto-Reopen Multi-Meter
 
 ### Desktop App (`pyRFPowerMeter.py`, `meter_panel.py`, `meter_session.py`, `station_profiles.py`)

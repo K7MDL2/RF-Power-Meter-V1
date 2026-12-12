@@ -76,7 +76,6 @@ bool rotor_recovery_ready = false;
 RFPM_RecoveryStatus::State rotor_recovery_status = RFPM_RecoveryStatus::State::Unavailable;
 uint8_t DBG = 0, MoveRotor = STOP, MovetoPreset = OFF, last_motion_state = 0;
 bool RotorHasDestination = false;
-struct FakeSpeed { void reset() {} } rotor_speed;
 unsigned long relay_settle_time = 0, stall_detect_timer = 0, RotorAZ_raw_last = 0;
 uint8_t METERID = 100, rx_count = 0, sdata[512], tx_buffer[512];
 uint8_t *pSdata = sdata, *pSdata1 = sdata, *pSdata2 = sdata;

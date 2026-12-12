@@ -501,7 +501,7 @@ void rotor_stop_all(void)
 
 // Unified absolute-azimuth move helper for external protocols (rotctld, GS232, EasyComm).
 // Normalizes/unwraps target_deg [0..360) around RotorAZ_StartPos, enforces manual limits and
-// recovery interlock, and uses the non-blocking relay_settle_time deadtime + RotorSpeedControl.
+// recovery interlock, and uses the non-blocking relay_settle_time deadtime.
 bool rotor_goto_az(float target_deg)
 {
   if (!rotor_motion_allowed())
@@ -699,31 +699,13 @@ void move_CW(void)
     else
     {
         if (!rotor_relays_ready()) return;
-        const float remaining_target = (float)RotorTargetAZ - RotorAZ_raw;
-        const float remaining_limit = man_lim_tmp - RotorAZ_raw;
-        const auto speed = rotor_speed.update(
-            RotorAZ_raw, millis(), remaining_target, remaining_limit,
-            RotorHasDestination, (float)SlowdownDegrees);
-        if (speed == RotorSpeedControl::Speed::Slow)
+        rightFast();
+        if (last_motion_state != 1)
         {
-            rightSlow();
-            if (last_motion_state != 2)   // announce state changes only; position streams separately
-            {
-                last_motion_state = 2;
-                sprintf((char*) tx_buffer, "RTR1-Moving CW SLOW ");
-                send_status();
-            }
-        }
-        else
-        {
-            rightFast();
-            if (last_motion_state != 1)
-            {
-                last_motion_state = 1;
-                stall_detect_timer = millis();  // give FAST full breakaway window after 3s SLOW ramp
-                sprintf((char*) tx_buffer, "RTR1-Moving CW FAST ");
-                send_status();
-            }
+            last_motion_state = 1;
+            stall_detect_timer = millis();  // allow a full stall timeout from motor start
+            sprintf((char*) tx_buffer, "RTR1-Moving CW FAST ");
+            send_status();
         }
     }
 }
@@ -765,31 +747,13 @@ void move_CCW(void)
     else
     {
         if (!rotor_relays_ready()) return;
-        const float remaining_target = RotorAZ_raw - (float)RotorTargetAZ;
-        const float remaining_limit = RotorAZ_raw - man_lim_tmp;
-        const auto speed = rotor_speed.update(
-            RotorAZ_raw, millis(), remaining_target, remaining_limit,
-            RotorHasDestination, (float)SlowdownDegrees);
-        if (speed == RotorSpeedControl::Speed::Slow)
+        leftFast();
+        if (last_motion_state != 3)
         {
-            leftSlow();
-            if (last_motion_state != 4)   // announce state changes only; position streams separately
-            {
-                last_motion_state = 4;
-                sprintf((char*) tx_buffer, "RTR1-Moving CCW SLOW");
-                send_status();
-            }
-        }
-        else
-        {
-            leftFast();
-            if (last_motion_state != 3)
-            {
-                last_motion_state = 3;
-                stall_detect_timer = millis();  // give FAST full breakaway window after 3s SLOW ramp
-                sprintf((char*) tx_buffer, "RTR1-Moving CCW FAST");
-                send_status();
-            }
+            last_motion_state = 3;
+            stall_detect_timer = millis();  // allow a full stall timeout from motor start
+            sprintf((char*) tx_buffer, "RTR1-Moving CCW FAST");
+            send_status();
         }
     }
 }
@@ -889,7 +853,6 @@ void allOff(void)
   rotor_bump_dir = STOP;
   rotor_bump_until_ms = 0;
   last_motion_state = 0;   // next movement announces its state again
-  rotor_speed.reset();     // reset active ramp phase; keep learned RAM speeds
   relay_settle_time = millis();   // start the break-before-make deadtime
   if(DBG==1) Serial.println("RTR1-All Off");
   digitalWrite(LED, OFF);

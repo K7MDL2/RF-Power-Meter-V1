@@ -217,7 +217,7 @@ inline size_t handle_gs232(const char *p, const Callbacks &cb, char *out_buf, si
         return write_str(out_buf, out_cap, ok ? "\r\n" : "?>\r\n");
     }
 
-    // X1..X4: Speed select (acknowledged; Teensy uses automatic RotorSpeedControl)
+    // X1..X4: Speed select acknowledged; normal moves use FAST.
     if (c0 == 'X' && c1 >= '1' && c1 <= '4' && (p[2] == '\0' || p[2] == ' ' || p[2] == '\t')) {
         return write_str(out_buf, out_cap, "\r\n");
     }
