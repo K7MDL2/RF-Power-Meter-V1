@@ -6,7 +6,7 @@
  * ========================================
 */
 
-#define PROG_VERSION "3.2.3"   // QNEthernet, OTRSP, hardened salted SHA-256 Web UI auth
+#define PROG_VERSION "3.2.4"   // QNEthernet, OTRSP, hardened salted SHA-256 Web UI auth, cmd 50 Meter ID
 #define METER_PROTOCOL_VERSION 1
 
 #include <stdio.h>

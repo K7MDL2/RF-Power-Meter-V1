@@ -7,11 +7,51 @@ For user-facing upgrade instructions, see
 
 ---
 
-## Unreleased
+## v3.2.4 (12/15/2026) — Meter ID Config, Legacy 11-Band Remap/Sanitize, Fast Restore & Rotator FAST Moves
 
+### Wattmeter Firmware (`RF_Wattmeter_Teensy41_PCB_V1`, `RFPM_Recovery`)
+- Added remote **Set Meter ID** command (`cmd1 == 50`, range `100`–`119`),
+  persisting `METERID_OFFSET` via `meter_update_setting()` (saving to LittleFS
+  File 0 + rebooting in `meter-file` mode, or updating EEPROM + RAM immediately
+  in `meter-default` mode).
+- Added deterministic legacy EEPROM sanitization (`RFPM_RestoreValidation::sanitize_legacy_meter_v1()`)
+  during `RFPM_ConfigMigration::import_legacy()`: detects older 11-band layouts
+  (`HF` + `50MHz`/`6M` with slots `11`–`20` erased `0xFF`), maps `50MHz`–`10GHz`
+  into 21-band slots `11`–`20` (`6M`–`3cm`), populates `160M`–`10M` (`1`–`10`)
+  from `HF`, remaps the selected band index, and repairs `NaN`/non-finite
+  calibration floats (`0.0f`), zero slopes (`-0.025f`), and invalid numeric
+  fields (`1.00`) while still verifying the raw legacy backup CRC.
+- Improved UDP maintenance reliability and throughput: drains up to 8 queued
+  UDP packets per `loop()` iteration, flushes `Ethernet.loop()` immediately on
+  maintenance replies, and caches the pending maintenance reply while
+  `meter_maintenance_reboot.pending()` is active so idempotent retries from the
+  same caller re-send the reply without re-writing flash.
+
+### Rotator Controller (`Teensy_UDP_Rotator_Controller`)
 - Rotator normal moves now use FAST throughout for starting torque; the
   previous slow start and adaptive slowdown are disabled. Stop, travel-limit,
   and stall checks remain active. Allow for coast and possible overshoot.
+
+### Desktop App (`Desktop_App`)
+- Added **Set Meter ID** (`Change_MeterID`) to **Edit Meter Config** (`Cfg_Mtr`),
+  transmitting `cmd 50` using the active Meter ID before switching local
+  listening state and resetting `meter_protocol_monitor`.
+- Preserved full station profile settings in the startup dialog (instead of
+  overwriting profiles down to 3 fields), applied selected startup profiles
+  immediately, and fixed live profile switching (**Apply Now**) in Station
+  Profiles.
+- Added matching byte-for-byte legacy backup sanitization
+  (`eeprom_restore.sanitize_legacy_meter_image()`) for both legacy migration
+  (`meter_migration.py`) and restoring legacy `meter-v1` backups into v3.1+
+  file-backed meters (`meter_file_backup.py`), surfacing repair counts in the
+  confirmation dialogs.
+- Confirmed snapshot/history `CLOSE` replies, added transient `BUSY` retry on
+  `START`, tightened chunk upload retries (`0.5 s × 5`), added idempotent
+  `COMMIT` retry, and added live phase + elapsed-time status updates to the
+  restore progress dialog.
+- Fixed **Power Display** (`hide_power_info`) in both `pyRFPowerMeter.py` and
+  `meter_panel.py` so dBm readouts hide consistently with Watts/SWR across
+  modes `0`, `1`, and `2`.
 
 ---
 

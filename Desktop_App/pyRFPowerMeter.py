@@ -67,8 +67,8 @@ import tkinter.messagebox
 import tkinter.simpledialog
 import socket
 
-PowerMeterVersionNum = "3.2.3"
-version_string = "RF Wattmeter Remote\nby K7MDL\nV3.2.3 December 7, 2026"
+PowerMeterVersionNum = "3.2.4"
+version_string = "RF Wattmeter Remote\nby K7MDL\nV3.2.4 December 15, 2026"
 # pyRFPowerMeter  January 30, 2021
 # Author: M. Lewis K7MDL
 #

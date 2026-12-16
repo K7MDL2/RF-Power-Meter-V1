@@ -105,6 +105,16 @@ should be reviewed, especially rotator and WSJT-X settings.
 
 Both 3.1 and higher have major rewrites affecting protocols, EEPROM storage, backup/restore, LittleFS usage, performance.  A guide and tools are provided to migrate config and calibration from pre 3.1 installs but there are minor value changes due to exported value rounding in pre-3.1 systems. Cal procedure and relibility is improved and once you are on 3.1+, you can get full backup and restore of data with full accuracy, and it has a rotating config file history 5 deep you can select from if ever needed.
 
+- **v3.2.4 (12/15/2026)**: Added remote **Set Meter ID** (`cmd 50`) in
+  wattmeter firmware and **Edit Meter Config**; added byte-for-byte matching
+  C++/Python legacy EEPROM/backup sanitization (remapping older 11-band layouts
+  onto the 21-band table with `160M`–`10M` populated from `HF` and repairing
+  `NaN`/zero slopes) for both migration and v3.1+ restore; sped up and hardened
+  UDP file restore (8-packet UDP drain per loop, confirmed `CLOSE`, transient
+  `BUSY` and idempotent `COMMIT` retries, `0.5 s` chunk retry, live progress
+  status); preserved full Station Profiles in the startup dialog and fixed live
+  profile switching and dBm hiding under `hide_power_info`; and switched normal
+  rotator moves to FAST throughout for starting torque.
 - **v3.2.3 (12/7/2026)**: Compacted main and floating meter panels from `708px`
   to `624px` with matching `[RX/TX/WAIT]`, `[Web/Cfg]`, and `[Bands...]`
   controls; added a live-updating 21-band (`HF`–`10G`) Select Band subpanel;
