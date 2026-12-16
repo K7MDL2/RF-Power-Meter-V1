@@ -69,6 +69,8 @@ cross-platform Python desktop monitoring and configuration application.
   tracking from WSJT-X UDP broadcasts, calibration & band-decoder editors,
   live rotator configuration editor, portable Debug Log viewer, and per-window
   position persistence.
+- The wattmeter configuration editors display and accept custom band-decoder
+  patterns in hexadecimal (`0x00`–`0xFF`); the `0x` prefix is optional.
 - Supports multiple wattmeters from one unified codebase via **File → Station
   Profiles...** (`--profile <name|path>`) and **File → Open Additional Meter
   Panel...** (each panel has independent Backup & Restore bound to its own

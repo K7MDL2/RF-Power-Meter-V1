@@ -339,7 +339,8 @@ class Calibration190Tests(CalibrationCases, unittest.TestCase):
 
         changed_fields = fields[:]
         changed_fields[2:11] = ["9", "8", "7", "6", "5", "new", "patterns", "4", "3"]
-        for invalid in (changed_fields[:-1], changed_fields[:15] + ["invalid"] + changed_fields[16:]):
+        for invalid in (changed_fields[:-1], changed_fields[:15] + ["invalid"] + changed_fields[16:],
+                        fields[:7] + ["invalid"] + fields[8:], fields[:7] + ["256"] + fields[8:]):
             with self.subTest(message=invalid), mock.patch("builtins.print") as log:
                 reader.get_power_data(",".join(invalid) + "\r\n")
                 self.assertIn("Invalid band decoder response", log.call_args.args[0])
@@ -350,6 +351,7 @@ class Calibration190Tests(CalibrationCases, unittest.TestCase):
     def test_decoder_values_initialize_both_tk_configuration_windows(self):
         root = tk.Tcl()
         tree = ast.parse(self.app_path.read_text(encoding="utf-8"))
+        load_functions(self.app_path, {"format_custom_pattern"}, self.namespace)
         self.namespace.update({
             "StringVar": tk.StringVar, "IntVar": tk.IntVar,
             "Dis_OTRPS_Ch_flag": 1, "Inp_Val": 2, "PortA_Val": 1, "PortB_Val": 0, "PortC_Val": 2,
@@ -385,7 +387,68 @@ class Calibration190Tests(CalibrationCases, unittest.TestCase):
                 self.assertEqual((owner.BDec_In.get(), owner.BDec_A.get(), owner.BDec_B.get(),
                                   owner.BDec_C.get()), (2, 1, 0, 2))
                 self.assertEqual((owner.PTT_IN_pol.get(), owner.PORTC_IS_PTT_var.get()), (1, 2))
-                self.assertEqual(owner.CustomInp.get(), "060")
+                self.assertEqual([owner.CustomInp.get(), owner.CustomA.get(),
+                                  owner.CustomB.get(), owner.CustomC.get()],
+                                 ["0x3C", "0xFF", "0x01", "0x00"])
+
+    def test_hex_decoder_editing_and_decimal_commands_in_both_windows(self):
+        root = tk.Tcl()
+        tree = ast.parse(self.app_path.read_text(encoding="utf-8"))
+        load_functions(self.app_path, {"parse_custom_pattern", "format_custom_pattern",
+                                       "apply_decoder_globals_to_editor"}, self.namespace)
+        self.namespace.update({
+            "Inp_Val": 2, "PortA_Val": 2, "PortB_Val": 2, "PortC_Val": 2,
+            "InputPort_pattern": "060", "PortA_pattern": "255", "PortB_pattern": "1",
+            "PortC_pattern": "0", "Dis_OTRPS_Ch_flag": 0, "PTT_IN_POLARITY_Val": 0,
+            "PTT_OUT_POLARITY_Val": 0, "CW_KEY_OUT_POLARITY_val": 0,
+            "PORTA_IS_PTT_Val": 0, "PORTB_IS_PTT_Val": 0, "PORTC_IS_PTT_Val": 0,
+            "send_meter_cmd_reliable": lambda *args: self.commands.append(args),
+        })
+        for class_name, update in (("Cfg_Mtr", "Update_cfg_Decoder"),
+                                   ("Table_Cfg_Mtr", "Update_table_cfg_Decoder")):
+            cls = next(node for node in tree.body
+                       if isinstance(node, ast.ClassDef) and node.name == class_name)
+            exec(compile(ast.Module(body=[cls], type_ignores=[]), "<decoder editor>", "exec"),
+                 self.namespace)
+            editor_class = self.namespace[class_name]
+            for suffix, entry, field, mode, command in (
+                ("Inp", "B_Dec_In_Entry", "CustomInp", "BDec_In", "69"),
+                ("A", "B_Dec_A_Entry", "CustomA", "BDec_A", "68"),
+                ("B", "B_Dec_B_Entry", "CustomB", "BDec_B", "67"),
+                ("C", "B_Dec_C_Entry", "CustomC", "BDec_C", "66"),
+            ):
+                with self.subTest(window=class_name, port=suffix):
+                    owner = types.SimpleNamespace(**{update: lambda: None})
+                    for name in ("CustomInp", "CustomA", "CustomB", "CustomC"):
+                        setattr(owner, name, tk.StringVar(root))
+                    for name in ("BDec_In", "BDec_A", "BDec_B", "BDec_C", "Dis_OTRPS_Ch",
+                                 "PTT_IN_pol", "PTT_OUT_pol", "CW_KEY_OUT_pol",
+                                 "PORTA_IS_PTT_var", "PORTB_IS_PTT_var", "PORTC_IS_PTT_var"):
+                        setattr(owner, name, tk.IntVar(root))
+                    self.namespace["apply_decoder_globals_to_editor"](owner)
+                    self.assertEqual(owner.CustomInp.get(), "0x3C")
+                    setattr(owner, entry, Widget("ff"))
+                    getattr(editor_class, "get_Custom" + suffix)(owner, None)
+                    self.assertEqual(getattr(owner, field).get(), "0xFF")
+                    getattr(owner, mode).set(2)
+                    self.commands.clear()
+                    getattr(editor_class, "Set_B_Dec_" + ("In" if suffix == "Inp" else suffix)
+                            + "_Mode")(owner)
+                    self.assertIn((command, "255"), self.commands)
+                    getattr(owner, field).set("10")
+                    self.commands.clear()
+                    getattr(editor_class, "Set_B_Dec_" + ("In" if suffix == "Inp" else suffix)
+                            + "_Mode")(owner)
+                    self.assertIn((command, "16"), self.commands)
+                    self.assertEqual(getattr(owner, field).get(), "0x10")
+                    for invalid in ("", "0x", "0x100", "-1", "gg"):
+                        getattr(owner, field).set(invalid)
+                        self.commands.clear()
+                        previous_errors = len(self.errors)
+                        getattr(editor_class, "Set_B_Dec_" + ("In" if suffix == "Inp" else suffix)
+                                + "_Mode")(owner)
+                        self.assertFalse(self.commands)
+                        self.assertEqual(len(self.errors), previous_errors + 1)
 
     def test_real_meter_configuration_calibration_controls(self):
         try:

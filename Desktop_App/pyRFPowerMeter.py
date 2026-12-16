@@ -1236,6 +1236,9 @@ class Power_Data():
                             try:
                                 decoder_values = [int(meter_data_tmp[i]) for i in
                                                   (2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16)]
+                                patterns = [int(meter_data_tmp[i], 10) for i in range(7, 11)]
+                                if any(not 0 <= pattern <= 255 for pattern in patterns):
+                                    raise ValueError("custom pattern outside 0-255")
                             except (IndexError, ValueError) as error:
                                 print("Invalid band decoder response: {}".format(error))
                                 return
@@ -1372,21 +1375,28 @@ def request_decoder_values(timeout=0.6, retries=3):
 def parse_custom_pattern(raw_text, label):
     text = str(raw_text).strip()
     if not text:
-        raise ValueError(f"{label} custom pattern cannot be blank (enter 0-255)")
+        raise ValueError(f"{label} custom pattern cannot be blank (enter 0x00-0xFF)")
+    digits = text[2:] if text.lower().startswith("0x") else text
+    if not digits or any(char not in "0123456789abcdefABCDEF" for char in digits):
+        raise ValueError(f"{label} custom pattern must be hexadecimal (0x00-0xFF)")
     try:
-        value = int(text, 10)
+        value = int(digits, 16)
     except ValueError as error:
-        raise ValueError(f"{label} custom pattern must be a decimal integer (0-255)") from error
+        raise ValueError(f"{label} custom pattern must be hexadecimal (0x00-0xFF)") from error
     if not 0 <= value <= 255:
-        raise ValueError(f"{label} custom pattern must be between 0 and 255")
+        raise ValueError(f"{label} custom pattern must be between 0x00 and 0xFF")
     return str(value)
 
 
+def format_custom_pattern(value):
+    return f"0x{int(value):02X}"
+
+
 def apply_decoder_globals_to_editor(editor):
-    editor.CustomInp.set(str(InputPort_pattern))
-    editor.CustomA.set(str(PortA_pattern))
-    editor.CustomB.set(str(PortB_pattern))
-    editor.CustomC.set(str(PortC_pattern))
+    editor.CustomInp.set(format_custom_pattern(InputPort_pattern))
+    editor.CustomA.set(format_custom_pattern(PortA_pattern))
+    editor.CustomB.set(format_custom_pattern(PortB_pattern))
+    editor.CustomC.set(format_custom_pattern(PortC_pattern))
     editor.BDec_In.set(Inp_Val)
     editor.BDec_A.set(PortA_Val)
     editor.BDec_B.set(PortB_Val)
@@ -2665,7 +2675,7 @@ class Table_Cfg_Mtr(tk.Frame):
         if mode == 2:
             try:
                 pattern = parse_custom_pattern(self.CustomInp.get(), "Input Port")
-                self.CustomInp.set(pattern)
+                self.CustomInp.set(format_custom_pattern(pattern))
             except ValueError as error:
                 tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
                 return
@@ -2683,7 +2693,7 @@ class Table_Cfg_Mtr(tk.Frame):
         if mode == 2:
             try:
                 pattern = parse_custom_pattern(self.CustomA.get(), "Port A")
-                self.CustomA.set(pattern)
+                self.CustomA.set(format_custom_pattern(pattern))
             except ValueError as error:
                 tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
                 return
@@ -2701,7 +2711,7 @@ class Table_Cfg_Mtr(tk.Frame):
         if mode == 2:
             try:
                 pattern = parse_custom_pattern(self.CustomB.get(), "Port B")
-                self.CustomB.set(pattern)
+                self.CustomB.set(format_custom_pattern(pattern))
             except ValueError as error:
                 tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
                 return
@@ -2719,7 +2729,7 @@ class Table_Cfg_Mtr(tk.Frame):
         if mode == 2:
             try:
                 pattern = parse_custom_pattern(self.CustomC.get(), "Port C")
-                self.CustomC.set(pattern)
+                self.CustomC.set(format_custom_pattern(pattern))
             except ValueError as error:
                 tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
                 return
@@ -3027,10 +3037,10 @@ class Table_Cfg_Mtr(tk.Frame):
         self.PORTC_IS_PTT_var = IntVar(table_cfg)
 
         self.Update_table_cfg_Decoder()
-        self.CustomInp.set(str(InputPort_pattern))  # default entry
-        self.CustomA.set(str(PortA_pattern))  # default entry
-        self.CustomB.set(str(PortB_pattern))  # default entry
-        self.CustomC.set(str(PortC_pattern))  # default entry
+        self.CustomInp.set(format_custom_pattern(InputPort_pattern))  # default entry
+        self.CustomA.set(format_custom_pattern(PortA_pattern))  # default entry
+        self.CustomB.set(format_custom_pattern(PortB_pattern))  # default entry
+        self.CustomC.set(format_custom_pattern(PortC_pattern))  # default entry
         self.BDec_In.set(Inp_Val)
         self.BDec_A.set(PortA_Val)
         self.BDec_B.set(PortB_Val)
@@ -3046,7 +3056,7 @@ class Table_Cfg_Mtr(tk.Frame):
         self.B_Decode_Text = tk.Label(table_cfg,text='------------Band Decoder Configuration------------', font=('Helvetica', 12, 'bold'))
         self.B_Decode_Text.place(x=340, y=490, height=60)
 
-        self.B_Decode1_Text = tk.Label(table_cfg,text='Choose the Translation Mode ports will use on this band. If \'Custom\' then enter the pattern in decimal form.  Press Apply when complete.', font=('Helvetica', 10))
+        self.B_Decode1_Text = tk.Label(table_cfg,text="Choose the Translation Mode for this band. For 'Custom', enter a hexadecimal pattern (0x00-0xFF). Press Apply.", font=('Helvetica', 10))
         self.B_Decode1_Text.place(x=80, y=530, height=60)
 
         self.B_Dec_In_Text = tk.Label(table_cfg,text='Input Port Mode ', font=('Helvetica', 10, 'bold'), justify='right')
@@ -3220,7 +3230,7 @@ class Table_Cfg_Mtr(tk.Frame):
 
     def get_CustomInp(self, event):
         try:
-            self.CustomInp.set(parse_custom_pattern(self.B_Dec_In_Entry.get(), "Input Port"))
+            self.CustomInp.set(format_custom_pattern(parse_custom_pattern(self.B_Dec_In_Entry.get(), "Input Port")))
         except ValueError as error:
             tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
             return
@@ -3228,7 +3238,7 @@ class Table_Cfg_Mtr(tk.Frame):
 
     def get_CustomA(self, event):
         try:
-            self.CustomA.set(parse_custom_pattern(self.B_Dec_A_Entry.get(), "Port A"))
+            self.CustomA.set(format_custom_pattern(parse_custom_pattern(self.B_Dec_A_Entry.get(), "Port A")))
         except ValueError as error:
             tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
             return
@@ -3236,7 +3246,7 @@ class Table_Cfg_Mtr(tk.Frame):
 
     def get_CustomB(self, event):
         try:
-            self.CustomB.set(parse_custom_pattern(self.B_Dec_B_Entry.get(), "Port B"))
+            self.CustomB.set(format_custom_pattern(parse_custom_pattern(self.B_Dec_B_Entry.get(), "Port B")))
         except ValueError as error:
             tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
             return
@@ -3244,7 +3254,7 @@ class Table_Cfg_Mtr(tk.Frame):
 
     def get_CustomC(self, event):
         try:
-            self.CustomC.set(parse_custom_pattern(self.B_Dec_C_Entry.get(), "Port C"))
+            self.CustomC.set(format_custom_pattern(parse_custom_pattern(self.B_Dec_C_Entry.get(), "Port C")))
         except ValueError as error:
             tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
             return
@@ -3293,7 +3303,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         if mode == 2:
             try:
                 pattern = parse_custom_pattern(self.CustomInp.get(), "Input Port")
-                self.CustomInp.set(pattern)
+                self.CustomInp.set(format_custom_pattern(pattern))
             except ValueError as error:
                 tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
                 return
@@ -3311,7 +3321,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         if mode == 2:
             try:
                 pattern = parse_custom_pattern(self.CustomA.get(), "Port A")
-                self.CustomA.set(pattern)
+                self.CustomA.set(format_custom_pattern(pattern))
             except ValueError as error:
                 tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
                 return
@@ -3329,7 +3339,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         if mode == 2:
             try:
                 pattern = parse_custom_pattern(self.CustomB.get(), "Port B")
-                self.CustomB.set(pattern)
+                self.CustomB.set(format_custom_pattern(pattern))
             except ValueError as error:
                 tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
                 return
@@ -3347,7 +3357,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         if mode == 2:
             try:
                 pattern = parse_custom_pattern(self.CustomC.get(), "Port C")
-                self.CustomC.set(pattern)
+                self.CustomC.set(format_custom_pattern(pattern))
             except ValueError as error:
                 tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
                 return
@@ -3593,10 +3603,10 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.PORTC_IS_PTT_var = IntVar(cfg)
 
         self.Update_cfg_Decoder()
-        self.CustomInp.set(str(InputPort_pattern))  # default entry
-        self.CustomA.set(str(PortA_pattern))  # default entry
-        self.CustomB.set(str(PortB_pattern))  # default entry
-        self.CustomC.set(str(PortC_pattern))  # default entry
+        self.CustomInp.set(format_custom_pattern(InputPort_pattern))  # default entry
+        self.CustomA.set(format_custom_pattern(PortA_pattern))  # default entry
+        self.CustomB.set(format_custom_pattern(PortB_pattern))  # default entry
+        self.CustomC.set(format_custom_pattern(PortC_pattern))  # default entry
         self.BDec_In.set(Inp_Val)
         self.BDec_A.set(PortA_Val)
         self.BDec_B.set(PortB_Val)
@@ -3612,7 +3622,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.B_Decode_Text = tk.Label(cfg,text='------------Band Decoder Configuration------------', font=('Helvetica', 12, 'bold'))
         self.B_Decode_Text.place(x=340, y=490, height=60)
 
-        self.B_Decode1_Text = tk.Label(cfg,text='Choose the Translation Mode ports will use on this band. If \'Custom\' then enter the pattern in decimal form.  Press Apply when complete.', font=('Helvetica', 10))
+        self.B_Decode1_Text = tk.Label(cfg,text="Choose the Translation Mode for this band. For 'Custom', enter a hexadecimal pattern (0x00-0xFF). Press Apply.", font=('Helvetica', 10))
         self.B_Decode1_Text.place(x=80, y=530, height=60)
 
         self.B_Dec_In_Text = tk.Label(cfg,text='Input Port Mode ', font=('Helvetica', 10, 'bold'), justify='right')
@@ -3779,7 +3789,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
 
     def get_CustomInp(self, event):
         try:
-            self.CustomInp.set(parse_custom_pattern(self.B_Dec_In_Entry.get(), "Input Port"))
+            self.CustomInp.set(format_custom_pattern(parse_custom_pattern(self.B_Dec_In_Entry.get(), "Input Port")))
         except ValueError as error:
             tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
             return
@@ -3787,7 +3797,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
 
     def get_CustomA(self, event):
         try:
-            self.CustomA.set(parse_custom_pattern(self.B_Dec_A_Entry.get(), "Port A"))
+            self.CustomA.set(format_custom_pattern(parse_custom_pattern(self.B_Dec_A_Entry.get(), "Port A")))
         except ValueError as error:
             tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
             return
@@ -3795,7 +3805,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
 
     def get_CustomB(self, event):
         try:
-            self.CustomB.set(parse_custom_pattern(self.B_Dec_B_Entry.get(), "Port B"))
+            self.CustomB.set(format_custom_pattern(parse_custom_pattern(self.B_Dec_B_Entry.get(), "Port B")))
         except ValueError as error:
             tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
             return
@@ -3803,7 +3813,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
 
     def get_CustomC(self, event):
         try:
-            self.CustomC.set(parse_custom_pattern(self.B_Dec_C_Entry.get(), "Port C"))
+            self.CustomC.set(format_custom_pattern(parse_custom_pattern(self.B_Dec_C_Entry.get(), "Port C")))
         except ValueError as error:
             tkinter.messagebox.showerror("Invalid Band Decoder Pattern", str(error))
             return
