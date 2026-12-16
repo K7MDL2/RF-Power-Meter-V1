@@ -1724,7 +1724,7 @@ void hv_adj_pop_Callback(void *ptr)
     uint32_t number;    
  
     hv_adj.getValue(&number);
-    // Change meter ID with this info
+    // Change HV with this info
     set_hv_max = number;
     set_hv_max /= 10.0;
     hv_adj.setValue((uint16_t) (set_hv_max*10));
@@ -1735,7 +1735,7 @@ void v14_adj_pop_Callback(void *ptr)
     uint32_t number;
     //ptr += 1; // get rid of compiler error about unused ptr    
     v14_adj.getValue(&number);
-    // Change meter ID with this info
+    // Change 14V with this info
     set_v14_max = number;
     set_v14_max /= 10.0;
     v14_adj.setValue((uint16_t) (set_v14_max*10));
@@ -1746,7 +1746,7 @@ void curr_adj_pop_Callback(void *ptr)
     uint32_t number;    
     //ptr += 1; // get rid of compiler error about unused ptr    
     curr_adj.getValue(&number);
-    // Change meter ID with this info
+    // Change current with this info
     set_curr_max = number;
     set_curr_max /= 10;
     curr_adj.setValue((uint16_t) (set_curr_max*10));
@@ -1758,7 +1758,7 @@ void temp_adj_pop_Callback(void *ptr)
     
     //ptr += 1; // get rid of compiler error about unused ptr    
     temp_adj.getValue(&number);
-    // Change meter ID with this info
+    // Change Temp with this info
     set_temp_max = (uint8_t)number;
     temp_adj.setValue((uint8_t) (set_temp_max));
 }  

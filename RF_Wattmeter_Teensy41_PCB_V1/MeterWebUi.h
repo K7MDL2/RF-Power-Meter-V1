@@ -110,7 +110,7 @@ body.compact .aux,body.compact .dec{display:none}
   <div class="card"><div class="lbl">HV SUPPLY</div><div class="big"><span id="hv">0.0</span><span class="u">V</span></div></div>
   <div class="card"><div class="lbl">14V RAIL</div><div class="big"><span id="v14">0.0</span><span class="u">V</span></div></div>
   <div class="card"><div class="lbl">CURRENT</div><div class="big"><span id="cur">0.0</span><span class="u">A</span></div></div>
-  <div class="card"><div class="lbl">TEMP</div><div class="big"><span id="tmp">0.0</span><span class="u">&deg;C</span></div></div>
+  <div class="card"><div class="lbl">TEMP</div><div class="big"><span id="tmp">0.0</span><span class="u">&deg;F</span></div></div>
 </div>
 
 <div class="dec">
