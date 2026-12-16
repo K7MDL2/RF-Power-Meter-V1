@@ -995,6 +995,113 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class StartupConfigTests(unittest.TestCase):
+    load_method = MessageDispatchTests.load_method
+
+    def test_apply_station_profile_restarts_connection_with_selected_identity(self):
+        manager = mock.Mock()
+        monitor = mock.Mock()
+        old_udp = mock.Mock()
+        old_udp.is_alive.return_value = True
+        old_serial = mock.Mock()
+        old_serial.is_alive.return_value = False
+        old_rotor = mock.Mock()
+        old_rotor.is_alive.return_value = False
+        app = types.SimpleNamespace(
+            udp_meter=old_udp, serial_rx=old_serial, udp_rotor=old_rotor,
+            master=mock.Mock(), comm=mock.Mock())
+        namespace = {"station_profiles": types.SimpleNamespace(open_profile_manager=manager),
+                     "APP_DIR": "app", "ACTIVE_PROFILE_PATH": None,
+                     "current_station_profile": lambda: {},
+                     "meter_protocol_monitor": monitor, "myRig_meter_ID": "100",
+                     "myTitle": "Cabinet", "myRig": "Cabinet",
+                     "apply_station_profile": mock.Mock(), "discard_meter_command": mock.Mock(),
+                     "meter_data": ["101", "170"], "meter_data_fl": [101, 170]}
+        self.load_method("App", "open_station_profiles", namespace)(app)
+        apply_live = manager.call_args.kwargs["on_apply"]
+        apply_live({"port": "UDP"}, "cabinet.json")
+        old_udp.stop.assert_called_once()
+        old_udp.join.assert_called_once()
+        monitor.reset.assert_called_once_with("100")
+        self.assertIsNone(namespace["comms"])
+        self.assertEqual(namespace["meter_data"], ["", ""])
+        self.assertEqual(namespace["meter_data_fl"], [0, 0])
+        namespace["discard_meter_command"].assert_called_once()
+        app.comm.assert_called_once()
+
+    def test_apply_station_profile_opens_selected_serial_port(self):
+        manager = mock.Mock()
+        port = mock.Mock()
+        app = types.SimpleNamespace(
+            udp_meter=None, serial_rx=None, udp_rotor=None,
+            master=mock.Mock(), comm=mock.Mock())
+        namespace = {"station_profiles": types.SimpleNamespace(open_profile_manager=manager),
+                     "APP_DIR": "app", "ACTIVE_PROFILE_PATH": None,
+                     "current_station_profile": lambda: {},
+                     "meter_protocol_monitor": mock.Mock(), "myRig_meter_ID": "100",
+                     "myTitle": "Cabinet", "myRig": "Cabinet",
+                     "apply_station_profile": mock.Mock(), "discard_meter_command": mock.Mock(),
+                     "meter_data": [], "meter_data_fl": [],
+                     "serial": types.SimpleNamespace(Serial=mock.Mock(return_value=port),
+                                                     SerialException=OSError)}
+        self.load_method("App", "open_station_profiles", namespace)(app)
+        manager.call_args.kwargs["on_apply"]({"port": "COM61"}, "cabinet.json")
+        namespace["serial"].Serial.assert_called_once_with(port="COM61", baudrate=115200, timeout=1)
+        port.close.assert_called_once()
+        self.assertFalse(namespace["comms"])
+        self.assertIs(namespace["ser"], port)
+        app.comm.assert_called_once()
+
+    def test_change_meter_id_sends_command_before_switching_local_id(self):
+        sent = []
+        monitor = mock.Mock()
+        master = mock.Mock()
+        showinfo = mock.Mock()
+        showerror = mock.Mock()
+        namespace = {
+            "tk": tk,
+            "tkinter": types.SimpleNamespace(
+                simpledialog=types.SimpleNamespace(askinteger=mock.Mock(return_value=100)),
+                messagebox=types.SimpleNamespace(showinfo=showinfo, showerror=showerror),
+            ),
+            "meter_data": ["101", "170"],
+            "meter_data_fl": [101, 170],
+            "myRig_meter_ID": "101",
+            "myRig": "Cabinet",
+            "port_name": "UDP",
+            "myTitle": "",
+            "meter_protocol_monitor": monitor,
+            "wait_meter_command_idle": mock.Mock(return_value=True),
+        }
+
+        def fake_send(code, data, timeout=1.0):
+            # Must still target the old meter ID when sending cmd 50
+            sent.append((namespace["myRig_meter_ID"], code, data))
+            return True
+
+        namespace["send_meter_cmd_reliable"] = fake_send
+        editor = types.SimpleNamespace(cfg_win=None, master=master)
+        self.load_method("Cfg_Mtr", "Change_MeterID", namespace)(editor)
+
+        self.assertEqual(sent, [("101", "50", "100")])
+        self.assertEqual(namespace["myRig_meter_ID"], "100")
+        monitor.reset.assert_called_once_with("100")
+        self.assertEqual(namespace["meter_data"], ["", ""])
+        master.title.assert_called_once()
+        showinfo.assert_called_once()
+        showerror.assert_not_called()
+
+        # Failed send must not switch local meter ID
+        namespace["send_meter_cmd_reliable"] = lambda *a, **kw: False
+        namespace["tkinter"].simpledialog.askinteger.return_value = 105
+        self.load_method("Cfg_Mtr", "Change_MeterID", namespace)(editor)
+        self.assertEqual(namespace["myRig_meter_ID"], "100")
+        showerror.assert_called_once()
+
+        # Cancelled prompt must be a no-op
+        namespace["tkinter"].simpledialog.askinteger.return_value = None
+        self.load_method("Cfg_Mtr", "Change_MeterID", namespace)(editor)
+        self.assertEqual(namespace["myRig_meter_ID"], "100")
+
     def test_config_directory_uses_executable_when_frozen(self):
         for path in (CalibrationCabinetTests.app_path, Calibration190Tests.app_path):
             tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -1035,6 +1142,20 @@ class StartupConfigTests(unittest.TestCase):
                 self.assertEqual(ns["read_last_config_path"](), config_file)
                 self.assertEqual(ns["read_startup_config"](config_file),
                                  {"port": "UDP", "meter_id": "101", "meter_ip": "192.168.2.190"})
+
+                with open(config_file, "w", encoding="utf-8") as stream:
+                    json.dump({"profile_name": "Cabinet", "wsjtx_port": 2238,
+                               "rotor_enable": False}, stream)
+                self.assertTrue(ns["write_startup_config"](config_file, "COM61", "100", "192.168.2.188"))
+                self.assertEqual(ns["read_startup_config"](config_file),
+                                 {"profile_name": "Cabinet", "wsjtx_port": 2238,
+                                  "rotor_enable": False, "port": "COM61", "meter_id": "100",
+                                  "meter_ip": "192.168.2.188"})
+                with open(config_file, "w", encoding="utf-8") as stream:
+                    stream.write("{broken")
+                self.assertFalse(ns["write_startup_config"](config_file, "UDP", "100", "192.168.2.188"))
+                with open(config_file, encoding="utf-8") as stream:
+                    self.assertEqual(stream.read(), "{broken")
 
                 # unreadable/missing configs load as empty; stale state falls back
                 self.assertEqual(ns["read_startup_config"](os.path.join(folder, "missing.json")), {})

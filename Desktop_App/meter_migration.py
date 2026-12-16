@@ -32,8 +32,16 @@ def parse_response(packet, nonce, hardware_id):
 
 def _read_validated_legacy(path):
     snapshot = meter_backup.read_backup(path)["snapshot"]
-    eeprom_restore.validate_candidate_image("meter", bytes.fromhex(snapshot["eeprom_hex"]))
+    raw = bytes.fromhex(snapshot["eeprom_hex"])
+    sanitized, _repairs = eeprom_restore.sanitize_legacy_meter_image(raw)
+    eeprom_restore.validate_candidate_image("meter", sanitized)
     return snapshot
+
+
+def expected_migrated_image_hex(eeprom_hex):
+    sanitized, _repairs = eeprom_restore.sanitize_legacy_meter_image(bytes.fromhex(eeprom_hex))
+    eeprom_restore.validate_candidate_image("meter", sanitized)
+    return sanitized.hex()
 
 
 def migrate(host, port, original_path, current_path, *, confirmed, original_snapshot=None,
@@ -51,12 +59,15 @@ def migrate(host, port, original_path, current_path, *, confirmed, original_snap
     if (live["hardware_id"], live["eeprom_hex"]) != (saved["hardware_id"], saved["eeprom_hex"]):
         raise ValueError("Live legacy settings no longer match the verified backup")
 
-    image_crc = f"{zlib.crc32(bytes.fromhex(saved['eeprom_hex'])):08x}"
+    raw_bytes = bytes.fromhex(saved["eeprom_hex"])
+    expected_hex = expected_migrated_image_hex(saved["eeprom_hex"])
+    expected_saved = dict(saved, eeprom_hex=expected_hex)
+    image_crc = f"{zlib.crc32(raw_bytes):08x}"
     nonce = secrets.token_hex(8)
     request = f"{PROTOCOL},{nonce},{saved['hardware_id']},{image_crc}\n".encode("ascii")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.connect((host, port))
-        sock.settimeout(3)
+        sock.settimeout(10)
         try:
             if sock.send(request) != len(request):
                 raise OSError("Short migration request write")
@@ -65,14 +76,15 @@ def migrate(host, port, original_path, current_path, *, confirmed, original_snap
         try:
             result = parse_response(sock.recv(512), nonce, saved["hardware_id"])
         except TimeoutError as error:
-            raise _uncertain_migration(host, port, saved, f"migration reply not received: {error}") from error
+            raise _uncertain_migration(host, port, expected_saved,
+                                       f"migration reply not received: {error}") from error
         except (OSError, ValueError) as error:
             raise MigrationOutcomeUnknown(f"Migration outcome unknown: {error}") from error
         if result == "IMPORTED_ACK":
             try:
                 meter_file_backup.send_maintenance_ack(sock, nonce)
             except (OSError, ValueError) as error:
-                raise _uncertain_migration(host, port, saved,
+                raise _uncertain_migration(host, port, expected_saved,
                                            f"reply acknowledgement was not confirmed: {error}") from error
     if result in ("UNKNOWN", "UNAVAILABLE"):
         raise MigrationOutcomeUnknown(f"Migration outcome unknown: meter reports {result}")
@@ -80,6 +92,6 @@ def migrate(host, port, original_path, current_path, *, confirmed, original_snap
         raise ValueError(f"Migration rejected: {result}")
     try:
         return meter_file_backup.verify_active_configuration(
-            host, port, saved["hardware_id"], saved["eeprom_hex"])
+            host, port, saved["hardware_id"], expected_hex)
     except (OSError, ValueError) as error:
         raise MigrationOutcomeUnknown(f"Could not verify active configuration: {error}") from error

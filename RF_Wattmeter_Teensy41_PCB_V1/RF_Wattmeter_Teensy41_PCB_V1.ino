@@ -379,6 +379,7 @@ static MeterSnapshot::Session<MeterEEPROMCapture, IPAddress>
 static RFPM_MaintenanceReboot meter_maintenance_reboot;
 static IPAddress meter_maintenance_peer;
 static uint16_t meter_maintenance_port = 0;
+static char meter_maintenance_reply[160] = {};
 
 void enet_service_maintenance_reboot()
 {
@@ -386,10 +387,16 @@ void enet_service_maintenance_reboot()
 }
 
 void enet_schedule_maintenance_reboot(IPAddress peer, uint16_t port,
-                                      const char *request, size_t length)
+                                      const char *request, size_t length,
+                                      const char *reply = nullptr)
 {
     meter_maintenance_peer = peer;
     meter_maintenance_port = port;
+    if (reply && reply[0] != '\0') {
+        snprintf(meter_maintenance_reply, sizeof meter_maintenance_reply, "%s", reply);
+    } else {
+        meter_maintenance_reply[0] = '\0';
+    }
     if (!meter_maintenance_reboot.begin(request, length, millis())) {
         DBG_Serial.println(">ERROR - Invalid maintenance reboot nonce");
         meter_reboot();
@@ -406,6 +413,7 @@ static bool enet_recovery_static_tried = false;
 static MeterSnapshot::Session<MeterEEPROMCapture, IPAddress> meter_snapshot(meter_eeprom_capture);
 #endif
 static uint8_t meter_snapshot_mac[6];
+static bool enet_packet_seen = false;
 #endif
 /*
  *
@@ -1049,11 +1057,16 @@ void loop()
 #endif
                   }
                 }
-        enet_read();
+        for (uint8_t udp_pass = 0; udp_pass < 8; ++udp_pass) {
+            enet_read();
+            if (rx_count != 0)
+                get_remote_cmd();       // scan buffer for command strings
+            if (!enet_packet_seen || !enet_ready)
+                break;
+            Ethernet.loop();
+        }
         meter_web_poll();
         otrsp_net_poll();
-        if (rx_count!=0)
-          get_remote_cmd();       // scan buffer for command strings
 #ifdef RFPM_METER_FILE_CONFIG
         if (!meter_output_allowed() &&
             (meter_recovery_status == RFPM_RecoveryStatus::State::Blank ||
@@ -3337,6 +3350,19 @@ void get_remote_cmd()
                                 toggle_enet_data_out(cmd2);   // turn on or off the UDP power and voltage data stream                        #endif
                           #endif
                         } 
+                        if (cmd1 == 50)  // Set Meter ID (100-119)
+                        {
+                            const int new_id = (int)cmd2;
+                            if (cmd2_valid && cmd2 == (float)new_id && new_id >= 100 && new_id < 120) {
+                                if (meter_update_setting(METERID_OFFSET, (uint8_t)new_id)) {
+                                    METERID = (uint8_t)new_id;
+                                    DBG_Serial.print(">Meter ID updated to ");
+                                    DBG_Serial.println(METERID);
+                                }
+                            } else {
+                                DBG_Serial.println(">Invalid Meter ID (must be 100-119)");
+                            }
+                        }
                     } // end of msg_type 120                                      
                 } // end of msg_type length check
             } // end of meter ID OK    
@@ -4700,6 +4726,7 @@ uint8_t enet_read(void)
 {
   //  experiment with this -->   udp.listen( true );           // and wait for incoming message
 
+     enet_packet_seen = false;
      if (!enet_ready)   // skip if no enet connection
          return 0;
      
@@ -4711,6 +4738,7 @@ uint8_t enet_read(void)
      rx_buffer[0] = _NULL;
      if (count > 0)
      {
+          enet_packet_seen = true;
           if (count >= Serial_USB_BUFFER_SIZE)
           {
               DBG_Serial.println("ENET packet too large for command buffer");
@@ -4753,7 +4781,20 @@ uint8_t enet_read(void)
           }
 #endif
 #if defined(RFPM_METER_FILE_CONFIG) && (defined(RFPM_METER_UDP_MIGRATION) || defined(RFPM_METER_UDP_RESTORE))
-          if (meter_maintenance_reboot.pending()) return 0;
+          if (meter_maintenance_reboot.pending()) {
+              // If the same caller retries the maintenance request while waiting for ACK,
+              // re-send the cached reply without re-running flash writes.
+              if (sender_ip == meter_maintenance_peer && sender_port == meter_maintenance_port &&
+                  meter_maintenance_reply[0] != '\0') {
+                  const size_t rlen = strlen(meter_maintenance_reply);
+                  if (Udp.beginPacket(sender_ip, sender_port)) {
+                      Udp.write((const uint8_t *)meter_maintenance_reply, rlen);
+                      Udp.endPacket();
+                      Ethernet.loop();
+                  }
+              }
+              return 0;
+          }
 #endif
 #ifdef RFPM_METER_FILE_CONFIG
           if (count > 1 && rx_buffer[count - 1] == '\n' &&
@@ -4795,10 +4836,12 @@ uint8_t enet_read(void)
               if (length && Udp.beginPacket(sender_ip, sender_port)) {
                   const size_t written = Udp.write((const uint8_t *)config_recovery_response, length);
                   sent = Udp.endPacket() && written == length;
+                  Ethernet.loop();
               }
               if (!sent) DBG_Serial.println("ENET config recovery response failed");
               if (recovery_reboot)
-                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count);
+                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count,
+                                                   config_recovery_response);
               return 0;
           }
           char history_response[256];
@@ -4862,10 +4905,12 @@ uint8_t enet_read(void)
               if (length && Udp.beginPacket(sender_ip, sender_port)) {
                   const size_t written = Udp.write((const uint8_t *)restore_response, length);
                   sent = Udp.endPacket() && written == length;
+                  Ethernet.loop();
               }
               if (!sent) DBG_Serial.println("ENET file restore response failed");
               if (restore_reboot)
-                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count);
+                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count,
+                                                   restore_response);
               return 0;
           }
 #endif
@@ -4885,6 +4930,9 @@ uint8_t enet_read(void)
                           [expected_crc](const uint8_t *image, size_t length) {
                               return length == METER_EEPROM_IMAGE_SIZE &&
                                      RFPM_CRC32::compute(image, length) == expected_crc;
+                          },
+                          [](uint8_t *image, size_t length) {
+                              RFPM_RestoreValidation::sanitize_legacy_meter_v1(image, length);
                           });
                       using Result = RFPM_ConfigMigration::Result;
                       switch (result) {
@@ -4907,10 +4955,12 @@ uint8_t enet_read(void)
               if (length && Udp.beginPacket(sender_ip, sender_port)) {
                   const size_t written = Udp.write((const uint8_t *)migration_response, length);
                   sent = Udp.endPacket() && written == length;
+                  Ethernet.loop();
               }
               if (!sent) DBG_Serial.println("ENET migration response failed");
               if (migration_reboot)
-                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count);
+                  enet_schedule_maintenance_reboot(sender_ip, sender_port, (char *)rx_buffer, count,
+                                                   migration_response);
               return 0;
           }
 #endif

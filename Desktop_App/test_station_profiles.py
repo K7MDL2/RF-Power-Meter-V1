@@ -38,6 +38,22 @@ class StationProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "UDP port"):
             station_profiles.normalize_profile({"wsjtx_port": 70000})
 
+    def test_startup_profile_uses_selected_values_and_preserves_settings(self):
+        original = dict(station_profiles.SAMPLE_PROFILES["cabinet_188.json"])
+        profile = station_profiles.startup_profile(
+            original, station_profiles.DEFAULT_PROFILE, "COM61", "100", "192.168.2.188")
+        self.assertEqual(profile["profile_name"], "Cabinet")
+        self.assertEqual(profile["port"], "COM61")
+        self.assertEqual(profile["wsjtx_port"], 2238)
+        self.assertFalse(profile["rotor_enable"])
+
+    def test_partial_startup_profile_does_not_inherit_another_rig_name(self):
+        profile = station_profiles.startup_profile(
+            {"meter_ip": "192.168.2.188"}, station_profiles.DEFAULT_PROFILE,
+            "UDP", "100", "192.168.2.188")
+        self.assertEqual(profile["profile_name"], "Mtr 100")
+        self.assertEqual(profile["meter_ip"], "192.168.2.188")
+
     def test_cli_parsing_supports_profile_and_legacy_positional_args(self):
         with tempfile.TemporaryDirectory() as folder:
             station_profiles.ensure_sample_profiles(folder)

@@ -79,6 +79,12 @@ cross-platform Python desktop monitoring and configuration application.
 | `cabinet_188.json`    | Cabinet     | 100      | 192.168.2.188     | 7941      | 2238   | Off     |
 | `k3_2m_190.json`      | K3 w/2M Amp | 101      | 192.168.2.190     | 7941      | 2239   | On      |
 
+The startup dialog preserves all settings in a selected station profile and
+applies them to that session. An older startup file without a profile name is
+shown as `Mtr` plus its ID; use Station Profiles to set the desired name and
+other settings. Missing settings use the application's current defaults and
+should be reviewed, especially rotator and WSJT-X settings.
+
 ### v3.1 Configuration Backup & Versioned LittleFS Storage
 - Read-only checksum-verified UDP configuration backups and byte-level
   inspection/comparison for both wattmeter and rotator.

@@ -3,10 +3,12 @@
 import queue
 import re
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog
 
 import eeprom_backup_gui
+import eeprom_restore
 import meter_backup
 import meter_config_recovery
 import meter_file_backup
@@ -110,9 +112,15 @@ def migrate_meter_file(parent, host, port):
             messagebox.showerror(title, f"Preflight failed: {error}", parent=parent)
             return
         original, current = result
+        _, repairs = eeprom_restore.sanitize_legacy_meter_image(bytes.fromhex(current["eeprom_hex"]))
+        repair_note = (
+            f"\n\nNote: {len(repairs)} legacy NaN/zero-slope/uninitialized field(s) "
+            "will be replaced with safe defaults during migration."
+            if repairs else ""
+        )
         if not messagebox.askyesno(
             title, f"Backups match for meter {current['hardware_id']}.\n"
-            f"Verified backup: {current_path}\n\n"
+            f"Verified backup: {current_path}{repair_note}\n\n"
             "Migrate these settings to LittleFS file 0 and reboot the meter?\n\n"
             "Isolate RF keying and relay loads first. UDP maintenance is "
             "unauthenticated: use only on an isolated trusted network.",
@@ -241,9 +249,18 @@ def restore_meter_file(parent, host, port, *, history_version=None):
             messagebox.showerror(title, f"Prepare failed: {error}", parent=parent)
             return
         candidate, before = result
+        repairs = []
+        if history_version is None:
+            _, repairs = meter_file_backup.read_validated_candidate(
+                candidate_path, return_repairs=True)
+        repair_note = (
+            f"\n\nNote: {len(repairs)} legacy NaN/zero-slope/uninitialized field(s) "
+            "in this backup will be replaced with safe defaults during restore."
+            if repairs else ""
+        )
         if not messagebox.askyesno(
             title, f"Verified before-backup saved: {before_path}\n"
-            f"Target meter: {before['hardware_id']}\n\n"
+            f"Target meter: {before['hardware_id']}{repair_note}\n\n"
             "Write the selected configuration to file 0 (rotating history) and reboot the meter?\n\n"
             "Isolate RF keying and relay loads first. Unauthenticated UDP maintenance: use only "
             "on an isolated trusted network.",
@@ -261,17 +278,21 @@ def _run_meter_restore(parent, host, port, candidate_path, before_path,
     title = "Meter file rollback" if history_version is not None else "Meter file restore"
     progress = tk.Toplevel(parent)
     progress.title(title)
-    tk.Label(progress, text="Restoring and verifying meter configuration...").pack(padx=24, pady=20)
+    status_var = tk.StringVar(value="Restoring and verifying meter configuration...")
+    tk.Label(progress, textvariable=status_var, width=48, anchor="w").pack(padx=24, pady=20)
     window_position.track_auxiliary_window(
         progress, "pyRFPowerMeter_meter_restore_window.json", allow_close=False)
     results = queue.Queue()
+    status_holder = ["Restoring and verifying meter configuration..."]
+    started_at = time.monotonic()
 
     def worker():
         try:
             results.put((meter_file_restore.restore(
                 host, port, candidate_path, before_path, confirmed=True,
                 candidate_snapshot=candidate, before_snapshot=before,
-                history_version=history_version), None))
+                history_version=history_version,
+                on_status=lambda msg: status_holder.__setitem__(0, msg)), None))
         except (OSError, ValueError) as error:
             results.put((None, error))
 
@@ -279,6 +300,8 @@ def _run_meter_restore(parent, host, port, candidate_path, before_path,
 
     def poll():
         if thread.is_alive():
+            elapsed = int(time.monotonic() - started_at)
+            status_var.set(f"{status_holder[0]} ({elapsed}s)")
             progress.after(100, poll)
             return
         try:

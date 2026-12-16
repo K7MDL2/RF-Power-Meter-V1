@@ -64,6 +64,7 @@ import meter_panel
 import meter_session
 import station_profiles
 import tkinter.messagebox
+import tkinter.simpledialog
 import socket
 
 PowerMeterVersionNum = "3.2.3"
@@ -420,10 +421,18 @@ def read_startup_config(path):
 
 def write_startup_config(path, port, meter_id, meter_ip):
     try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if not isinstance(cfg, dict):
+                raise ValueError("config must be a JSON object")
+        else:
+            cfg = {}
+        cfg.update(port=port, meter_id=meter_id, meter_ip=meter_ip)
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"port": port, "meter_id": meter_id, "meter_ip": meter_ip}, f, indent=2)
+            json.dump(cfg, f, indent=2)
         return True
-    except OSError as e:
+    except (OSError, ValueError) as e:
         print("Could not write config file {}: {}".format(path, e))
         return False
 
@@ -1935,8 +1944,14 @@ class App(tk.Frame):
             else:    # Place "NA" in the power fields because sensors are not used or not connected (Band decoder role only).
                 self.F_Watts_a.configure(text='   NA  ', width=7)
                 
-            self.F_dBm_f.configure(text='(%6sdBm)' % meter_data[3], anchor="e")
-            self.R_dBm_f.configure(text='(%6sdBm)' % meter_data[4], anchor="e")
+            if HIDE_POWER_INFO >= 2:
+                self.F_dBm_f.configure(text='(     dBm)', anchor="e")
+            else:
+                self.F_dBm_f.configure(text='(%6sdBm)' % meter_data[3], anchor="e")
+            if HIDE_POWER_INFO != 0:
+                self.R_dBm_f.configure(text='(     dBm)', anchor="e")
+            else:
+                self.R_dBm_f.configure(text='(%6sdBm)' % meter_data[4], anchor="e")
             self.hv_a.configure(text='%4s' % meter_data2[2], anchor="e")
             self.v14_a.configure(text='%4s' % meter_data2[3], anchor="e")
             self.curr_a.configure(text='%4s' % meter_data2[4], anchor="e") 
@@ -2324,28 +2339,41 @@ class App(tk.Frame):
             was_rotor = self.udp_rotor is not None and self.udp_rotor.is_alive()
             if was_udp_meter:
                 self.udp_meter.stop()
+                self.udp_meter.join()
+                self.udp_meter = None
             if was_serial:
                 self.serial_rx.stop()
+                self.serial_rx.join()
+                self.serial_rx = None
             if was_rotor:
                 self.udp_rotor.stop()
                 self.udp_rotor.join(timeout=0.5)
                 self.udp_rotor = None
 
+            discard_meter_command()
+            for i in range(len(meter_data)):
+                meter_data[i] = ""
+                meter_data_fl[i] = 0
             apply_station_profile(prof, path)
             port_name = prof["port"]
-            meter_protocol_monitor.reset()
+            meter_protocol_monitor.reset(myRig_meter_ID)
             self.master.title(myTitle)
             if hasattr(self, "RIG_label"):
                 self.RIG_label.config(text=myRig)
             if port_name == "UDP":
                 comms = None
                 ser = None
-                self.start_UDP_meter()
+                self.comm()
             elif port_name:
-                comms = True
-                self.start_serial_rx()
-            if ROTOR_ENABLE == 1:
-                self.start_UDP_rotor()
+                comms = False
+                try:
+                    ser = serial.Serial(port=port_name, baudrate=115200, timeout=1)
+                    ser.close()
+                except serial.SerialException as error:
+                    ser = None
+                    tkinter.messagebox.showerror("Serial communication", str(error), parent=self.master)
+                    return
+                self.comm()
 
         station_profiles.open_profile_manager(
             self.master, APP_DIR, ACTIVE_PROFILE_PATH, current_station_profile(),
@@ -3384,6 +3412,56 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
     def Show_MeterID(self):
         print("Meter ID received is ", meter_data[0])
 
+    def Change_MeterID(self):
+        global myRig_meter_ID, myTitle
+        live_id = meter_data[0] if len(meter_data) > 0 and str(meter_data[0]).isdigit() else ""
+        current_id = live_id or str(myRig_meter_ID)
+        try:
+            initial = int(current_id)
+        except ValueError:
+            initial = 101
+        if not 100 <= initial < 120:
+            initial = 101
+        new_id = tkinter.simpledialog.askinteger(
+            "Set Meter ID",
+            f"Current Meter ID: {current_id}\n\n"
+            "Enter new Meter ID (100-119).\n"
+            "In file-backed mode the meter will save and reboot.",
+            initialvalue=initial,
+            minvalue=100,
+            maxvalue=119,
+            parent=getattr(self, "cfg_win", None),
+        )
+        if new_id is None:
+            return
+        new_id_str = str(new_id)
+        print("Setting Meter ID on meter to", new_id_str)
+        if not send_meter_cmd_reliable("50", new_id_str, timeout=1.0) or not wait_meter_command_idle(0.1):
+            tkinter.messagebox.showerror(
+                "Set Meter ID",
+                "Could not send the Meter ID command. Verify the meter connection and try again.",
+                parent=getattr(self, "cfg_win", None),
+            )
+            return
+        myRig_meter_ID = new_id_str
+        meter_protocol_monitor.reset(myRig_meter_ID)
+        for i in range(len(meter_data)):
+            meter_data[i] = ""
+            meter_data_fl[i] = 0
+        myTitle = f"RF Power Meter & Band Decoder - {myRig} - {port_name or 'UDP'} - Meter ID={myRig_meter_ID}"
+        if getattr(self, "master", None) is not None:
+            try:
+                self.master.title(myTitle)
+            except tk.TclError:
+                pass
+        tkinter.messagebox.showinfo(
+            "Set Meter ID",
+            f"Sent command to change Meter ID to {myRig_meter_ID}.\n\n"
+            "The desktop app is now listening for Meter ID "
+            f"{myRig_meter_ID}. Update and save your Station Profile if you want to keep this ID.",
+            parent=getattr(self, "cfg_win", None),
+        )
+
     # this page will collect Auto Cal hi and lo power levels issueing commands for each
     # the power levels can be slider, or best is to type it in and remember the last value
     #   in a cfg file entry for future use
@@ -3428,7 +3506,7 @@ class Cfg_Mtr(PowerCalibration, tk.Frame):
         self.Toggle_Ser_Data_btn.place(x=330, y=50, height=60, width=100) 
         self.Cal_Dump_btn = tk.Button(cfg, text='Dump Cal\nTable', command = self.Cal_Dump, font=('Helvetica', 12, 'bold'))
         self.Cal_Dump_btn.place(x=450, y=50, height=60, width=100) 
-        self.Show_MeterID_btn = tk.Button(cfg, text='Show \nMeter ID', command = self.Show_MeterID,font=('Helvetica', 12, 'bold'))
+        self.Show_MeterID_btn = tk.Button(cfg, text='Set\nMeter ID', command = self.Change_MeterID,font=('Helvetica', 12, 'bold'))
         self.Show_MeterID_btn.place(x=570, y=50, height=60, width=100)
         self.Reset_btn = tk.Button(cfg, text='Factory\nReset', command = self.Factory_Reset,font=('Helvetica', 12, 'bold'))
         self.Reset_btn.place(x=690, y=50, height=60, width=100)
@@ -3999,11 +4077,19 @@ if __name__ == '__main__':
                     "Meter IP must be a dotted IPv4 address such as {}" .format(IPADDR_OF_METER),
                     parent=dialog)
                 return
-            if ip_text:
-                IPADDR_OF_METER = ip_text
-                print("Meter IP address set to", ip_text)
-            if write_startup_config(config_path[0], com_port_var.get(), myRig_meter_ID, ip_text):
-                write_last_config_path(config_path[0])
+            cfg = read_startup_config(config_path[0])
+            try:
+                profile = station_profiles.startup_profile(
+                    cfg, current_station_profile(), com_port_var.get(), myRig_meter_ID, ip_text)
+            except ValueError as error:
+                tkinter.messagebox.showerror("Invalid profile", str(error), parent=dialog)
+                return
+            if not write_startup_config(config_path[0], com_port_var.get(), myRig_meter_ID, ip_text):
+                tkinter.messagebox.showerror("Startup configuration",
+                    "Could not save the selected configuration; see the debug log.", parent=dialog)
+                return
+            write_last_config_path(config_path[0])
+            apply_station_profile(profile, config_path[0])
             close_dialog()
 
         def close_dialog():
@@ -4177,7 +4263,7 @@ if __name__ == '__main__':
     if cli_args["hide_titlebar"]:
         hide_titlebar = TRUE
 
-    if not cli_args["profile_path"]:
+    if not ACTIVE_PROFILE_PATH:
         for _pp in station_profiles.list_profiles(APP_DIR):
             try:
                 _p = station_profiles.load_profile(_pp)

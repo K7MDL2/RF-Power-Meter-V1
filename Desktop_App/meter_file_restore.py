@@ -50,7 +50,7 @@ def prepare_history(host, port, version, candidate_path, before_path):
 
 
 def _exchange(sock, message, nonce, hardware_id, allowed):
-    for _ in range(3):
+    for _ in range(5):
         if sock.send(message) != len(message):
             raise OSError("Short restore request write")
         try:
@@ -63,15 +63,21 @@ def _exchange(sock, message, nonce, hardware_id, allowed):
 
 
 def restore(host, port, candidate_path, before_path, *, confirmed, candidate_snapshot=None,
-            before_snapshot=None, history_version=None):
+            before_snapshot=None, history_version=None, on_status=None):
+    def _report(msg):
+        if callable(on_status):
+            on_status(msg)
+
     if confirmed is not True:
         raise ValueError("Explicit restore confirmation is required")
+    _report("Validating local backups...")
     candidate = meter_file_backup.read_validated_candidate(candidate_path)
     before = meter_file_backup.read_validated_candidate(before_path)
     if candidate != candidate_snapshot or before != before_snapshot:
         raise ValueError("A backup changed after confirmation; start again")
     if candidate["hardware_id"] != before["hardware_id"]:
         raise ValueError("Backup hardware IDs do not match")
+    _report("Verifying live meter configuration...")
     live = meter_file_backup.read_ready_meter_file(host, port)
     if (live["hardware_id"], live["image_hex"]) != (before["hardware_id"], before["image_hex"]):
         raise ValueError("Active configuration no longer matches the verified before-image")
@@ -88,7 +94,8 @@ def restore(host, port, candidate_path, before_path, *, confirmed, candidate_sna
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.connect((host, port))
-        sock.settimeout(2)
+        sock.settimeout(0.5)
+        _report("Starting restore session...")
         probe_nonce = secrets.token_hex(8)
         probe = f"{PROTOCOL},{probe_nonce},CAP\n".encode("ascii")
         _exchange(sock, probe, probe_nonce, hardware_id, {"CAPABLE"})
@@ -101,7 +108,10 @@ def restore(host, port, candidate_path, before_path, *, confirmed, candidate_sna
             raise ValueError(f"Restore rejected at BEGIN: {begin_res}")
 
         try:
-            for offset in range(0, meter_backup.IMAGE_SIZE, CHUNK_SIZE):
+            offsets = list(range(0, meter_backup.IMAGE_SIZE, CHUNK_SIZE))
+            total_chunks = len(offsets)
+            for idx, offset in enumerate(offsets, 1):
+                _report(f"Uploading chunk {idx}/{total_chunks}...")
                 chunk_hex = cand_bytes[offset:offset + CHUNK_SIZE].hex()
                 chunk_msg = f"{PROTOCOL},{nonce},CHUNK,{offset},{chunk_hex}\n".encode("ascii")
                 chunk_res = _exchange(sock, chunk_msg, nonce, hardware_id,
@@ -115,22 +125,31 @@ def restore(host, port, candidate_path, before_path, *, confirmed, candidate_sna
                 pass
             raise
 
+        _report("Committing configuration to flash...")
         commit_msg = f"{PROTOCOL},{nonce},{hardware_id},COMMIT,{before_crc},{cand_crc}\n".encode("ascii")
-        sock.settimeout(3)
-        try:
-            if sock.send(commit_msg) != len(commit_msg):
-                raise OSError("Short restore commit write")
-        except OSError as error:
-            raise RestoreOutcomeUnknown(f"Restore outcome unknown: {error}") from error
-        try:
-            result = meter_file_backup.parse_maintenance_response(
-                sock.recv(512), PROTOCOL, nonce, hardware_id,
-                {"RESTORED", "RESTORED_ACK", "UNCHANGED", "WRONG_DEVICE", "BLOCKED",
-                 "MISMATCH", "INVALID", "EXPIRED", "BUSY", "UNKNOWN"})
-        except TimeoutError as error:
-            raise _uncertain_restore(host, port, candidate, f"restore reply not received: {error}") from error
-        except (OSError, ValueError) as error:
-            raise RestoreOutcomeUnknown(f"Restore outcome unknown: {error}") from error
+        result = None
+        last_timeout = None
+        for attempt_timeout in (3.0, 4.0):
+            sock.settimeout(attempt_timeout)
+            try:
+                if sock.send(commit_msg) != len(commit_msg):
+                    raise OSError("Short restore commit write")
+            except OSError as error:
+                raise RestoreOutcomeUnknown(f"Restore outcome unknown: {error}") from error
+            try:
+                result = meter_file_backup.parse_maintenance_response(
+                    sock.recv(512), PROTOCOL, nonce, hardware_id,
+                    {"RESTORED", "RESTORED_ACK", "UNCHANGED", "WRONG_DEVICE", "BLOCKED",
+                     "MISMATCH", "INVALID", "EXPIRED", "BUSY", "UNKNOWN"})
+                break
+            except TimeoutError as error:
+                last_timeout = error
+                continue
+            except (OSError, ValueError) as error:
+                raise RestoreOutcomeUnknown(f"Restore outcome unknown: {error}") from error
+        if result is None:
+            raise _uncertain_restore(host, port, candidate,
+                                     f"restore reply not received: {last_timeout}") from last_timeout
         if result == "RESTORED_ACK":
             try:
                 meter_file_backup.send_maintenance_ack(sock, nonce)
@@ -141,6 +160,7 @@ def restore(host, port, candidate_path, before_path, *, confirmed, candidate_sna
         raise RestoreOutcomeUnknown("Restore outcome unknown: meter reported a storage failure")
     if result not in ("RESTORED", "RESTORED_ACK", "UNCHANGED"):
         raise ValueError(f"Restore rejected: {result}")
+    _report("Waiting for meter reboot and verifying active file...")
     try:
         return meter_file_backup.verify_active_configuration(
             host, port, hardware_id, candidate["image_hex"])

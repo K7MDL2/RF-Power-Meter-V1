@@ -130,6 +130,29 @@ def read_meter(host, port=7941):
     }
 
 
+def _close_snapshot(sock, protocol, nonce):
+    request = f"{protocol},CLOSE,{nonce}\n".encode("ascii")
+    for _ in range(3):
+        try:
+            sock.send(request)
+            until = time.monotonic() + 0.3
+            while time.monotonic() < until:
+                sock.settimeout(max(0.001, until - time.monotonic()))
+                try:
+                    packet = sock.recv(512)
+                except socket.timeout:
+                    break
+                try:
+                    fields = parse_packet(packet, nonce, protocol=protocol)
+                except ValueError:
+                    continue
+                if fields is not None and len(fields) == 3 and fields[2] in ("CLOSED", "EXPIRED"):
+                    return
+        except OSError as error:
+            print(f"Warning: could not close meter snapshot session: {error}", file=sys.stderr)
+            return
+
+
 def _read_snapshot(host, port, expected_layout, protocol=PROTOCOL):
     kind = "EEPROM" if expected_layout == LAYOUT else "configuration file"
     nonce = secrets.token_hex(8)
@@ -138,8 +161,16 @@ def _read_snapshot(host, port, expected_layout, protocol=PROTOCOL):
         session_established = False
         try:
             deadline = time.monotonic() + 120
+            busy_deadline = time.monotonic() + 16.0
             while True:
-                fields = exchange(sock, "START", nonce, protocol=protocol)
+                try:
+                    fields = exchange(sock, "START", nonce, protocol=protocol)
+                except ValueError as error:
+                    if (not session_established and str(error) == "Meter snapshot failed: BUSY"
+                            and time.monotonic() < busy_deadline):
+                        time.sleep(0.5)
+                        continue
+                    raise
                 session_established = True
                 if fields[2] == "READY":
                     break
@@ -178,10 +209,7 @@ def _read_snapshot(host, port, expected_layout, protocol=PROTOCOL):
             }
         finally:
             if session_established:
-                try:
-                    sock.send(f"{protocol},CLOSE,{nonce}\n".encode("ascii"))
-                except OSError as error:
-                    print(f"Warning: could not close meter snapshot session: {error}", file=sys.stderr)
+                _close_snapshot(sock, protocol, nonce)
 
 
 def validate_backup(backup):

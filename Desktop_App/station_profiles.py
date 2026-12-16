@@ -123,6 +123,16 @@ def normalize_profile(raw, defaults=None):
     return profile
 
 
+def startup_profile(raw, defaults, port, meter_id, meter_ip):
+    profile = dict(raw)
+    if not profile.get("profile_name") and not profile.get("rig_name"):
+        profile["profile_name"] = f"Mtr {meter_id}"
+    profile.update(port=port, meter_id=meter_id)
+    if meter_ip:
+        profile["meter_ip"] = meter_ip
+    return normalize_profile(profile, defaults=defaults)
+
+
 def load_profile(path, defaults=None):
     with open(path, "r", encoding="utf-8") as stream:
         raw = json.load(stream)

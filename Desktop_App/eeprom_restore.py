@@ -31,6 +31,92 @@ def _numeric_setting_valid(raw):
         return False
 
 
+DEFAULT_LEGACY_SLOPE_BITS = 0xBCCCCCCD  # -0.025f nominal AD8307 log-detector slope
+_HF_BAND_NAMES = (b"160M", b"80M", b"60M", b"40M", b"30M", b"20M", b"17M", b"15M", b"12M", b"10M")
+_VHF_BAND_NAMES = (b"6M", b"2M", b"1.25M", b"70cm", b"33cm", b"23cm", b"13cm", b"9cm", b"6cm", b"3cm")
+
+
+def _band_name_equals(slot_bytes, expected):
+    return len(expected) < 12 and slot_bytes[:len(expected)] == expected and slot_bytes[len(expected)] == 0
+
+
+def _encode_band_name(name_bytes):
+    clipped = name_bytes[:11]
+    return clipped + b"\x00" * (12 - len(clipped))
+
+
+def sanitize_legacy_meter_image(image):
+    """Deterministically repair legacy meter-v1 images: remap old 11-band
+    layouts (HF + 50MHz..10GHz with slots 11..20 erased 0xFF) onto the 21-band
+    table (filling 160M..10M from HF and moving 50MHz..10GHz into 6M..3cm),
+    and repair NaN/Inf calibration values, zero slopes, invalid numeric
+    settings, out-of-range selected band, and unterminated/0xFF band names.
+
+    Matches RFPM_RestoreValidation::sanitize_legacy_meter_v1() byte-for-byte.
+    Returns (sanitized_bytes, repairs_list).
+    """
+    if len(image) != 904 or image[0] != ord("G"):
+        return bytes(image), []
+    buf = bytearray(image)
+    repairs = []
+
+    legacy_11band = (
+        _band_name_equals(buf[64:76], b"HF")
+        and (_band_name_equals(buf[104:116], b"50MHz") or _band_name_equals(buf[104:116], b"6M"))
+        and all(buf[64 + b * 40:64 + b * 40 + 12] == b"\xff" * 12 for b in range(11, 21))
+    )
+    if legacy_11band:
+        hf_entry = bytes(buf[64:104])
+        old_vhf = [bytes(buf[64 + (1 + i) * 40:64 + (2 + i) * 40]) for i in range(10)]
+        for i in range(10):
+            dst = 64 + (11 + i) * 40
+            buf[dst:dst + 40] = old_vhf[i]
+            buf[dst:dst + 12] = _encode_band_name(_VHF_BAND_NAMES[i])
+        for i in range(10):
+            dst = 64 + (1 + i) * 40
+            buf[dst:dst + 40] = hf_entry
+            buf[dst:dst + 12] = _encode_band_name(_HF_BAND_NAMES[i])
+        if 1 <= buf[3] <= 10:
+            buf[3] += 10
+        elif buf[3] >= 11:
+            buf[3] = 0
+        repairs.append("remapped legacy 11-band table onto 21-band layout (160M-10M from HF, 50MHz-10GHz -> 6M-3cm)")
+
+    if buf[3] >= 21:
+        buf[3] = 0
+        repairs.append("selected band index clamped to 0")
+
+    for offset in (5, 9, 23, 27, 32, 36, 40, 44):
+        if not _numeric_setting_valid(buf[offset:offset + 4]):
+            buf[offset:offset + 4] = b"1.00"
+            repairs.append(f"invalid numeric setting at 0x{offset:04x} -> 1.00")
+
+    for band in range(21):
+        base = 64 + band * 40
+        if b"\0" not in buf[base:base + 12]:
+            if buf[base:base + 12] == b"\xff" * 12:
+                buf[base:base + 12] = _encode_band_name(b"UNUSED")
+                repairs.append(f"band {band} uninitialized name -> UNUSED")
+            else:
+                buf[base + 11] = 0
+                repairs.append(f"band {band} unterminated name -> NUL-terminated")
+        for field in range(12, 33, 4):
+            offset = base + field
+            bits = struct.unpack_from("<I", buf, offset)[0]
+            non_finite = (bits & 0x7f800000) == 0x7f800000
+            is_slope = field in (16, 28)
+            zero_slope = is_slope and (bits & 0x7fffffff) == 0
+            if non_finite or zero_slope:
+                struct.pack_into("<I", buf, offset,
+                                 DEFAULT_LEGACY_SLOPE_BITS if is_slope else 0)
+                if is_slope:
+                    repairs.append(f"band {band} slope at 0x{offset:04x} -> -0.025")
+                else:
+                    repairs.append(f"band {band} non-finite cal at 0x{offset:04x} -> 0.0")
+
+    return bytes(buf), repairs
+
+
 def validate_candidate_image(device, image):
     if device == "meter":
         if len(image) != 904 or image[0] != ord("G"):

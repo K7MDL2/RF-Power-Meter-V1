@@ -154,10 +154,29 @@ def read_history_meter(host, port, version):
             }
         finally:
             if session_established:
-                try:
-                    sock.send(f"{HISTORY_PROTOCOL},{version},CLOSE,{nonce}\n".encode("ascii"))
-                except OSError as error:
-                    print(f"Warning: could not close meter history session: {error}", file=sys.stderr)
+                close_req = f"{HISTORY_PROTOCOL},{version},CLOSE,{nonce}\n".encode("ascii")
+                for _ in range(3):
+                    try:
+                        sock.send(close_req)
+                        until = time.monotonic() + 0.3
+                        while time.monotonic() < until:
+                            sock.settimeout(max(0.001, until - time.monotonic()))
+                            try:
+                                packet = sock.recv(512)
+                            except socket.timeout:
+                                break
+                            try:
+                                fields = _parse_history_packet(packet, version, nonce)
+                            except ValueError:
+                                continue
+                            if fields is not None and len(fields) == 4 and fields[3] in ("CLOSED", "EXPIRED"):
+                                break
+                        else:
+                            continue
+                        break
+                    except OSError as error:
+                        print(f"Warning: could not close meter history session: {error}", file=sys.stderr)
+                        break
     after = recovery_status.read_status("meter", host, port)
     if after != before or snapshot["hardware_id"] != before["hardware_id"]:
         raise ValueError("Meter identity or storage state changed during history capture")
@@ -222,22 +241,32 @@ def describe_uncertain_active_configuration(host, port, hardware_id, expected_im
             "this does not prove which operation wrote it.")
 
 
-def read_validated_candidate(path):
-    """Read and structurally validate a meter file or legacy EEPROM backup."""
+def read_validated_candidate(path, return_repairs=False):
+    """Read and structurally validate a meter file or legacy EEPROM backup.
+
+    Legacy EEPROM backups (`meter-v1`) are deterministically sanitized for
+    NaN/Inf calibration values, zero slopes, and uninitialized bands before
+    validation so they can be restored into v3.1+ file-backed meters.
+    """
+    repairs = []
     try:
         snapshot = read_backup(path)["snapshot"]
-        image_hex = snapshot["image_hex"]
+        image_bytes = bytes.fromhex(snapshot["image_hex"])
     except ValueError:
         snapshot = meter_backup.read_backup(path)["snapshot"]
-        image_hex = snapshot["eeprom_hex"]
-    eeprom_restore.validate_candidate_image("meter", bytes.fromhex(image_hex))
-    return {
+        image_bytes, repairs = eeprom_restore.sanitize_legacy_meter_image(
+            bytes.fromhex(snapshot["eeprom_hex"]))
+    eeprom_restore.validate_candidate_image("meter", image_bytes)
+    result = {
         "device": "meter",
         "layout": LAYOUT,
         "firmware": snapshot["firmware"],
         "hardware_id": snapshot["hardware_id"],
-        "image_hex": image_hex,
+        "image_hex": image_bytes.hex(),
     }
+    if return_repairs:
+        return result, repairs
+    return result
 
 
 def validate_backup(backup):

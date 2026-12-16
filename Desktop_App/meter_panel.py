@@ -396,9 +396,11 @@ class MeterPanelFrame(tk.Frame):
 
             if hide_pwr >= 2:
                 self.f_dbm_f.config(text="(     dBm)")
-                self.r_dbm_f.config(text="(     dBm)")
             else:
                 self.f_dbm_f.config(text="({0:5.1f}dBm)".format(fwd_dbm))
+            if hide_pwr != 0:
+                self.r_dbm_f.config(text="(     dBm)")
+            else:
                 self.r_dbm_f.config(text="({0:5.1f}dBm)".format(ref_dbm))
         else:
             self.f_watts_a.config(text="   NA  ")
